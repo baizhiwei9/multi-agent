@@ -27,6 +27,7 @@ import argparse
 import datetime
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -111,6 +112,25 @@ def norm_date(d: str) -> str:
     if len(d) == 8 and d.isdigit():
         return "%s-%s-%s" % (d[:4], d[4:6], d[6:8])
     return d
+
+
+def attach_fund(codes: list) -> dict:
+    """对候选票跑一次 fundamental_probe（AKShare 财报），返回 code → fund dict。
+
+    财报是慢源（每只 1 次请求），只对候选池跑，不对全市场跑。
+    """
+    if not codes:
+        return {}
+    probe = Path(__file__).resolve().parent / "fundamental_probe.py"
+    cmd = [sys.executable, str(probe), "--codes", ",".join(codes), "--top", str(len(codes))]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        data = json.loads((proc.stdout or "").strip() or "{}")
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return {}
+    return {p["code"]: (p.get("evidence") or {}).get("fund") or {}
+            for p in (data.get("picks") or []) if p.get("code")}
 
 
 def as_of_check(rows: list) -> dict:
@@ -262,6 +282,8 @@ def main(argv=None) -> int:
                     help="契约型席位的 case 目录，形如 algo=路径（可多次）")
     ap.add_argument("--allow-degraded", action="store_true",
                     help="有席位 degraded 也返回 0（组名单时用；验收不要加这个）")
+    ap.add_argument("--fund", action="store_true",
+                    help="对候选池跑一次财报摘要（AKShare），把基本面维度并入判定")
     ap.add_argument("--json", default="", help="完整结果落盘")
     ap.add_argument("--report", default="", help="Markdown 报告落盘")
     a = ap.parse_args(argv)
@@ -293,6 +315,16 @@ def main(argv=None) -> int:
     merge_cfg = cfg.get("merge") or {}
     asof = as_of_check(rows)
     pool_rows = pool(rows, int(merge_cfg.get("top") or 5))
+    if a.fund and pool_rows:
+        fund_map = attach_fund([r["code"] for r in pool_rows])
+        for rec in pool_rows:
+            f = fund_map.get(rec["code"])
+            if f:
+                # 财报是报告期，不是行情日：只带 report_period，不写进 as_of，
+                # 否则会被数据日校验当成「晚 N 天」而误判成等确认
+                rec.setdefault("evidence", []).append(
+                    {"fund": f, "tags": ["财报"], "report_period": f.get("report_period") or ""})
+
     gate_rows = gates(rows)
     stance = str((gate_rows[0] if gate_rows else {}).get("stance") or "")
     verdicts = judge_mod.judge_pool(pool_rows, {}, asof.get("baseline") or "", stance)
