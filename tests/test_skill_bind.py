@@ -20,10 +20,11 @@ from examples.detective_panel import project as P
 
 REPO = Path(__file__).resolve().parents[1]
 
-#: 真实技能（本地工作区才有；CI 只 checkout 本仓库，必然没有）
+#: 技能真身在 techAnly 仓（`skills/债券分析/SKILL.md`）；本地 `workspace/skills/user/债券分析`
+#: 是指向它的符号链接，所以这条路径在本地与 CI 都解析到同一份文件。
 SKILL_MD = REPO.parent.parent / "skills" / "user" / "债券分析" / "SKILL.md"
 
-#: 仓库内夹具（CI 与本地都有）——只保证「这一节能被摘出来」，不是技能本体
+#: 仓库内夹具（techAnly 拉不到时的兜底）——只保证「这一节能被摘出来」，不是技能本体
 FIXTURE_SKILL = REPO / "tests" / "fixtures" / "skills" / "bond_demo" / "SKILL.md"
 
 
@@ -35,6 +36,18 @@ def _titles(text: str) -> list:
 def _bond_risk_spec() -> dict:
     cfg = json.loads((REPO / "config" / "bond_panel.json").read_text(encoding="utf-8"))
     return cfg["seats"]["risk_manager"]["skills"][0]
+
+
+def _bond_skill_text_or_none():
+    """配置指向的那份技能正文（走 `{techanly}` 解析）；拉不到 techAnly 时返回 None。
+
+    调用方拿到 None 要退到夹具并继续断言，**不许 skip**——缺件是环境事实，不是不用测。
+    """
+    try:
+        path = skill_bind.resolve_skill_file(str(_bond_risk_spec()["path"]))
+        return path.read_text(encoding="utf-8")
+    except kb_guard.GuardError:
+        return None
 
 
 def _tmp_skill(tmp_path, monkeypatch, name="债券分析"):
@@ -98,31 +111,47 @@ def test_fixture_covers_configured_sections():
 
 
 def test_fixture_does_not_drift_from_real_skill():
-    """本地有真技能时核一遍：真技能改了小节标题，这里要失败提醒更新夹具。
+    """夹具不许和真技能漂移：真技能改了小节标题，这里要失败提醒同步夹具。
 
-    CI 上没有真技能 → 这条前面那句 `assert not SKILL_MD.is_file() or ...` 恒真，
-    仍然是一条真断言（不是 skip）：夹具漂移只在能发现它的地方失败。
+    CI 现在会 checkout techAnly（public），所以两边都能比；本地它的符号链接指向同一份。
     """
-    if not SKILL_MD.is_file():
-        # CI：只断言夹具自身可用（上面那条已覆盖），不做「与真技能比对」的假装
+    real = _bond_skill_text_or_none()
+    if real is None:
         assert FIXTURE_SKILL.is_file()
         return
-    real_titles = _titles(SKILL_MD.read_text(encoding="utf-8"))
+    real_titles = _titles(real)
     for title in _titles(FIXTURE_SKILL.read_text(encoding="utf-8")):
         assert any(title in t for t in real_titles), \
             f"夹具标题「{title}」在真技能里不存在——真技能改了标题，请同步 tests/fixtures"
 
 
 def test_bond_risk_seat_binds_bond_skill():
-    """配置里风控席绑的技能，必须真能摘出小节——CI 也真跑（用仓库内夹具）。"""
+    """配置里风控席绑的技能，必须真能摘出小节——不靠夹具假装，读配置指向的那份。"""
     spec = _bond_risk_spec()
-    got = skill_bind.pick_sections(FIXTURE_SKILL.read_text(encoding="utf-8"),
-                                  spec["sections"], spec.get("max_chars") or 1800)
-    assert got.strip()
-    if SKILL_MD.is_file():      # 本地有真技能：再核一次真文件
-        real = skill_bind.pick_sections(SKILL_MD.read_text(encoding="utf-8"),
-                                       spec["sections"], spec.get("max_chars") or 1800)
-        assert real.strip(), "真技能里摘不到配置要求的节"
+    text = _bond_skill_text_or_none() or FIXTURE_SKILL.read_text(encoding="utf-8")
+    got = skill_bind.pick_sections(text, spec["sections"], spec.get("max_chars") or 1800)
+    assert got.strip(), "配置要求的节一段都没摘到"
+
+
+def test_configured_skill_paths_point_into_techanly_repo():
+    """配置里的技能路径必须是 `{techanly}/skills/...`，且解析出的文件落在 techAnly 仓内。
+
+    这条钉住本轮的改动：技能真身只有一份（在 techAnly 仓），本地用符号链接指过去；
+    不再写 `../../skills/user/...` 这种「只有本机工作区才有」的路径——那正是 CI 读不到、
+    只能 skip 的根源。
+    """
+    tech = skill_bind._techanly_root()
+    assert tech is not None, "找不到 techAnly-summary：设 TECHANLY_ROOT，或把它 checkout 到仓库旁"
+    cfg = json.loads((REPO / "config" / "tech_panel.json").read_text(encoding="utf-8"))
+    raw_paths = [s["path"] for seat in cfg["seats"].values()
+                 for s in (seat.get("skills") or [])]
+    raw_paths.append(_bond_risk_spec()["path"])
+    assert raw_paths, "配置里一个技能都没绑"
+    for raw in raw_paths:
+        assert "{techanly}" in raw, f"配置里还在写外部路径：{raw}"
+        got = skill_bind.resolve_skill_file(raw)
+        assert tech.resolve() in got.parents, f"解析出的技能不在 techAnly 仓内：{got}"
+        assert got.is_file()
 
 
 def test_kb_accepts_multiple_dirs(tmp_path, monkeypatch):

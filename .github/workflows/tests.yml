@@ -31,6 +31,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 技能真身在 techAnly-summary（public 仓）：checkout 到本仓库旁，{techanly} 就解析得到，
+      # CI 与本地读同一份 SKILL.md —— 不再靠「工作区没有就 skip」糊过去。
+      # 拉不到时测试仍要给结论（夹具兜底或显式「未注入」断言），不许 skip。
+      - name: 拉技能库（public，技能真身在这里）
+        uses: actions/checkout@v4
+        with:
+          repository: baizhiwei9/techAnly-summary
+          path: ../techAnly-summary
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}

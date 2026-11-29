@@ -52,7 +52,7 @@
       "skills": [
         {
           "name": "债券分析",
-          "path": "../../skills/user/债券分析/SKILL.md",
+          "path": "{techanly}/skills/债券分析/SKILL.md",
           "sections": [
             "预测与 Slope 入口",
             "利差预测怎么做"
