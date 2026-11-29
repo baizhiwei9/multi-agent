@@ -27,6 +27,42 @@ def _datahub_root() -> Path:
     return (REPO_ROOT.parent.parent / "projects" / "AnchorStructor" / "datahub-multi-tier").resolve()
 
 
+def fund_direction(window: int = 5) -> dict:
+    """资金方向：DR007 的 5 日变动 + 20 日均值。取不到就抛，让上层写「未接入」。"""
+    from data_hub import edb
+
+    df = edb.get_series("LIQ.CN.DR007")
+    df = df.dropna().sort_values("date")
+    if len(df) < 2:
+        raise ValueError("LIQ.CN.DR007 数据不足")
+    cur = float(df.iloc[-1]["value"])
+    back = float(df.iloc[-1 - min(window, len(df) - 1)]["value"])
+    chg_bp = (cur - back) * 100
+    ma20 = float(df.tail(20)["value"].mean())
+    if chg_bp <= -3:
+        direction = "转松"
+    elif chg_bp >= 3:
+        direction = "收紧"
+    else:
+        direction = "平稳"
+    return {"date": str(df.iloc[-1]["date"])[:10], "dr007": round(cur, 4),
+            "chg_5d_bp": round(chg_bp, 1), "ma20": round(ma20, 4),
+            "dir": direction, "window": int(min(window, len(df) - 1))}
+
+
+def decide(pct: float, fund_dir: str) -> tuple:
+    """分位 × 资金方向 → 给结论；极值但方向不符时只说“缺催化”，不硬给方向。"""
+    if pct <= 0.08:
+        if fund_dir == "转松":
+            return "做陡（利差偏窄 + 资金转松）", "做陡"
+        return "偏窄，但缺催化（资金未转松）", "观察"
+    if pct >= 0.92:
+        if fund_dir == "收紧":
+            return "做平（利差偏阔 + 资金收紧）", "做平"
+        return "偏阔，但缺催化（资金未收紧）", "观察"
+    return "无信号（利差中位）", "无信号"
+
+
 def probe(window: int = 250) -> dict:
     root = _datahub_root()
     if str(root) not in sys.path:
@@ -40,18 +76,32 @@ def probe(window: int = 250) -> dict:
     last = df.iloc[-1]
     value = float(last["value"])
     pct = float((df["value"] <= value).mean())
-    if pct <= 0.08:
-        state, hint = "低位（利差偏窄）", "可谈做陡，但需资金转松确认"
-    elif pct >= 0.92:
-        state, hint = "高位（利差偏阔）", "可谈做平，但需资金收紧确认"
-    else:
-        state, hint = "中位", "无信号"
-    data_home = os.environ.get("DATAHUB_HOME") or str(root)
-    return {"date": str(last["date"])[:10], "spread_bp": round(value, 2),
-            "pct_250d": round(pct, 3), "window": int(len(df)),
-            "data_home": data_home,          # 自证：换数据源时这里会变，别装看不见
-            "state": state, "slope_hint": hint,
-            "note": "DR007 方向未接入；极端分位也只说缺催化，不给方向"}
+
+    fund, fund_note = {}, ""
+    try:
+        fund = fund_direction()
+    except Exception as exc:  # noqa: BLE001 - 资金面拿不到就明说，不猜方向
+        fund_note = f"DR007 未取到（{type(exc).__name__}: {exc}），资金方向未知"
+    state, decision = decide(pct, fund.get("dir") or "") if fund else (
+        ("低位（利差偏窄）" if pct <= 0.08 else
+         "高位（利差偏阔）" if pct >= 0.92 else "中位"), "缺资金方向，无法判定")
+    # 自证用：真正读的是哪个库（隔离 HOME 后最容易在这里悄悄换源）
+    try:
+        from data_hub.core.dbpath import resolve_db_path
+        data_home = str(resolve_db_path())
+    except Exception:  # noqa: BLE001 - 取不到就退回目录，不编路径
+        data_home = os.environ.get("DATAHUB_HOME") or str(root)
+    out = {"date": str(last["date"])[:10], "spread_bp": round(value, 2),
+           "pct_250d": round(pct, 3), "window": int(len(df)),
+           "data_home": data_home,          # 自证：换数据源时这里会变，别装看不见
+           "state": state, "decision": decision}
+    if fund:
+        out.update({"dr007": fund["dr007"], "dr007_date": fund["date"],
+                    "dr007_chg_5d_bp": fund["chg_5d_bp"], "dr007_ma20": fund["ma20"],
+                    "fund_dir": fund["dir"]})
+    if fund_note:
+        out["note"] = fund_note
+    return out
 
 
 def main() -> int:
