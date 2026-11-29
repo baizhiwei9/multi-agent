@@ -199,13 +199,14 @@ def run(role: str, name: str, spec: Dict[str, Any],
         return out
     out["text"] = stdout
     out["ok"] = True
-    _cache_write(path, out)                # 只缓存成功结果：失败下次还要重试
     try:
         parsed = json.loads(stdout)
         if isinstance(parsed, (dict, list)):
             out["data"] = parsed
     except ValueError:
         pass                                # 不是 JSON 也算成功：原样给模型看
+    # 解析之后再缓存：先缓存会把 `data` 漏掉，命中缓存的角色拿到的永远是 text（结构化结果丢失）
+    _cache_write(path, out)                # 只缓存成功结果：失败下次还要重试
     return out
 
 
