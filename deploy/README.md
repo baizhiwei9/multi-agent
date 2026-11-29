@@ -271,6 +271,32 @@ stdout：
 - 确需把知识库放在仓库外：`KB_ROOTS=/data/kb:/srv/kb`（`os.pathsep` 分隔）
 - 失败只影响该角色这一轮的注入，不中断辩论
 
+### 9.3 前缀缓存（服务端做，本仓库只负责“排成能命中的形状”）
+
+前缀缓存**不需要客户端接口**：DeepSeek/OpenAI 是服务端自动前缀缓存，只要两次请求的开头字节一致，
+第二次按缓存价计费（DeepSeek 命中价约为未命中的 1/10，按官网当期价目）。Anthropic 需要显式
+`cache_control` 标记，属于另一条路。
+
+本仓库做的三件事（都在 `project.py`）：
+
+1. **system 全员同一段**（`PANEL_SYSTEM`），角色身份不写进 system；
+2. **共享前缀前置**（`_shared_prefix`）：议题 + 证据包 + 证据说明，逐字节一致，席位/经理/审计共用；
+3. **角色专属内容后置**：身份、知识库、必查项、transcript、输出格式都排在共享前缀之后。
+
+所以同一局里 11 次调用（2 研究员 + 6 辩论 + 2 经理 + 1 审计）共享同一段约 3.4k 字的前缀；
+`judge`/`audit` 提示词也走 `_shared_prefix`，不吃亏。
+
+**怎么验证真的命中**：`llm.chat` 会把回包 `usage` 里的命中字段归一化带回来
+（DeepSeek `prompt_cache_hit_tokens`、OpenAI `prompt_tokens_details.cached_tokens`），
+报告里的「缓存与用量（前缀缓存）」一节直接打 输入 token / 命中 / 未命中 / 命中率。
+端点不回 usage，就如实写“无法核对”，不猜。
+
+注意：
+- 前缀有**最短长度**（DeepSeek 约 64 tokens 起）与**分钟级过期**，连续跑的辩论能命中，
+  5 分钟一批的新闻评估大概率命中不了（那块应换判别模型）；
+- 别把时间戳、随机 ID、`as_of` 到秒放前缀里，一放进去前缀就变了；
+- 改 `_shared_prefix` 要连带改 `_judge_prompt`/`_audit_prompt`，三处前缀必须一致。
+
 ## 10. 产物与出图
 
 - `trade_agent.py` 产出 `trade_report.md`（Markdown）、`flow.jpg`（消息流程图）、`flow_trace.json`（机器可读）

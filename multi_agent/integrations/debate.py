@@ -264,6 +264,18 @@ def _majority(transcript: List[Dict[str, Any]]) -> str:
     return "MODIFY"
 
 
+def _add_usage(total: Dict[str, int], raw: Any) -> None:
+    """把一次发言回包里的 usage 累加进来（用于验证前缀缓存命中率）。"""
+    usage = raw.get("usage") if isinstance(raw, dict) else None
+    if not isinstance(usage, dict):
+        return
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        try:
+            total[key] = int(total.get(key) or 0) + int(usage.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+
+
 MODES = ("audit", "adversarial", "panel")
 
 #: 收敛判据默认阈值：新发言里"上一轮没出现过的字二元组"占比低于它，就算原地重复
@@ -528,6 +540,8 @@ class DebateRunner:
 
         transcript: List[Dict[str, Any]] = []
         chars, tokens_in, tokens_out = 0, 0, 0
+        usage_total: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0,
+                                       "cached_tokens": 0}
         decision, judge_info = "MODIFY", None
         rounds_done = 0
         last_review = ""      # 上一轮 Supervisor 的复核，回灌给下一轮四席
@@ -536,7 +550,7 @@ class DebateRunner:
             return self._panel_done(decision, reason, round_no, transcript, chars,
                                     people=people, judge=judge_info,
                                     tokens_in=tokens_in, tokens_out=tokens_out,
-                                    token_budget=token_budget)
+                                    token_budget=token_budget, usage=usage_total)
 
         def _judge_once(round_no: int) -> Optional[Dict[str, Any]]:
             nonlocal decision, judge_info, chars, tokens_in, tokens_out
@@ -548,6 +562,7 @@ class DebateRunner:
             tokens_in += int(_text_chars(j_params) * ratio)
             try:
                 raw = self._submit(judge, j_params, timeout_s)
+                _add_usage(usage_total, raw)
                 text = truncate(_coerce_text(raw), lim.max_message_chars)
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "mode": "panel", "error": f"{type(e).__name__}: {e}",
@@ -583,6 +598,7 @@ class DebateRunner:
                 tokens_in += int(_text_chars(speech_params) * ratio)
                 try:
                     raw = self._submit(person, speech_params, timeout_s)
+                    _add_usage(usage_total, raw)
                     text = truncate(_coerce_text(raw), lim.max_message_chars)
                 except Exception as e:  # noqa: BLE001
                     return {"ok": False, "mode": "panel", "error": f"{type(e).__name__}: {e}",
@@ -687,7 +703,8 @@ class DebateRunner:
                     people: List[Dict[str, Any]],
                     judge: Optional[Dict[str, Any]] = None,
                     tokens_in: int = 0, tokens_out: int = 0,
-                    token_budget: Optional[int] = None) -> Dict[str, Any]:
+                    token_budget: Optional[int] = None,
+                    usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """panel 的收口回执：与 `_done` 同名字段 + `participants` / `speeches` / `judge`。"""
         lim = self.limits.debate
         out: Dict[str, Any] = {
@@ -698,7 +715,7 @@ class DebateRunner:
             "transcript": transcript, "chars_used": chars,
             "tokens_used": tokens_in + tokens_out,
             "tokens_in": tokens_in, "tokens_out": tokens_out,
-            "token_budget": token_budget,
+            "token_budget": token_budget, "usage": usage or {},
             "limits": {"max_rounds": lim.max_rounds,
                        "max_message_chars": lim.max_message_chars,
                        "max_total_chars": lim.max_total_chars,

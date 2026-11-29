@@ -247,11 +247,48 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", errors="replace"))
+        _call.last_usage = _usage_of(data)      # 给 chat() 读，验证缓存命中率
         try:
             return str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError):
             return json.dumps(data, ensure_ascii=False)
     return _call
+
+
+def _usage_of(data: Any) -> Dict[str, int]:
+    """把各家回包的 usage 归一成 {prompt_tokens, completion_tokens, cached_tokens}。
+
+    前缀缓存是**服务端**自动做的；这里只读命中字段，用来验证“有没有真的命中”：
+    - DeepSeek: usage.prompt_cache_hit_tokens / prompt_cache_miss_tokens
+    - OpenAI:   usage.prompt_tokens_details.cached_tokens
+    - 其它:     usage.cache_hit_tokens（容错）
+    读不到就返回空 dict，不编数字。
+    """
+    raw = (data or {}).get("usage") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    details = raw.get("prompt_tokens_details") or {}
+    cached = raw.get("prompt_cache_hit_tokens")
+    if cached is None and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+    if cached is None:
+        cached = raw.get("cache_hit_tokens")
+    out: Dict[str, int] = {}
+    for key, val in (("prompt_tokens", raw.get("prompt_tokens")),
+                     ("completion_tokens", raw.get("completion_tokens")),
+                     ("cached_tokens", cached)):
+        try:
+            if val is not None:
+                out[key] = int(val)
+        except (TypeError, ValueError):
+            continue
+    miss = raw.get("prompt_cache_miss_tokens")
+    try:
+        if miss is not None:
+            out["cache_miss_tokens"] = int(miss)
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def _normalize_url(url: str) -> str:
@@ -377,7 +414,10 @@ def chat(params: Optional[Dict[str, Any]] = None,
     text = str(text or "")
     out_cut = len(text) > max_out
     kept = text[:max_out]
+    usage = getattr(fn, "last_usage", None) or {}
     return {
+        "usage": usage,
+        "cached_tokens": int(usage.get("cached_tokens") or 0),
         "ok": bool(kept.strip()),
         "text": kept,
         "chars": len(kept),
