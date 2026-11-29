@@ -88,8 +88,9 @@ def manager(state: Dict[str, Any], views: List[Dict[str, Any]], news: List[Dict[
 
 def risk_review(state: Dict[str, Any], gate: Dict[str, Any], manager_text: str,
                 cfg: Dict[str, Any]) -> Dict[str, Any]:
+    seat = (cfg.get("seats") or {}).get("risk_manager") or {}
     person = {"capability": "risk_manager", "name": "风控（Risk Manager）",
-              "kb": (cfg.get("seats") or {}).get("risk_manager", {}).get("kb", "")}
+              "kb": seat.get("kb", ""), "skills": seat.get("skills") or []}
     prompt = B.risk_prompt(state, gate, manager_text)
     kb = _kb(person, [], "")
     if kb:
