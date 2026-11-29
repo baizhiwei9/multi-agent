@@ -61,7 +61,8 @@ from multi_agent.integrations.supervisor import pack as supervisor_pack
 from multi_agent.projects import REGISTRY, Project, RoleSpec
 from multi_agent.projects.reporter import MarkdownReporter, Reporter
 
-from examples.detective_panel.panel_config import analyst_specs, load_config
+from examples.detective_panel.panel_config import (analyst_specs, kb_cfg, kb_dir,
+                                                   load_config)
 
 # ───────────────────────────────────────────── 1. 四个席位（两正两反）
 DETECTIVES: List[Dict[str, Any]] = [
@@ -303,28 +304,144 @@ def _ask_llm(profile: str, system: str, prompt: str) -> Dict[str, Any]:
 
 
 # ───────────────────────────────────────────── 3. 席位发言
-def _kb_excerpt(person: Dict[str, Any], limit: int = 1800) -> str:
-    """读该角色配置的知识库目录（*.md/*.txt），拼成一段节选塞进提示词。
+_KB_CJK_RE = re.compile(r"[\u4e00-\u9fa5]{2,}")
+_KB_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]{1,}")
 
-    真正的检索（向量/混合）在外部程序里做；这里只保证“有自己的目录、能塞进去”。
-    """
-    raw = str(person.get("kb") or "").strip()
-    if not raw:
-        return ""
+
+def _kb_base(raw: str) -> Path:
     base = Path(raw)
-    if not base.is_absolute():
-        base = Path(__file__).resolve().parents[2] / raw
-    if not base.exists():
-        return ""
+    return base if base.is_absolute() else Path(__file__).resolve().parents[2] / raw
+
+
+def _kb_chunks(base: Path, chunk_chars: int) -> List[Dict[str, Any]]:
+    """把目录里的 .md/.txt 切成小块，每块带来源（文件名#段号）。"""
+    chunks: List[Dict[str, Any]] = []
+    if not base.exists() or not base.is_dir():
+        return chunks
     files = sorted(x for x in base.rglob("*")
-                   if x.is_file() and x.suffix.lower() in {".md", ".markdown", ".txt"})[:5]
-    chunks: List[str] = []
+                   if x.is_file() and x.suffix.lower() in {".md", ".markdown", ".txt"})
     for f in files:
         try:
-            chunks.append(f"【{f.name}】{f.read_text(encoding='utf-8', errors='replace')[:600]}")
+            text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-    return "\n".join(chunks)[:limit]
+        paras = [x.strip() for x in re.split(r"\n\s*\n", text) if x.strip()]
+        buf, idx = "", 1
+        for i, para in enumerate(paras, 1):
+            para = para[:chunk_chars]
+            if buf and len(buf) + len(para) + 1 > chunk_chars:
+                chunks.append({"text": buf, "source": f"{f.name}#{idx}"})
+                buf, idx = para, i
+            else:
+                buf = f"{buf}\n{para}".strip()
+        if buf:
+            chunks.append({"text": buf, "source": f"{f.name}#{idx}"})
+    return chunks
+
+
+def _kb_terms(query: str) -> List[str]:
+    """查询词：中文按 2 字以上片段 + 两字切片，英文按单词；去重保序。"""
+    found = [m.group(0) for m in _KB_CJK_RE.finditer(query or "")]
+    found += [m.group(0).lower() for m in _KB_WORD_RE.finditer(query or "")]
+    out: List[str] = []
+    for term in found:
+        out.append(term)
+        if len(term) > 2 and re.fullmatch(r"[\u4e00-\u9fa5]+", term):
+            out.extend(term[i:i + 2] for i in range(len(term) - 1))
+    seen, uniq = set(), []
+    for term in out:
+        if term and term not in seen:
+            seen.add(term)
+            uniq.append(term)
+    return uniq[:24]
+
+
+def _kb_rank(chunks: List[Dict[str, Any]], query: str,
+             top_k: int) -> List[Dict[str, Any]]:
+    terms = _kb_terms(query)
+    scored: List[Dict[str, Any]] = []
+    for ch in chunks:
+        low = ch["text"].lower()
+        score = sum(low.count(t.lower()) for t in terms)
+        if score:
+            scored.append({**ch, "score": score})
+    scored.sort(key=lambda x: -x["score"])
+    return scored[:top_k]
+
+
+def _kb_external(cmd: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """外部 RAG 程序：stdin 收 JSON，stdout 回 {"chunks":[{"text","source","score"}]}。"""
+    res = subprocess.run(shlex.split(cmd), input=json.dumps(payload, ensure_ascii=False),
+                         capture_output=True, text=True, timeout=25,
+                         cwd=str(Path(__file__).resolve().parents[2]))
+    if res.returncode != 0:
+        raise RuntimeError(f"RAG 命令退出码 {res.returncode}：{res.stderr.strip()[:200]}")
+    data = json.loads(res.stdout or "{}")
+    rows = data.get("chunks") if isinstance(data, dict) else data
+    out: List[Dict[str, Any]] = []
+    for row in rows or []:
+        if isinstance(row, dict) and str(row.get("text") or "").strip():
+            out.append({"text": str(row["text"]), "source": str(row.get("source") or "external"),
+                        "score": row.get("score")})
+    return out
+
+
+def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
+    """每个角色取自己的知识库：外部 RAG 命令优先，失败退回本地关键词检索。
+
+    - 目录来自配置（analyst 条目的 kb 或 kb.dirs[capability]）；
+    - 检索词 = 议题 + Coordinator 分给它的事件 + 本席位关注点；
+    - 外部命令失败不阻断辩论，只在返回块里标 `degraded`，绝不编内容。
+    """
+    cfg = load_config()
+    kcfg = kb_cfg(cfg)
+    if not kcfg["enabled"]:
+        return ""
+    role = str(person.get("capability") or "")
+    raw = str(person.get("kb") or "") or kb_dir(role, cfg=cfg)
+    if not raw:
+        return ""
+    rag = kcfg["rag"]
+    top_k, max_chars, chunk_chars = rag["top_k"], rag["max_chars"], rag["chunk_chars"]
+    assigned = params.get("assigned_events") or []
+    query = " ".join([str(params.get("topic") or ""),
+                      str(person.get("focus") or ""),
+                      *[str(it.get("title") or "") for it in assigned[:8]]]).strip()
+    base = _kb_base(raw)
+    hits: List[Dict[str, Any]] = []
+    how = "local"
+    degraded = ""
+    if rag["cmd"]:
+        try:
+            hits = _kb_external(rag["cmd"], {"role": role, "dir": str(base), "query": query,
+                                             "top_k": top_k, "max_chars": max_chars})
+            how = "rag-cmd"
+        except Exception as exc:  # noqa: BLE001 - RAG 不可用就本地兜底
+            degraded = f"外部 RAG 不可用，已退回本地检索（{type(exc).__name__}: {exc}）"
+            hits = []
+    if not hits:
+        chunks = _kb_chunks(base, chunk_chars)
+        hits = _kb_rank(chunks, query, top_k)
+        how = "local" if not rag["cmd"] else "local-fallback"
+        if not hits and len(chunks) <= 5:
+            # 小目录（多是岗位纪律）无关键词命中时取前 2 块，避免「配了但从不生效」
+            hits = [{**ch, "score": 0} for ch in chunks[:2]]
+            how += "（无关键词命中，取目录前 2 块）"
+    if not hits:
+        return ""
+    lines = [f"你的知识库（{raw}，检索：{how}，命中 {len(hits)} 块）："]
+    if degraded:
+        lines.append(f"  （{degraded}）")
+    left = max_chars
+    for hit in hits:
+        text = str(hit.get("text") or "")[:left]
+        if not text:
+            break
+        lines.append(f"【{hit.get('source') or 'kb'}】{text}")
+        left -= len(text)
+        if left <= 0:
+            break
+    return "\n".join(lines)
 
 
 def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
@@ -373,7 +490,7 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
         parts += ["", f"Coordinator 分给你的事件（{len(assigned)} 条；先判断是否落到你的范围）："]
         parts += [f"  - {str(it.get('title') or '')}（{it.get('published') or ''}）"
                   for it in assigned[:8]]
-    kb = _kb_excerpt(person)
+    kb = _kb_retrieve(person, params)
     if kb:
         parts += ["", "你的知识库（本地 RAG 目录节选；完整检索由外部程序负责）：", kb]
     parts += ["", f"本轮第 {rnd} 轮。你的必查项：", checklist]
@@ -448,11 +565,12 @@ def _judge_prompt(params: Dict[str, Any]) -> str:
     topic = str(params.get("topic") or "（未给议题）")
     ev = evidence_text(params.get("evidence"))
     transcript = str(params.get("transcript") or "")
+    kb = _kb_retrieve(JUDGE, params)
     return "\n".join([
         f"议题：{topic}",
         "",
         "证据：", ev,
-        "",
+        *([kb, ""] if kb else []),
         "各席发言（压缩稿）：", transcript[-5000:] or "（无）",
         "",
         "你是 Supervisor（经理/终审）。四行，不写客套话：",
@@ -490,11 +608,12 @@ def _audit_prompt(params: Dict[str, Any]) -> str:
     topic = str(params.get("topic") or "（未给议题）")
     ev = evidence_text(params.get("evidence"))
     transcript = str(params.get("transcript") or "")
+    kb = _kb_retrieve(AUDIT, params)
     return "\n".join([
         f"议题：{topic}",
         "",
         "证据：", ev,
-        "",
+        *([kb, ""] if kb else []),
         "经理与质询方的辩论（压缩稿）：", transcript[-4000:] or "（无）",
         "",
         "你是**审计/风控**，不是经理：只做独立复核，不替他改方向。四行，不要客套：",
@@ -752,6 +871,22 @@ class NewsSearcher:
 
 
 # ───────────────────────────────────────────── 6. 报告器
+def _kb_role_lines() -> List[str]:
+    """报告用：每个角色自己的知识库目录 + 当前检索方式（不读内容，只看配置）。"""
+    cfg = load_config()
+    k = kb_cfg(cfg)
+    if not k["enabled"]:
+        return ["- 已关闭（`kb.enabled=false`）：所有角色都不注入知识库"]
+    rag = k["rag"]
+    how = (f"外部 RAG 命令 `{rag['cmd']}`" if rag["cmd"]
+           else "本地关键词检索（配上 `kb.rag.cmd` 即换外部 RAG）")
+    lines = [f"- 检索：{how}；top_k={rag['top_k']}，每块≤{rag['chunk_chars']} 字，"
+             f"注入≤{rag['max_chars']} 字"]
+    for role, path in (k["dirs"] or {}).items():
+        lines.append(f"- `{role}` → `{path}`")
+    return lines
+
+
 class DetectivePanelReporter(MarkdownReporter):
     """只实现 `sections()`：标题/时间由基类处理。"""
 
@@ -826,7 +961,60 @@ class DetectivePanelReporter(MarkdownReporter):
                       f"- 轮次：{panel.get('rounds')} 轮 / {panel.get('speeches')} 条发言",
                       f"- 运行口径：{mode}"
                       + ("（**含模拟发言，结论不作数**）" if simulated else "（模型实跑）")]),
-            speaker_sec,
+        ]
+        if ev_lines:
+            sections.append(("证据与日历", ev_lines))
+        if digest:
+            cut = digest if len(digest) <= 1600 else digest[:1600] + " …"
+            sections.append(("当日事件摘要（事件官）", [cut]))
+
+        # 新闻评估：几百条新闻先打分，只把重要的送进评议
+        triage = context.get("triage") or {}
+        kept = triage.get("kept") or []
+        if triage:
+            lines = [f"- 扫描 {triage.get('scanned')} 条 → **重要 {len(kept)} 条** / "
+                     f"丢弃 {triage.get('dropped')} 条（阈值 {triage.get('min_score')}，"
+                     f"上限 {triage.get('limit')}；{triage.get('batch_minutes') or '—'} 分钟/批"
+                     f"，{triage.get('batches') or '—'} 批）"]
+            if triage.get("degraded"):
+                lines.append(f"- 注意：模型未参与评估（{triage.get('reason') or 'degraded'}），"
+                             "下面是按上游分值兜底的排序")
+            for it in kept[:12]:
+                lines.append(f"- `{it.get('importance')}/10` **{it.get('title')}**"
+                             f"（{it.get('impact') or 'neutral'}）："
+                             f"{it.get('why') or '—'}")
+            if not kept:
+                lines.append("- 没有过线的新闻：本轮评议只用行情与日历，不硬凑新闻")
+            sections.append(("新闻评估（重要性过滤）", lines))
+
+        # 分发 → 观点 → 辩论 → 审计 → 裁决，按真实链路顺序排
+        routing = panel.get("routing") or {}
+        if routing:
+            lines = [f"- 命中：{routing.get('matched') or {}}",
+                     f"- 未命中（直接给经理）：{len(routing.get('unmatched') or [])} 条"
+                     + (f"：{'、'.join(routing.get('unmatched')[:5])}"
+                        if routing.get("unmatched") else "")]
+            sections.append(("事件分发（Coordinator → 研究员）", lines))
+
+        kb_lines = _kb_role_lines()
+        if kb_lines:
+            sections.append(("角色知识库（每个角色自己的目录）", kb_lines))
+
+        sections.append(speaker_sec)
+
+        if duel.get("transcript"):
+            dlines = [f"- R{t.get('round')} **{t.get('speaker')}**："
+                      f"{str(t.get('text') or '').replace(chr(10), ' ')[:140]}"
+                      for t in duel["transcript"][:24]]
+            sections.append((f"经理 × Debate 辩论（{duel.get('rounds')} 轮）", dlines))
+
+        audit = panel.get("audit") or {}
+        if audit:
+            alines = [f"- {line}" for line in str(audit.get("text") or "").splitlines()
+                      if line.strip()][:8] or ["- （审计未给出内容）"]
+            sections.append(("审计/风控意见", alines))
+
+        sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
                       f"（引擎口径 `{decision}`）",
                       f"- Supervisor：{judge.get('name') or '—'}"
@@ -837,57 +1025,6 @@ class DetectivePanelReporter(MarkdownReporter):
                       f"- 估算 token：{panel.get('tokens_used')}",
                       f"- 停止原因：{panel.get('stopped_reason') or '—'}"]),
         ]
-        routing = panel.get("routing") or {}
-        if routing:
-            lines = [f"- 命中：{routing.get('matched') or {}}",
-                     f"- 未命中（直接给经理）：{len(routing.get('unmatched') or [])} 条"
-                     + (f"：{'、'.join(routing.get('unmatched')[:5])}"
-                        if routing.get("unmatched") else "")]
-            at = next((i for i, sec in enumerate(sections)
-                       if str(sec[0]).startswith(("研究员观点", "各席发言"))), len(sections))
-            sections.insert(at, ("事件分发（Coordinator → 研究员）", lines))
-
-        audit = panel.get("audit") or {}
-        if audit:
-            alines = [f"- {line}" for line in str(audit.get("text") or "").splitlines()
-                      if line.strip()][:8] or ["- （审计未给出内容）"]
-            at = next((i for i, sec in enumerate(sections)
-                       if str(sec[0]).startswith("裁决")), len(sections))
-            sections.insert(at, ("审计/风控意见", alines))
-
-        if duel.get("transcript"):
-            dlines = [f"- R{t.get('round')} **{t.get('speaker')}**："
-                      f"{str(t.get('text') or '').replace(chr(10), ' ')[:140]}"
-                      for t in duel["transcript"][:24]]
-            at = next((i for i, sec in enumerate(sections)
-                       if str(sec[0]).startswith(("研究员观点", "各席发言"))), len(sections))
-            sections.insert(at, (f"经理 × Debate 辩论（{duel.get('rounds')} 轮）", dlines))
-        if ev_lines:
-            sections.insert(1, ("证据与日历", ev_lines))
-        if digest:
-            cut = digest if len(digest) <= 1600 else digest[:1600] + " …"
-            sections.insert(2, ("当日事件摘要（事件官）", [cut]))
-
-        # 新闻评估：几百条新闻先打分，只把重要的送进评议
-        triage = context.get("triage") or {}
-        kept = triage.get("kept") or []
-        if triage:
-            lines = [f"- 扫描 {triage.get('scanned')} 条 → **重要 {len(kept)} 条** / "
-                     f"丢弃 {triage.get('dropped')} 条（阈值 {triage.get('min_score')}，"
-                     f"上限 {triage.get('limit')}）"]
-            if triage.get("degraded"):
-                lines.append(f"- 注意：模型未参与评估（{triage.get('reason') or 'degraded'}），"
-                             "下面是按上游分值兜底的排序")
-            for it in kept[:12]:
-                lines.append(f"- `{it.get('importance')}/10` **{it.get('title')}**"
-                             f"（{it.get('impact') or 'neutral'}）："
-                             f"{it.get('why') or '—'}")
-            if not kept:
-                lines.append("- 没有过线的新闻：本轮评议只用行情与日历，不硬凑新闻")
-            sections.insert(next((i for i, sec in enumerate(sections)
-                                  if str(sec[0]).startswith(("研究员观点", "各席发言"))),
-                                 len(sections)),
-                            ("新闻评估（重要性过滤）", lines))
 
         # 多场 debate：每场一行结论，再交给经理汇总
         debates = panel.get("debates") or []
@@ -1020,8 +1157,12 @@ class DetectivePanelProject(Project):
             return {**base, "kept": kept, "dropped": max(0, len(items) - len(kept)),
                     "degraded": True, "reason": note}
 
+        kb = _kb_retrieve({"capability": NEWS_CAP, "name": "新闻研究员",
+                           "focus": "新闻重要性评估：挡住噪音，只放行会改仓位/方向的"},
+                          {"topic": topic, "assigned_events": cands[:10]})
         prompt = "\n".join([
             f"议题：{topic or '（未给）'}",
+            *([kb, ""] if kb else []),
             f"下面是今天抓到的 {len(cands)} 条候选新闻。你是新闻研究员，只回答一件事："
             "哪几条对今天的交易真正重要。",
             "按交易重要性打 0-10 分（10=会直接改变仓位/方向，5=只值得提一句，3=背景噪音），"

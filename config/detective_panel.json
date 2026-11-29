@@ -87,5 +87,25 @@
     "capability": "audit",
     "action": "review",
     "name": "审计/风控"
+  },
+  "kb": {
+    "_doc": "每个角色一个知识库目录（RAG 语料）。dirs: 角色 capability → 目录（相对仓库根）。rag.cmd 为空=本地关键词检索兜底；配了命令=外部 RAG 程序（stdin 收 JSON，stdout 回 JSON，契约见 kb/README.md）。chunk_chars/top_k/max_chars 控制切块与注入长度。",
+    "enabled": true,
+    "dirs": {
+      "analyst_electronics": "kb/电子",
+      "analyst_pharma": "kb/医药",
+      "analyst_macro": "kb/宏观",
+      "analyst_ai": "kb/AI",
+      "supervisor": "kb/经理",
+      "challenger": "kb/质询方",
+      "audit": "kb/审计",
+      "news": "kb/新闻"
+    },
+    "rag": {
+      "cmd": "",
+      "top_k": 3,
+      "chunk_chars": 500,
+      "max_chars": 1600
+    }
   }
 }

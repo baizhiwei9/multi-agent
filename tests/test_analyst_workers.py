@@ -293,14 +293,92 @@ def test_route_events_by_keywords():
     assert len(routed2["a_macro"]) == 1 and len(routed2["a_ai"]) == 1 and not unmatched2
 
 
-def test_kb_excerpt_reads_role_dir(tmp_path):
-    """每个角色的知识库目录：加文件即生效，目录不存在就跳过。"""
-    seat = {"capability": "x", "name": "分析师·宏观", "kb": str(tmp_path)}
-    (tmp_path / "policy.md").write_text("国常会每年 11 月部署资本市场", encoding="utf-8")
+def test_kb_retrieve_reads_role_dir_and_ranks(tmp_path):
+    """每个角色的知识库：按议题检索，只取相关块；坏文件/不存在目录不报错。"""
+    seat = {"capability": "analyst_macro", "name": "分析师·宏观", "kb": str(tmp_path)}
+    (tmp_path / "policy.md").write_text("国常会部署资本市场，降准释放流动性", encoding="utf-8")
+    (tmp_path / "irrelevant.md").write_text("足球比赛结果与转会消息", encoding="utf-8")
     (tmp_path / "ignore.bin").write_bytes(b"\x00\x01")
-    text = P._kb_excerpt(seat)
+    text = P._kb_retrieve(seat, {"topic": "国常会后 A 股是否构筑底部"})
     assert "policy.md" in text and "国常会" in text and "ignore.bin" not in text
-    assert P._kb_excerpt({"name": "x", "kb": str(tmp_path / "nope")}) == ""
+    assert P._kb_retrieve({"capability": "x", "kb": str(tmp_path / "nope")}, {}) == ""
+
+
+def test_kb_small_dir_used_even_without_hit(tmp_path):
+    """岗位纪律类小目录即使没命中关键词也要注入，避免「配了从不生效」。"""
+    seat = {"capability": "audit", "name": "审计", "kb": str(tmp_path)}
+    (tmp_path / "rules.md").write_text("没有失效条件的结论一律驳回", encoding="utf-8")
+    text = P._kb_retrieve(seat, {"topic": "半导体订单"})
+    assert "rules.md" in text and "无关键词命中" in text
+
+
+def test_kb_external_rag_cmd_contract(tmp_path):
+    """外部 RAG：stdin 收 JSON、stdout 回 chunks；命令坏了退回本地并标 degraded。"""
+    import json as _json
+    import sys as _sys
+    import pathlib as _p
+
+    kdir = tmp_path / "kbhome"
+    kdir.mkdir()
+    (kdir / "note.md").write_text("本地兜底内容：流动性观察", encoding="utf-8")
+    script = tmp_path / "rag.py"
+    script.write_text(
+        "import json,sys\n"
+        "req=json.load(sys.stdin)\n"
+        "print(json.dumps({'chunks':[{'text':'外部RAG命中 '+req['role'],"
+        "'source':'ext#1','score':0.9}]},ensure_ascii=False))\n",
+        encoding="utf-8")
+    cfg = {"kb": {"enabled": True, "dirs": {"audit": str(kdir)},
+                  "rag": {"cmd": f"{_sys.executable} {script}", "top_k": 2,
+                          "chunk_chars": 200, "max_chars": 500}}}
+    seat = {"capability": "audit", "name": "审计", "kb": str(kdir)}
+    # 直接走真实配置加载路径（PANEL_CONFIG 指向临时配置）
+    import os
+    old_env = os.environ.get("PANEL_CONFIG")
+    cfg_path = tmp_path / "panel.json"
+    cfg_path.write_text(_json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    os.environ["PANEL_CONFIG"] = str(cfg_path)
+    try:
+        text = P._kb_retrieve(seat, {"topic": "流动性"})
+        assert "rag-cmd" in text and "外部RAG命中 audit" in text
+        bad = {"kb": {"enabled": True, "dirs": {"audit": str(kdir)},
+                      "rag": {"cmd": f"{_sys.executable} {tmp_path / 'missing.py'}"}}}
+        cfg_path.write_text(_json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        text2 = P._kb_retrieve(seat, {"topic": "流动性"})
+        assert "local-fallback" in text2 and "外部 RAG 不可用" in text2
+        assert "本地兜底内容" in text2
+    finally:
+        if old_env is None:
+            os.environ.pop("PANEL_CONFIG", None)
+        else:
+            os.environ["PANEL_CONFIG"] = old_env
+
+
+def test_kb_cfg_and_dir_resolution():
+    from examples.detective_panel.panel_config import kb_cfg, kb_dir
+
+    raw = {"kb": {"enabled": True,
+                  "dirs": {"supervisor": "kb/经理", "analyst_macro": "kb/宏观"},
+                  "rag": {"top_k": 2, "chunk_chars": 200, "max_chars": 600}}}
+    cfg = kb_cfg(raw)
+    assert cfg["rag"]["top_k"] == 2 and cfg["rag"]["chunk_chars"] == 200
+    assert kb_dir("supervisor", cfg=raw) == "kb/经理"
+    assert kb_dir("analyst_macro", cfg=raw) == "kb/宏观"
+    assert kb_dir("nobody", cfg=raw) == ""
+    # 分析师条目自带 kb 时优先于 dirs
+    specs = [{"id": "analyst_macro", "kb": "kb/自定义"}]
+    assert kb_dir("analyst_macro", specs=specs, cfg=raw) == "kb/自定义"
+
+
+def test_every_role_prompt_has_kb():
+    """经理/审计/新闻研究员/席位提示词都带自己的知识库块。"""
+    ev = {"market": {"上证指数": {"close": 3606.49}}}
+    judge = P._judge_prompt({"topic": "国常会后是否构筑底部", "evidence": ev})
+    assert "你的知识库（kb/经理" in judge
+    audit = P._audit_prompt({"topic": "国常会后是否构筑底部", "evidence": ev})
+    assert "你的知识库（kb/审计" in audit
+    seat = next(s for s in P.DETECTIVES if s["capability"] == "analyst_macro")
+    assert "你的知识库（kb/宏观" in P._prompt_for(seat, {"topic": "国常会 降准"})
 
 
 def test_flow_views_has_audit_and_routing():

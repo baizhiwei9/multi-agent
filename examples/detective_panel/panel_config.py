@@ -119,6 +119,35 @@ def audit_cfg(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "name": str(raw.get("name") or "审计/风控")}
 
 
+def kb_cfg(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """角色知识库配置：enabled / dirs / rag{cmd, top_k, chunk_chars, max_chars}。"""
+    cfg = load_config() if cfg is None else cfg
+    raw = cfg.get("kb") or {}
+    rag = raw.get("rag") or {}
+    dirs = {str(k): str(v) for k, v in (raw.get("dirs") or {}).items()
+            if str(k).strip() and str(v).strip()}
+    return {"enabled": bool(raw.get("enabled", True)),
+            "dirs": dirs,
+            "rag": {"cmd": str(rag.get("cmd") or os.environ.get("KB_RAG_CMD") or "").strip(),
+                    "top_k": max(1, int(rag.get("top_k") or 3)),
+                    "chunk_chars": max(120, int(rag.get("chunk_chars") or 500)),
+                    "max_chars": max(300, int(rag.get("max_chars") or 1600))}}
+
+
+def kb_dir(role: str, specs: Optional[List[Dict[str, str]]] = None,
+           cfg: Optional[Dict[str, Any]] = None) -> str:
+    """每个角色自己的知识库目录：分析师条目的 kb 优先，其次 kb.dirs[role]。"""
+    cfg = load_config() if cfg is None else cfg
+    role = str(role or "").strip()
+    if not role:
+        return ""
+    rows = specs if specs is not None else analyst_specs(cfg)
+    hit = next((s for s in rows if s.get("id") == role), None)
+    if hit and hit.get("kb"):
+        return str(hit["kb"])
+    return str((kb_cfg(cfg)["dirs"] or {}).get(role) or "")
+
+
 def route_events(events, specs, topic=""):
     """Coordinator 按每位研究员的 keywords 分发事件。
 
