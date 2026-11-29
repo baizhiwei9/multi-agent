@@ -167,6 +167,10 @@ def main(argv=None) -> int:
                     help="MAD 工作区（含 weekly_out/）；也可设 MAD_WS")
     ap.add_argument("--ac1-script", default=os.environ.get("AC1_SCRIPT", ""),
                     help="ac1_vmd_trend_v19.py 路径；缺省到私有技能目录找")
+    ap.add_argument("--gg-ws", default=os.environ.get("GG_WS", ""),
+                    help="将军成长股工作区（含 config.json）；也可设 GG_WS")
+    ap.add_argument("--gap-dir", default=os.environ.get("CG_DIR", ""),
+                    help="预期差目录（case/consensus_gap，含 out/）；也可设 CG_DIR")
     ap.add_argument("--json", default="", help="完整结果落盘")
     ap.add_argument("--report", default="", help="Markdown 报告落盘")
     a = ap.parse_args(argv)
@@ -176,6 +180,8 @@ def main(argv=None) -> int:
     seats = cfg.get("seats") or {}
     wanted = a.seat or list(seats.keys())
     env_by_role = {"researcher_mad": {"MAD_WS": a.mad_ws},
+                   "researcher_general_growth": {"GG_WS": a.gg_ws},
+                   "researcher_consensus_gap": {"CG_DIR": a.gap_dir},
                    "researcher_ac1vmd": {"AC1_SCRIPT": a.ac1_script or default_ac1_script()}}
 
     rows = []
