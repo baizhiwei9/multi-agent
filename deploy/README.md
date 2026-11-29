@@ -242,6 +242,21 @@ stdout：
 - 非 0 退出码 / 输出非法 JSON / 超时 25s → 自动退回本地检索，知识库块标“外部 RAG 不可用”，辩论不中断
 - 仓库不假设任何向量库；入库、增量更新、权限都在你那个程序里
 
+### 9.1 角色切换与记忆边界（同一个 Agent 绑多个角色）
+
+省进程时，一个 Agent 可以绑多个角色（`limits.roles.co_locate`）。这不会把知识库串掉，原因三条：
+
+1. 角色→目录的绑定在**注册时**完成：每个席位一个 handler，席位字典（含 `kb`）用默认参数绑定，
+   不靠运行时猜“现在是谁”；
+2. 每次调用重新解析：`_kb_retrieve(person, params)` 只认本次 capability 的目录，顺序切换、
+   并发切换都一样（实测 12 个并发调用，宏观只拿 `kb/宏观`、AI 只拿 `kb/AI`）；
+3. **没有跨调用记忆**：模型层是“system + 本次 prompt”一问一答，AgentRuntime 也不缓存会话，
+   所以不存在“上一个角色的记忆带进下一个角色”。辩论里的 `transcript` 是任务参数，
+   按 task 传、按 task 丢，不是 Agent 记忆。
+
+要加“每个角色自己的记忆”，键必须是 `(agent_id, capability)`，不能按 agent 一把钥匙——
+否则同一个 Agent 换角色就会读到别人的记忆。
+
 ## 10. 产物与出图
 
 - `trade_agent.py` 产出 `trade_report.md`（Markdown）、`flow.jpg`（消息流程图）、`flow_trace.json`（机器可读）
