@@ -44,3 +44,49 @@ def test_sector_snapshot_marks_missing(monkeypatch):
     out = T.sector_snapshot()
     assert out["items"]["电子（半导体）"]["above_ma20"] is True
     assert "医药" in out["missing"]
+
+
+def test_flow_draws_each_seat_three_rounds_and_reporter():
+    """每位 Worker 与 Debate 至少三轮（逐轮有派题/回言），且消息交给 Reporter。"""
+    from multi_agent.observability.flow import FlowTrace
+
+    parts = ["正方·政策与基本面", "正方·资金与技术", "分析师·电子",
+             "分析师·医药", "反方·估值与盈利", "反方·历史与情绪反证"]
+    transcript = [{"round": r, "speaker": p, "stance": "BULL", "text": "x" * 40}
+                  for r in (1, 2, 3) for p in parts]
+    debate = {"rounds": 3, "participants": parts, "transcript": transcript,
+              "speeches": 18, "decision": "MODIFY", "judge": {"text": "裁决：NEUTRAL"}}
+    trace = FlowTrace.from_bundle({"date": "2026-11-27", "events": [], "meta": {}},
+                                  {"spot": {}}, debate, topic="t")
+
+    seats = [a for a in trace.actors if a[0].startswith("seat")]
+    assert len(seats) == 6
+    for aid, _ in seats:
+        req = [m for m in trace.messages if m.src == "debate" and m.dst == aid]
+        ret = [m for m in trace.messages if m.src == aid and m.dst == "debate"]
+        assert len(req) == 3 and len(ret) == 3          # 三轮逐轮都有往返
+        assert [m.loop for m in req] == ["R1", "R2", "R3"]
+
+    assert any(m.dst == "report" for m in trace.messages)   # 图里有 Reporter
+    assert any(m.src == "report" and m.dst == "trade" for m in trace.messages)
+    labels = [m.label for m in trace.messages]
+    assert "Markdown 报告" in labels
+
+
+def test_report_contains_message_flow():
+    from multi_agent.observability.flow import FlowTrace
+    from examples.detective_panel.project import install
+
+    debate = {"rounds": 3, "participants": ["正方·政策与基本面"],
+              "transcript": [{"round": r, "speaker": "正方·政策与基本面",
+                              "stance": "BULL", "text": "x"} for r in (1, 2, 3)],
+              "speeches": 3, "decision": "MODIFY", "judge": {"text": "裁决：BULL"}}
+    trace = FlowTrace.from_bundle({"date": "2026-11-27", "meta": {}}, {},
+                                  debate, topic="t")
+    md = install().reporter().build({
+        "title": "t", "subject": "s", "topic": "t", "panel": debate,
+        "evidence": {}, "flow": {"rows": trace.as_rows(),
+                                 "actors": list(trace.actors),
+                                 "rounds": 3, "image": "flow.jpg"}})
+    assert "消息流程图" in md and "× 3 轮" in md
+    assert "Hub → Reporter" in md and "flow_trace.json" in md

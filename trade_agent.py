@@ -443,10 +443,27 @@ def run(args: argparse.Namespace) -> int:
         print(f"   轮次 {result.get('rounds')} / 发言 {len(result.get('transcript') or [])} / "
               f"决策 {result.get('decision')}", flush=True)
 
-        # 5) 报告
+        # 4.5) 先把消息流整理出来：它要交给 Reporter，报告里有一节，
+        #      而不是等报告写完再补一张只落在硬盘上的图
+        trace = None
+        flow_payload: Dict[str, Any] = {}
+        if not args.no_diagram:
+            trace = FlowTrace.from_bundle(
+                scan, market, result, report_chars=0, topic=args.topic,
+                brief_chars=len(brief),
+                brief_truncated=bool(sup.get("truncated")))
+            flow_payload = {"rows": trace.as_rows(), "actors": list(trace.actors),
+                            "rounds": result.get("rounds"),
+                            "speeches": len(result.get("transcript") or []),
+                            "image": "flow.jpg"}
+            print(f"   消息流：{len(flow_payload['rows'])} 条；"
+                  f"{result.get('rounds')} 轮 × {len(PARTICIPANTS)} 席", flush=True)
+
+        # 5) 报告（panel + 消息流一起交给 Reporter）
         print("⑤ report__build…", flush=True)
         rep = m.tool("report__build", {"topic": args.topic, "panel": result,
-                                       "evidence": evidence}, timeout=180)
+                                       "evidence": evidence,
+                                       "flow": flow_payload}, timeout=180)
         md = rep.get("markdown") or ""
 
         out = Path(args.out_dir)
@@ -460,12 +477,9 @@ def run(args: argparse.Namespace) -> int:
         (out / "trade_report.md").write_text(md, encoding="utf-8")
         print(f"\n报告：{out / 'trade_report.md'}（{len(md)} 字）", flush=True)
 
-        # 每次运行都出消息传递图：角色 + 消息 + 载荷摘要
-        if not args.no_diagram:
-            trace = FlowTrace.from_bundle(scan, market, result,
-                                          report_chars=len(md), topic=args.topic,
-                                          brief_chars=len(brief),
-                                          brief_truncated=bool(sup.get("truncated")))
+        # 落盘消息传递图：角色 + 消息 + 载荷摘要（Reporter 已在报告里引用）
+        if trace is not None:
+            trace.meta["report_chars"] = len(md)
             trace.save_json(out / "flow_trace.json")
             try:
                 trace.render(out / "flow.jpg")

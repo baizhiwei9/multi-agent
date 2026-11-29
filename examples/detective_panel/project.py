@@ -730,6 +730,28 @@ class DetectivePanelReporter(MarkdownReporter):
         if digest:
             cut = digest if len(digest) <= 1600 else digest[:1600] + " …"
             sections.insert(2, ("当日事件摘要（事件官）", [cut]))
+
+        # 消息流程图：Reporter 也拿到 flow trace，报告里列出“谁交给了谁”
+        flow = context.get("flow") or {}
+        rows = flow.get("rows") or []
+        if rows:
+            names = {a[0]: str(a[1]).split("\n")[0] for a in (flow.get("actors") or [])}
+
+            def _nm(aid: str) -> str:
+                return names.get(aid, aid)
+
+            flow_lines = [
+                f"- `{int(row.get('seq') or 0):02d}` {_nm(row.get('src'))} → "
+                f"{_nm(row.get('dst'))}：{row.get('label')}"
+                for row in rows]
+            flow_lines.append(
+                f"- 图：`{flow.get('image') or 'flow.jpg'}`（{len(rows)} 条消息）；"
+                f"机器可读清单：`flow_trace.json`")
+            at = next((i for i, sec in enumerate(sections)
+                       if str(sec[0]).startswith("各席发言")), len(sections))
+            rds = panel.get("rounds") or flow.get("rounds") or "N"
+            sections.insert(at, (f"消息流程图（Debate ⇄ 每个 Worker × {rds} 轮 → "
+                                 f"Reporter）", flow_lines))
         return sections
 
 
@@ -813,6 +835,9 @@ class DetectivePanelProject(Project):
             "topic": params.get("topic") or "",
             "panel": params.get("panel") or {},
             "evidence": params.get("evidence") or {},
+            # 消息传递图（谁把什么交给了谁）随面板一起交给 Reporter，
+            # 报告里必须有一节，而不是只在 JPG 里
+            "flow": params.get("flow") or {},
         })
         return {"markdown": md, "chars": len(md)}
 
