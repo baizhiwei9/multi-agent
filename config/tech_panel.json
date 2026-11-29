@@ -1,5 +1,5 @@
 {
-  "_doc": "技术分析面板：一个 Agent 绑三个角色，角色各绑一份技能。要点：①技能绑在角色（capability）上，换角色各读各的；②exec.cmd 里 {repo} 是本仓根，{ctx}/{role}/{date} 由 skill_exec 替换；③stdout 必须是 JSON——techAnly 的 techanly-probe 专为此设计（不出图、≤1180 字符、失败也回 JSON）；④env 只走白名单，命令里不许出现密钥。布局假设：techAnly-summary 与本仓并排（../techAnly-summary），技能文档在 ../../skills/user/ 下（可用 SKILL_ROOTS 覆盖）。",
+  "_doc": "技术分析面板：一个 Agent 绑三个角色，角色各绑一份技能。要点：①技能绑在角色（capability）上，换角色各读各的；②exec.cmd 里 {repo} 是本仓根，{ctx}/{role}/{date} 由 skill_exec 替换；③stdout 必须是 JSON——techAnly 的 techanly-probe 专为此设计（不出图、≤1180 字符、失败也回 JSON）；④env 只走白名单，命令里不许出现密钥；⑤exec.cmd 里标的写成 {code}，由调用方统一给值（run_panel.py --code，缺省取 default_symbol）——三个席位必须验同一个标的，否则风控验的是 A、分析席看的是 B，风控结论套不到分析上。布局假设：techAnly-summary 与本仓并排（../techAnly-summary），技能文档在 ../../skills/user/ 下（可用 SKILL_ROOTS 覆盖）。",
   "symbols": {
     "hs300": "000300.SH",
     "kc50_etf": "588000",
@@ -19,7 +19,7 @@
           "max_chars": 1600,
           "_doc": "只摘 AI 契约那一节：字段表 + 参数 + 「取不到数只回 ok:false」的约定。人用章节（选股绑定、出图、校验）不注入，避免把触发条件当成指令。",
           "exec": {
-            "cmd": "python3 {techanly}/misc/engine/tech_probe.py --code 000300.SH --json",
+            "cmd": "python3 {techanly}/misc/engine/tech_probe.py --code {code} --json",
             "timeout_s": 120,
             "max_output_chars": 1200,
             "env": {"PYTHONIOENCODING": "utf-8", "TZ": "Asia/Shanghai"}
@@ -37,9 +37,9 @@
           "path": "../../skills/user/tech-summary/SKILL.md",
           "sections": ["AI 调用契约（Worker / multi-agent 用这一节，人别照这节用）"],
           "max_chars": 1600,
-          "_doc": "风控席与技术席绑同一份技能、同一条命令，但只认 action/risk 两个字段——隔离靠角色提示词与 focus，不靠复制脚本。",
+          "_doc": "风控席与技术席绑同一份技能、同一条命令、同一个 {code}：风控验的必须是分析席看的那个标的。隔离靠角色提示词与 focus（风控只认 action/risk），不靠复制脚本、更不靠换标的。",
           "exec": {
-            "cmd": "python3 {techanly}/misc/engine/tech_probe.py --code 588000 --json",
+            "cmd": "python3 {techanly}/misc/engine/tech_probe.py --code {code} --json",
             "timeout_s": 120,
             "max_output_chars": 1200,
             "env": {"PYTHONIOENCODING": "utf-8", "TZ": "Asia/Shanghai"}
@@ -57,9 +57,9 @@
           "path": "../../skills/user/chan-ma-trend/SKILL.md",
           "sections": ["十八、📤 发布"],
           "max_chars": 1200,
-          "_doc": "辩论席只需要「缠论权威实现在哪、怎么跑」，所以只摘发布那一节；口径细节靠 exec 输出的 chan 字段，不在提示词里背课文。",
+          "_doc": "辩论席只需要「缠论权威实现在哪、怎么跑」，所以只摘发布那一节；口径细节靠 exec 输出的 chan 字段，不在提示词里背课文。标的同样走 {code}。",
           "exec": {
-            "cmd": "python3 {techanly}/misc/engine/tech_probe.py --code 600519.SH --only chan --json",
+            "cmd": "python3 {techanly}/misc/engine/tech_probe.py --code {code} --only chan --json",
             "timeout_s": 120,
             "max_output_chars": 1200,
             "env": {"PYTHONIOENCODING": "utf-8", "TZ": "Asia/Shanghai"}
