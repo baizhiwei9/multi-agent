@@ -68,12 +68,13 @@ from examples.detective_panel.panel_config import (analyst_specs, kb_cfg, kb_dir
 from examples.detective_panel import kb_guard
 from examples.detective_panel import evidence
 from examples.detective_panel import skill_bind
+from examples.detective_panel import roundtable
 
 # ───────────────────────────────────────────── 1. 四个席位（两正两反）
 DETECTIVES: List[Dict[str, Any]] = [
     {
         "capability": "bull_policy", "action": "argue", "name": "正方·政策与基本面",
-        "profile": "detective_fast",
+        "profile": "debate",
         "side": "BULL",
         "focus": "从政策与基本面找支持理由：增量措辞、量化目标、盈利与估值匹配",
         "checklist": ["政策原文有没有上一次没提过的新提法",
@@ -83,7 +84,7 @@ DETECTIVES: List[Dict[str, Any]] = [
     },
     {
         "capability": "bull_flow", "action": "argue", "name": "正方·资金与技术",
-        "profile": "detective_fast",
+        "profile": "debate",
         "side": "BULL",
         "focus": "从资金与技术找支持理由：增量资金、均线结构、量能配合",
         "checklist": ["消息次日资金是否与表态方向一致（北向/两融/ETF 申赎）",
@@ -93,7 +94,7 @@ DETECTIVES: List[Dict[str, Any]] = [
     },
     {
         "capability": "bear_valuation", "action": "argue", "name": "反方·估值与盈利",
-        "profile": "detective_deep",
+        "profile": "debate",
         "side": "BEAR",
         "focus": "从估值与盈利挑问题：分位、拥挤度、盈利下修、政策底≠市场底",
         "checklist": ["当前估值分位与拥挤度是否已透支",
@@ -103,7 +104,7 @@ DETECTIVES: List[Dict[str, Any]] = [
     },
     {
         "capability": "bear_memory", "action": "argue", "name": "反方·历史与情绪反证",
-        "profile": "detective_deep",
+        "profile": "debate",
         "side": "BEAR",
         "focus": "用历史类比与情绪指标反证：涨停炸板、成交额脉冲、情绪退潮节奏",
         "checklist": ["之前几次同类会议后的 5/10/20 日走势",
@@ -119,7 +120,7 @@ def _analyst_seat(spec: Dict[str, str]) -> Dict[str, Any]:
     sector = spec.get("sector") or spec.get("name") or spec["id"]
     return {"capability": spec["id"], "action": "brief", "kb": spec.get("kb") or "",
             "name": f"分析师·{spec.get('name') or spec['id']}",
-            "profile": "detective_fast", "side": "ANALYST",
+            "profile": "detective_deep", "side": "ANALYST",
             "focus": f"{sector}行业分析师：景气、订单与库存、价格与产能、政策边际与估值位置；"
                      "与 Supervisor 注册在同一 worker（同一 agent 进程）",
             "checklist": [f"{sector}板块近 20 日相对上证/沪深300 的强弱（sectors 字段）",
@@ -134,7 +135,7 @@ DETECTIVES[2:2] = [_analyst_seat(spec) for spec in analyst_specs()]
 #: 经理（Supervisor）作为**辩手**出场：把研究员的观点汇总成一个可被质询的立场
 MANAGER: Dict[str, Any] = {
     "capability": "supervisor", "action": "argue", "name": "经理（Supervisor）",
-    "profile": "judge_pro", "side": "BULL",
+    "profile": "detective_deep", "side": "BULL",
     "focus": "把各研究员的观点汇总成一条可执行判断（方向/条件/证伪），并对质询当场回应",
     "checklist": ["各研究员的观点哪些互相矛盾，你采信哪条、为什么",
                   "这条判断的成立条件与失效阈值写清楚",
@@ -144,7 +145,7 @@ MANAGER: Dict[str, Any] = {
 #: Debate 的质询方（红队）：专挑经理判断里的漏洞，不给面子也不编证据
 CHALLENGER: Dict[str, Any] = {
     "capability": "challenger", "action": "argue", "name": "Debate·质询方",
-    "profile": "detective_deep", "side": "BEAR",
+    "profile": "debate", "side": "BEAR",
     "focus": "对经理汇总后的判断做红队质询：反例、被忽略的证据、失效条件",
     "checklist": ["经理的判断里哪一步是“假设”而不是“证据”",
                   "有没有反例/反向证据被漏掉",
@@ -1231,7 +1232,10 @@ class DetectivePanelProject(Project):
                RoleSpec(REPORT_CAP, [REPORT_ACTION],
                         "报告官：把发言与裁决拼成 Markdown", instances=1),
                RoleSpec("debate", ["run"],
-                        "评议器（框架提供）：panel 多轮发言 + 裁决", instances=1)]
+                        "评议器（框架提供）：panel 多轮发言 + 裁决", instances=1),
+               RoleSpec("roundtable", ["post", "read", "state"],
+                        "圆桌台账：DSH 里每个 Agent 各扮一个角色时，靠它互相看见发言"
+                        "（post 署名发言 / read 读前文 / state 看谁还没说）", instances=1)]
         )
 
     def handlers(self) -> Dict[str, Dict[str, Any]]:
@@ -1249,6 +1253,9 @@ class DetectivePanelProject(Project):
             "challenger": {"argue": lambda p, c: speak(CHALLENGER, p, c)},
             AUDIT["capability"]: {AUDIT["action"]: audit_review},
             REPORT_CAP: {REPORT_ACTION: self._build},
+            "roundtable": {"post": roundtable.post,
+                           "read": roundtable.read,
+                           "state": roundtable.state},
         }
         for person in DETECTIVES:
             out.setdefault(person["capability"], {})[person["action"]] = (

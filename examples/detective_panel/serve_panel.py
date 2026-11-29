@@ -3,13 +3,22 @@
     bash examples/detective_panel/start_panel.sh            # 一键（推荐）
     python examples/detective_panel/serve_panel.py --instances 8
 
-启动后会打印一段可直接贴进 DSH 的 MCP 配置：
+启动后打印可直接贴进 DSH 的 MCP 配置，两种接法：
 
-    {"mcpServers": {"multi-agent-hub": {
-        "command": "multi-agent",
-        "args": ["mcp-server", "--hub", "http://127.0.0.1:8787", "--token", "<token>"]}}}
+1. **一个 server 看全部能力**（单 Agent 总控）——所有 tool 都在一个 Agent 手里：
+   {"mcpServers": {"detective-panel": {
+       "command": "multi-agent",
+       "args": ["mcp-server", "--hub", "http://127.0.0.1:8787", "--token", "<token>"]}}}
 
-DSH 那边能看到 `debate__run`、`report__build`、`policy__read`… 每个能力一个 tool。
+2. **一个 Agent 一个角色**（推荐，多 Agent 各说各的）——每个 Agent 的 args 只带自己的
+   `--role <capability>`，再挂一个公共 `--role roundtable` 用来读/贴发言：
+   {"mcpServers": {"panel-bull_policy": {
+       "command": "multi-agent",
+       "args": ["mcp-server", "--hub", "http://127.0.0.1:8787", "--token", "<token>",
+                "--role", "bull_policy", "--role", "roundtable"]}}}
+
+   这样 bull_policy 那个 Agent 只看得见 `bull_policy__argue` 和 `roundtable__*`，
+   看不见也不敢替 `bear_valuation` 发言；几个 Agent 靠 roundtable 这张桌子互相看见。
 """
 from __future__ import annotations
 
@@ -21,7 +30,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -32,12 +41,32 @@ from examples.detective_panel.project import install   # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
+#: 公共台账：每个 Agent 都该挂上，否则看不见别人的发言
+SHARED_ROLE = "roundtable"
 
-def _mcp_config(url: str, token: str) -> Dict[str, Any]:
-    return {"mcpServers": {"multi-agent-hub": {
-        "command": "multi-agent",
-        "args": ["mcp-server", "--hub", url, "--token", token],
-    }}}
+
+def _mcp_config(url: str, token: str,
+                roles: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    args = ["mcp-server", "--hub", url, "--token", token]
+    for role in roles or []:
+        args += ["--role", role]
+    key = "detective-panel" if not roles else "panel-" + "-".join(roles)
+    return {"mcpServers": {key: {"command": "multi-agent", "args": args}}}
+
+
+def _role_names(project: Any) -> List[str]:
+    """角色名清单：project.manifests() 是扁平的每条一个角色（name 在顶层），
+    Hub 注册记录里则是 {"roles":[...]}——两种都认，否则面板打印不出角色。"""
+    names = set()
+    for m in project.manifests():
+        if m.get("roles"):
+            for role in m["roles"]:
+                names.add(str(role.get("name")))
+        elif m.get("name"):
+            names.add(str(m["name"]))
+    names.discard(SHARED_ROLE)
+    names.discard("")
+    return sorted(names)
 
 
 def main(argv=None) -> int:
@@ -72,11 +101,20 @@ def main(argv=None) -> int:
     url = srv.url
     print(f"Hub 已起：{url}（token 已注入，不打印全文）")
     print(f"worker：{len(workers)} 个，席位：{len(project.manifests())} 个")
-    print("把下面这段贴进 DSH 的 MCP 配置：")
+    print()
+    print("── 接法一：一个 Agent 拿全部能力（单 Agent 总控）──────────────")
     print(json.dumps(_mcp_config(url, token), ensure_ascii=False, indent=2))
-    print("DSH 里可用 tool：debate__run（发起一局）、report__build（出报告）、"
-          "policy__read / capital__probe / technical__structure / sentiment__track / "
-          "contrarian__attack / judge__verdict（单席调用）")
+    print()
+    print("── 接法二：一个 Agent 一个角色（推荐）───────────────────────")
+    print(f"每个 Agent 只挂自己的角色 + 公共台账 {SHARED_ROLE}；"
+          f"发言用 `roundtable__post`，读前文用 `roundtable__read`。")
+    for role in _role_names(project):
+        print(f"\n# Agent 角色：{role}")
+        print(json.dumps(_mcp_config(url, token, [role, SHARED_ROLE]),
+                         ensure_ascii=False, indent=2))
+    print()
+    print("整局入口仍在 `debate__run`（单 Agent 跑完）与 `report__build`（出报告）；"
+          "单席调用见各角色 tool。")
 
     stop = {"flag": False}
 

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import select
 import shlex
@@ -34,7 +35,11 @@ class MCPServer:
     """把 Hub 能力暴露为 MCP tools；既可本地（hub 对象）也可远程（hub_url）。"""
 
     def __init__(self, hub=None, hub_url: Optional[str] = None,
-                 token: Optional[str] = None, name: str = "multi-agent-hub"):
+                 token: Optional[str] = None, name: str = "multi-agent-hub",
+                 only_capabilities: Optional[Sequence[str]] = None):
+        #: 角色白名单：DSH 里「一个 Agent 一个角色」靠它实现——每个 Agent 只挂
+        #: 自己角色的 server，于是它只看得见自己的 tool，看不到别人的席位。
+        self.only_capabilities = tuple(only_capabilities or ())
         self.hub = hub
         self.client = HubClient(hub_url, token=token) if hub is None else None
         if hub is None and not hub_url:
@@ -64,11 +69,16 @@ class MCPServer:
         return _err(mid, -32601, f"未知方法：{method}")
 
     # ---------- 工具 ----------
+    def _visible(self, cap: Optional[str]) -> bool:
+        return not self.only_capabilities or str(cap) in self.only_capabilities
+
     def tools(self) -> List[Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
         for agent in self._agents():
             for role in agent.get("roles") or []:
                 cap = role.get("name")
+                if not self._visible(cap):
+                    continue
                 for action in role.get("actions") or []:
                     if action == "*":
                         continue
@@ -88,6 +98,10 @@ class MCPServer:
             return _err(mid, -32602, f"未知工具：{name}")
         capability, action = target
         timeout_s = float(args.pop("_timeout_s", 60))
+        if self.only_capabilities:
+            # 白名单不只是「看得见什么」，也是「以谁的身份说话」：roundtable.post
+            # 靠它挡住「替对手发言」——否则多 Agent 辩论可以自己给自己捧场。
+            args["_server_roles"] = list(self.only_capabilities)
         task = self._submit(capability, action, args, timeout_s)
         text = json.dumps(task, ensure_ascii=False)
         return _ok(mid, {
@@ -100,6 +114,8 @@ class MCPServer:
             return None
         for agent in self._agents():
             for role in agent.get("roles") or []:
+                if not self._visible(role.get("name")):
+                    continue
                 for action in role.get("actions") or []:
                     if action != "*" and _tool_name(role.get("name"), action) == name:
                         return role.get("name"), action
@@ -129,11 +145,14 @@ class MCPClient:
         self.timeout = timeout
         self.proc: Optional[subprocess.Popen] = None
         self._id = 0
+        #: 读到但还没配给某个请求的字节（跨请求保留）。text 模式 + select 会漏读：
+        #: TextIOWrapper 预读的数据留在用户态缓冲里，select 只看内核就永远不 ready。
+        self._outbuf = b""
 
     def start(self) -> Dict[str, Any]:
         self.proc = subprocess.Popen(
             self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=self.env, cwd=self.cwd)
+            stderr=subprocess.DEVNULL, text=False, bufsize=0, env=self.env, cwd=self.cwd)
         info = self.request("initialize", {
             "protocolVersion": MCP_VERSION,
             "capabilities": {},
@@ -149,33 +168,43 @@ class MCPClient:
         self._id += 1
         mid = self._id
         payload = {"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}}
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
         deadline = time.time() + (timeout or self.timeout)
-        while time.time() < deadline:
-            ready, _, _ = select.select([self.proc.stdout], [], [], max(0.0, deadline - time.time()))
+        fd = self.proc.stdout.fileno()
+        while True:
+            # 先把已缓冲的完整行消费掉：一次 read 可能读回多行，留在缓冲里等下一个请求
+            while b"\n" in self._outbuf:
+                raw, self._outbuf = self._outbuf.split(b"\n", 1)
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("id") != mid:
+                    continue          # 通知/别的响应：留在缓冲，不丢
+                if msg.get("error"):
+                    raise RuntimeError(f"MCP {method} 失败：{msg['error']}")
+                return msg.get("result")
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError(f"MCP {method} 超时")
+            ready, _, _ = select.select([fd], [], [], left)
             if not ready:
-                break
-            line = self.proc.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") != mid:
-                continue  # 通知/别的响应
-            if msg.get("error"):
-                raise RuntimeError(f"MCP {method} 失败：{msg['error']}")
-            return msg.get("result")
-        raise TimeoutError(f"MCP {method} 超时")
+                raise TimeoutError(f"MCP {method} 超时")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise TimeoutError(f"MCP {method} 超时（server 已退出）")
+            self._outbuf += chunk
 
     def notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
         if not self.proc or not self.proc.stdin:
             raise RuntimeError("MCP server 未启动")
-        self.proc.stdin.write(json.dumps(
+        self.proc.stdin.write((json.dumps(
             {"jsonrpc": "2.0", "method": method, "params": params or {}},
-            ensure_ascii=False) + "\n")
+            ensure_ascii=False) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
 
     def list_tools(self) -> List[Dict[str, Any]]:

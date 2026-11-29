@@ -117,36 +117,35 @@ python examples/detective_panel/run_topic.py "今天有什么预定事件会影�
 > 成本结构：调用次数 13，但**输入随轮数累积**（每轮每个席位重读此前全部发言），
 > 总 token 接近平方增长，不是 13 × 单条。
 
-## 三、模型档位（全 DeepSeek）
+## 三、模型档位（fast / think / debate 三个不同模型）
 
-| profile | 默认模型 | 谁在用 |
-|---|---|---|
-| `detective_fast` | `deepseek-chat` | 正方两席 |
-| `detective_deep` | `deepseek-reasoner` | 反方两席 |
-| `judge_pro` | `deepseek-reasoner` | 裁决官（只跑 1 次） |
+| profile | 默认模型 | 谁在用 | 为什么是这个 |
+|---|---|---|---|
+| `detective_fast` | `THUDM/GLM-4-9B-0414` | 新闻 triage 打分、关键词复核 | 判别/归并，不需要推理；硅基流动免费档 |
+| `detective_deep` | `deepseek-ai/DeepSeek-V4.1-Flash` | 行业分析师、经理（Supervisor） | 要判断与论证，必须能推理 |
+| `debate` | `deepseek-ai/DeepSeek-V4-Pro` | 正方/反方辩手、Debate 质询方 | 单独一档、单独一个模型：辩论要比判断席更会挑漏洞 |
+| `judge_pro` | `deepseek-ai/DeepSeek-V4.1-Flash` | 风控/审计裁决、终审 | 裁决要稳，Flash 够用且便宜 |
 
-模型映射放 `config/llm.json`（可提交），**Key 只放 `config/llm.local.json`**（已 gitignore）：
+模型映射放 `config/llm.json`（可提交），**Key 只放环境变量或 `config/llm.local.json`**（已 gitignore）；
+**端点也别写进仓库**（`url` 留空，由 `LLM_URL` 给），否则「未配置模型」这条降级路径就测不出来了：
 
 ```json
 // config/llm.json
 {"profiles": {
-  "detective_fast": {"backend":"http","url":"https://api.deepseek.com/v1","model":"deepseek-chat"},
-  "detective_deep": {"backend":"http","url":"https://api.deepseek.com/v1","model":"deepseek-reasoner"},
-  "judge_pro":      {"backend":"http","url":"https://api.deepseek.com/v1","model":"deepseek-reasoner"}
+  "detective_fast": {"model": "THUDM/GLM-4-9B-0414"},
+  "detective_deep": {"model": "deepseek-ai/DeepSeek-V4.1-Flash"},
+  "debate":         {"model": "deepseek-ai/DeepSeek-V4-Pro"},
+  "judge_pro":      {"model": "deepseek-ai/DeepSeek-V4.1-Flash"}
 }}
 ```
 
-```json
-// config/llm.local.json —— 只有 Key，不进仓库
-{"profiles": {
-  "detective_fast": {"token":"sk-..."},
-  "detective_deep": {"token":"sk-..."},
-  "judge_pro":      {"token":"sk-..."}
-}}
+```bash
+export LLM_URL=https://api.siliconflow.cn/v1
+export LLM_TOKEN=sk-...
 ```
 
-> `llm/chat` 只发 `model` 与 `messages`，不发 `temperature`。所以「思考模式」= 换模型
-> （`deepseek-reasoner`）+ 换 system 提示，不是调采样参数。
+> 三档是**三个模型**，不是「三档共用两个模型」。辩论换模型只改 `debate` 这一档，
+> 不动判断席；嫌 Pro 贵，把它改回 Flash 即可。
 
 档位可由调用方覆盖：`context.models = {"bear_memory": "judge_pro"}`，按 capability 精确匹配，
 写错名字就退回默认。

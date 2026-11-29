@@ -97,3 +97,32 @@ def test_news_text_param_actually_reads_text():
     got = NewsSearcher(limit=5).collect({"keywords": "国债", "text": "国债收益率上行，债价下跌"})
     assert got["events"], got
     assert got["source"] == "text"
+
+
+def test_debate_tier_is_separate_from_think():
+    """辩论单独一档，而且是第三个模型：辩手用 Pro，经理/分析师用 Flash，不挤在一起。"""
+    from examples.detective_panel import project as P
+
+    debate = L.profile_config("debate")
+    think = L.profile_config("detective_deep")
+    assert "Pro" in debate["model"]
+    assert debate["model"] != think["model"]
+    assert P.CHALLENGER["profile"] == "debate"
+    assert P.MANAGER["profile"] == "detective_deep"          # 经理是思考档
+    assert {p["profile"] for p in P.DETECTIVES if p.get("side") in ("BULL", "BEAR")} == {"debate"}
+    analysts = [p for p in P.DETECTIVES if p.get("side") == "ANALYST"]
+    assert all(a["profile"] == "detective_deep" for a in analysts)
+
+
+def test_three_tiers_are_three_distinct_models():
+    """用户口径：fast / think / debate 是三个模型，不是三档共用两个模型。"""
+    models = {name: L.profile_config(name)["model"]
+              for name in ("detective_fast", "detective_deep", "debate")}
+    assert len(set(models.values())) == 3, models
+    assert models["detective_fast"] == "THUDM/GLM-4-9B-0414"
+
+
+def test_three_named_tiers_map_to_expected_roles():
+    """fast=判别（triage）、think=判断（经理/分析师）、debate=辩论（正反方）。"""
+    from examples.detective_panel.panel_config import triage_cfg
+    assert triage_cfg()["profile"] == "detective_fast"

@@ -127,6 +127,46 @@ panel 起来后，任何 MCP 客户端（含 DSH 的 `dsh-mcp-connector`）都�
 - 参数口径以 `panel_params()` 为准：`topic` / `participants[]`（每项含 `capability`+`action`）/ `max_rounds` / `judge` / `context.models`；
 - 轮数字段叫 `max_rounds`，不是 `rounds`。
 
+### 6.1 一个 Agent 一个角色（多 Agent 各说各的）
+
+DSH 里通常不是一个 Agent 总控，而是若干 Agent 各扮一个角色。给每个 `mcp-server`
+加 `--role`（可重复）即可：**它只看得见白名单里的 tool**，看不见也就调不动别人的席位。
+
+```json
+{
+  "mcpServers": {
+    "panel-bull_policy": {
+      "command": "python",
+      "args": ["-m", "multi_agent.cli", "mcp-server",
+               "--hub", "http://127.0.0.1:8787", "--token", "dsktok",
+               "--role", "bull_policy", "--role", "roundtable"]
+    },
+    "panel-supervisor": {
+      "command": "python",
+      "args": ["-m", "multi_agent.cli", "mcp-server",
+               "--hub", "http://127.0.0.1:8787", "--token", "dsktok",
+               "--role", "supervisor", "--role", "roundtable"]
+    }
+  }
+}
+```
+
+`roundtable` 是**公共台账**，每个 Agent 都挂一份，用来交换发言：
+
+| tool | 作用 |
+|---|---|
+| `roundtable__post` | 贴一条发言（`topic` + `text`；一个 server 只挂一个自有角色时 `role` 可省，自动用那个角色） |
+| `roundtable__read` | 按 `seq` 增量读发言（传上次的 `next_since`），别的角色的发言在这里看得见 |
+| `roundtable__state` | 看当前轮次、本轮谁说过、还差谁（传 `roles` 清单） |
+
+要点：
+
+- 白名单不只是「看得见什么」：它同时注入 `_server_roles`，`roundtable__post` 据此
+  拒绝「替别人发言」——否则多 Agent 辩论可以自己给自己捧场；
+- 发言内容仍由各角色自己的 tool 生成（`bull_policy__argue` 等，可传 `params.transcript`
+  把圆桌上的前文带进去），`roundtable` 只负责存与读，**不生成观点**；
+- `serve_panel.py` 启动时会按角色逐个打印 MCP 配置，照抄即可，不用手写 `--role`。
+
 ## 7. 配置项
 
 ### 7.1 `config/detective_panel.json`
@@ -366,3 +406,26 @@ python scripts/scan_secrets.py --history    # 历史提交
 1. **只摘小节**，别整份塞。技能文件开头是「用户问 X 时使用」——那是写给调用者的，席位读了只会被带偏；而且这类祈使句进提示词等于给了一份新指令。
 2. **只能按 `## ` 标题摘**。节内的加粗小标题（`**利差口径表**`）抓不到，此时会明确写「没找到指定小节，未注入」，不会静默成空。
 3. **路径白名单**：仓库根 + `SKILL_ROOTS` + 同级 `skills/`；`..` 与符号链接先 `resolve()`，越界拒绝。技能在仓库外时要确认落在白名单内。
+
+## 9.5 三档模型：fast / think / debate
+
+| 档位 | profile | 谁在用 | 选型标准 |
+|---|---|---|---|
+| fast（判别） | `detective_fast` | 新闻 triage 打分、关键词复核 | 判别/归并，不需要推理；免费小模型够用 |
+| think（思考） | `detective_deep` | 行业分析师、经理汇总 | 要判断与论证，必须能推理 |
+| debate（辩论） | `debate` | 正方/反方辩手、质询方 | 单独一档：想换更便宜或更强的模型时只改这里，不动判断席 |
+| judge（裁决） | `judge_pro` | 风控闸门、审计、终审 | 错一次代价大，不降档 |
+
+三条约定：
+
+1. **辩论别塞进 think**：辩手和判断席共用档位时，没法单独给辩论降本或升级（用户 2026-11-29 明确要求拆开）。
+2. **fast 只做判别**：小模型做判断会答不准，重跑一次抵掉省下的钱。
+3. **改档位只改 `config/llm.json`**，代码里只写档位名（`profile`），不写模型名。
+
+自检：
+
+```bash
+python -c "from multi_agent.integrations.llm import status; print(status()['profiles'].keys())"
+# 或
+bash examples/detective_panel/start_panel.sh   # 启动前会逐档打印「就绪/未配置」
+```

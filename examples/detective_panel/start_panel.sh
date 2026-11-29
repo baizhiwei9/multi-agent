@@ -26,7 +26,7 @@ s = status()
 env_url = os.environ.get("LLM_URL") or os.environ.get("AUDIT_LLM_URL") or ""
 env_model = os.environ.get("LLM_MODEL") or os.environ.get("AUDIT_LLM_MODEL") or ""
 env_token = os.environ.get("LLM_TOKEN") or os.environ.get("AUDIT_LLM_TOKEN") or ""
-for name in ("detective_fast", "detective_deep", "judge_pro"):
+for name in ("detective_fast", "detective_deep", "debate", "judge_pro"):
     p = (s.get("profiles") or {}).get(name) or {}
     url = p.get("url") or env_url
     model = p.get("model") or env_model
