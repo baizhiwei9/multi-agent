@@ -134,6 +134,38 @@ def kb_cfg(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                     "max_chars": max(300, int(rag.get("max_chars") or 1600))}}
 
 
+def kb_dirs_for(role: str, person: Optional[Dict[str, Any]] = None,
+                cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """角色可绑**多个**知识库目录：条目里的 `kb` 支持字符串或列表，其次 `kb.dirs[role]`。
+
+    一个角色绑一堆库的场景（技能自带多个知识库）原来做不到——`kb` 只当字符串读，
+    写成列表会被 str() 成 "['a', 'b']" 然后当作不存在的目录静默丢掉。
+    """
+    cfg = load_config() if cfg is None else cfg
+    raw = (person or {}).get("kb")
+    if raw is None:
+        raw = kb_dir(role, cfg=cfg)
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: List[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def skill_specs_for(role: str, person: Optional[Dict[str, Any]] = None,
+                    cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """角色绑定的技能：`skills` 列表，每项 {name, path, sections[], max_chars}。"""
+    cfg = load_config() if cfg is None else cfg
+    rows = (person or {}).get("skills")
+    if rows is None:
+        rows = ((cfg.get("skills") or {}).get("roles") or {}).get(str(role or "")) or []
+    if isinstance(rows, dict):
+        rows = [rows]
+    return [r for r in (rows or []) if isinstance(r, dict) and str(r.get("path") or "").strip()]
+
+
 def kb_dir(role: str, specs: Optional[List[Dict[str, str]]] = None,
            cfg: Optional[Dict[str, Any]] = None) -> str:
     """每个角色自己的知识库目录：分析师条目的 kb 优先，其次 kb.dirs[role]。"""

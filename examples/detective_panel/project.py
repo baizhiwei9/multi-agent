@@ -63,8 +63,10 @@ from multi_agent.projects import REGISTRY, Project, RoleSpec
 from multi_agent.projects.reporter import MarkdownReporter, Reporter
 
 from examples.detective_panel.panel_config import (analyst_specs, kb_cfg, kb_dir,
-                                                   load_config)
+                                                   kb_dirs_for, load_config,
+                                                   skill_specs_for)
 from examples.detective_panel import kb_guard
+from examples.detective_panel import skill_bind
 
 # ───────────────────────────────────────────── 1. 四个席位（两正两反）
 DETECTIVES: List[Dict[str, Any]] = [
@@ -389,10 +391,35 @@ def _kb_external(cmd: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
-    """每个角色取自己的知识库：外部 RAG 命令优先，失败退回本地关键词检索。
+def _kb_one_dir(role: str, base: Path, rag: Dict[str, Any], query: str,
+                top_k: int, chunk_chars: int) -> Tuple[List[Dict[str, Any]], str, str]:
+    """单目录检索：外部 RAG 优先，失败退回本地关键词。返回 (hits, how, degraded)。"""
+    hits: List[Dict[str, Any]] = []
+    how, degraded = "local", ""
+    if rag["cmd"]:
+        try:
+            hits = _kb_external(rag["cmd"], {"role": role, "dir": str(base), "query": query,
+                                             "top_k": top_k, "max_chars": rag["max_chars"]})
+            how = "rag-cmd"
+        except Exception as exc:  # noqa: BLE001 - RAG 不可用就本地兜底
+            degraded = f"外部 RAG 不可用，已退回本地检索（{type(exc).__name__}: {exc}）"
+            hits = []
+    if not hits:
+        chunks = _kb_chunks(base, chunk_chars)
+        hits = _kb_rank(chunks, query, top_k)
+        how = "local" if not rag["cmd"] else "local-fallback"
+        if not hits and len(chunks) <= 5:
+            # 小目录（多是岗位纪律）无关键词命中时取前 2 块，避免「配了但从不生效」
+            hits = [{**ch, "score": 0} for ch in chunks[:2]]
+            how += "（无关键词命中，取目录前 2 块）"
+    return hits, how, degraded
 
-    - 目录来自配置（analyst 条目的 kb 或 kb.dirs[capability]）；
+
+def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
+    """每个角色取自己的知识库 + 绑定的技能摘录：外部 RAG 优先，失败退回本地关键词。
+
+    - 目录来自配置，**支持多个**（`kb` 写列表即可，技能自带一堆库的场景）；
+    - 技能只摘指定小节（`skills[].sections`），不整份塞进来；
     - 检索词 = 议题 + Coordinator 分给它的事件 + 本席位关注点；
     - 外部命令失败不阻断辩论，只在返回块里标 `degraded`，绝不编内容。
     """
@@ -401,8 +428,9 @@ def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     if not kcfg["enabled"]:
         return ""
     role = str(person.get("capability") or "")
-    raw = str(person.get("kb") or "") or kb_dir(role, cfg=cfg)
-    if not raw:
+    dirs = kb_dirs_for(role, person, cfg)
+    specs = skill_specs_for(role, person, cfg)
+    if not dirs and not specs:
         return ""
     rag = kcfg["rag"]
     top_k, max_chars, chunk_chars = rag["top_k"], rag["max_chars"], rag["chunk_chars"]
@@ -410,45 +438,55 @@ def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     query = " ".join([str(params.get("topic") or ""),
                       str(person.get("focus") or ""),
                       *[str(it.get("title") or "") for it in assigned[:8]]]).strip()
-    try:
-        base = kb_guard.resolve_dir(raw)     # 越界/符号链接/不存在都在这里挡住
-    except kb_guard.GuardError as exc:
-        # 不注入、但要说清原因：比“静默少一段”更容易排查，也防止模型假装读过
-        return f"你的知识库：未注入（{exc}）；不要假装读过它。"
+
     hits: List[Dict[str, Any]] = []
-    how = "local"
-    degraded = ""
-    with kb_guard.locked(role):              # 同一角色串行，不同角色互不阻塞
-        if rag["cmd"]:
-            try:
-                hits = _kb_external(rag["cmd"], {"role": role, "dir": str(base), "query": query,
-                                                 "top_k": top_k, "max_chars": max_chars})
-                how = "rag-cmd"
-            except Exception as exc:  # noqa: BLE001 - RAG 不可用就本地兜底
-                degraded = f"外部 RAG 不可用，已退回本地检索（{type(exc).__name__}: {exc}）"
-                hits = []
-        if not hits:
-            chunks = _kb_chunks(base, chunk_chars)
-            hits = _kb_rank(chunks, query, top_k)
-            how = "local" if not rag["cmd"] else "local-fallback"
-            if not hits and len(chunks) <= 5:
-                # 小目录（多是岗位纪律）无关键词命中时取前 2 块，避免「配了但从不生效」
-                hits = [{**ch, "score": 0} for ch in chunks[:2]]
-                how += "（无关键词命中，取目录前 2 块）"
-    if not hits:
+    hows: List[str] = []
+    degraded: List[str] = []
+    shown: List[str] = []
+    for raw in dirs:
+        try:
+            base = kb_guard.resolve_dir(raw)     # 越界/符号链接/不存在都在这里挡住
+        except kb_guard.GuardError as exc:
+            degraded.append(f"{raw}：{exc}")
+            continue
+        with kb_guard.locked(role):              # 同一角色串行，不同角色互不阻塞
+            got, how, deg = _kb_one_dir(role, base, rag, query, top_k, chunk_chars)
+        for hit in got:
+            item = dict(hit)
+            item["source"] = f"{base.name}/{item.get('source') or 'kb'}"
+            hits.append(item)
+        shown.append(raw)
+        hows.append(how)
+        if deg:
+            degraded.append(deg)
+
+    hits.sort(key=lambda h: -float(h.get("score") or 0))
+    hits = hits[:top_k]
+    skill_text = skill_bind.skill_block(specs)
+    if not hits and not skill_text:
+        if degraded:
+            return f"你的知识库：未注入（{'；'.join(degraded)}）；不要假装读过它。"
         return ""
-    lines = [f"你的知识库（{raw}，检索：{how}，命中 {len(hits)} 块）："]
-    if degraded:
-        lines.append(f"  （{degraded}）")
-    left = max_chars
-    for hit in hits:
-        text = str(hit.get("text") or "")[:left]
-        if not text:
-            break
-        lines.append(f"【{hit.get('source') or 'kb'}】{text}")
-        left -= len(text)
-        if left <= 0:
-            break
+
+    lines: List[str] = []
+    if hits:
+        lines.append(f"你的知识库（{'、'.join(shown)}，检索：{'/'.join(sorted(set(hows)))}，"
+                     f"命中 {len(hits)} 块）：")
+        if degraded:
+            lines.append(f"  （{'；'.join(degraded)}）")
+        left = max_chars
+        for hit in hits:
+            text = str(hit.get("text") or "")[:left]
+            if not text:
+                break
+            lines.append(f"【{hit.get('source') or 'kb'}】{text}")
+            left -= len(text)
+            if left <= 0:
+                break
+    elif degraded:
+        lines.append(f"你的知识库：未注入（{'；'.join(degraded)}）；不要假装读过它。")
+    if skill_text:
+        lines.append(skill_text)
     return "\n".join(lines)
 
 

@@ -17,7 +17,7 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterator, List
+from typing import Dict, Iterator, List, Optional
 
 try:  # 非 POSIX 平台没有 fcntl，读锁降级为普通读
     import fcntl
@@ -56,6 +56,23 @@ def resolve_dir(raw: str) -> Path:
                          "确需外部目录请设置 KB_ROOTS）")
     if not path.is_dir():
         raise GuardError("目录不存在或不是目录")
+    return path
+
+
+def resolve_file(raw: str, roots: Optional[List[Path]] = None) -> Path:
+    """把配置里的**文件**解析成绝对路径并校验边界（技能文档用；目录用 resolve_dir）。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise GuardError("未配置文件")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    path = path.resolve()
+    allowed = roots or allowed_roots()
+    if not any(path == root or root in path.parents for root in allowed):
+        raise GuardError("文件越界（不在允许根内）")
+    if not path.is_file():
+        raise GuardError("文件不存在或不是文件")
     return path
 
 
