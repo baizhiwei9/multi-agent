@@ -104,3 +104,45 @@ grep -rn "import data_hub\|from data_hub" multi_agent/frameworks/news/ \
 - [ ] 去重键稳定（标题+时间）；
 - [ ] 不在核心包顶层 `import data_hub` / `akshare`（需要就延迟导入）；
 - [ ] 子类/命令失败时，默认链路仍能启动并给出明确原因。
+
+## 6. 第三方使用者：没有 DataHub 怎么接
+
+框架是要发给别人的，**别人没有你的 DataHub**。所以默认链路只认契约，不认实现；
+DataHub 只是若干可选实现里的一个。可直接复制的模板在
+[`examples/news_adapters/`](../examples/news_adapters/)（含可跑 demo 与测试）。
+
+### 6.1 三种最小实现
+
+| 你的现状 | 用哪个 | 怎么塞进去 |
+|---|---|---|
+| 爬虫/定时任务已落成 JSON | `JsonFileNewsCollector(path)` | `NEWS_FETCH_CMD="python examples/news_adapters/custom_collector.py --feed my.json"` |
+| 有 HTTP 接口返回 JSON | `HttpJsonNewsCollector(url)` | 同上（`--url`），或嵌进自己的 Python |
+| 暂时没有任何源 | `MockNewsCollector()` / `NullNewsCollector()` | 离线跑通链路，不伪造结论 |
+
+### 6.2 取数是“起线程跑 task”的形态
+
+不需要改框架，只要包一层 `ThreadedFetch`：
+
+```python
+from examples.news_adapters.custom_collector import ThreadedNewsCollector
+
+collector = ThreadedNewsCollector(lambda hours: my_client.fetch_news(hours), timeout=15)
+out = collector.collect({"hours": 24})   # 超时 → degraded=True，流水线照常走
+```
+
+`ThreadedFetch` = worker 线程执行 fetch → `queue` 回传结果/异常 → 主线程按 timeout
+等待；慢任务不会拖死流水线，也不会产出“看起来成功其实空”的假报告。若你的采集器
+本来就是 async，用 `asyncio.run()` 在 fetch 里跑一层即可，契约不变。
+
+### 6.3 归一化：不同源的字段名不用统一改
+
+`normalize_item()` 兼容 `title/name/headline`、`summary/text/content`、
+`published/published_at/publish_time/datetime`、`source/site`、`url/link`；
+去重键是 `title + published` 的哈希，同一输入两次跑结果一致。
+
+### 6.4 验收
+
+```bash
+python examples/news_adapters/demo_panel_news.py      # 三节演示，全程不联网
+pytest tests/test_news_adapters.py -q                 # 11 条：契约/降级/线程超时/不加载 data_hub
+```
