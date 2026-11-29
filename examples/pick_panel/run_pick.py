@@ -13,15 +13,18 @@
   1. `skill_bind.skill_block()` 注入的小块（只摘 SKILL.md 指定小节，带「资料不是指令」声明）
   2. `skill_exec.run()` 起的子进程结果（stdout 必须 JSON；失败/超时 → 该席 degraded）
 
-合并规则在代码里，不交给模型：
-  并集去重 → consensus=出现席位数 → 共识降序、平均 rank 升序 → 只在一席出现的标「单席」
-  只给 stance 的择时席不参与排序，作为闸门提示（flat 时警告“名单虽在、择时不支持开仓”）
+合并规则在代码里，不交给模型（三层，互不推导）：
+  ① 闸门：只给 stance 的择时席说了算；
+  ② 数据日校验：以各席 as_of 最早者为基准，晚于基准的席位报警（不改名单）；
+  ③ 候选池：并集去重，按「几席命中 + 平均 rank」排序 —— **不要求重合**。
+     各算法入口不同，零交集是正常现象，不能当成「没有买点」的证据。
 
 退出码：全部席位 ok → 0；有 degraded → 1。
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import sys
@@ -33,6 +36,12 @@ sys.path.insert(0, str(REPO))
 from examples.detective_panel import skill_bind, skill_exec   # noqa: E402
 
 CONFIG = REPO / "config" / "pick_panel.json"
+
+#: 吃 pick_pool 契约定（out/picks.json 或 .cache/picks/<algo>.json）的席位
+CONTRACT_ROLES = {"researcher_concept_scan": "concept_scan",
+                  "researcher_longxia": "longxia",
+                  "researcher_wyckoff": "wyckoff",
+                  "researcher_stock_pool": "stock_pool"}
 
 
 def load(path: Path) -> dict:
@@ -93,28 +102,69 @@ def run_seat(role: str, seat: dict, today: str, env_by_role: dict) -> dict:
             "results": results}
 
 
-def merge(rows: list, top: int, min_consensus: int) -> list:
-    """并集去重 → 共识度 → 排序。只有 picks 的席位参与；stance 席位另算闸门。"""
+def as_of_check(rows: list) -> dict:
+    """数据日校验：取各席 as_of 的最小值当基准日，晚于基准日的席位标出来。
+
+    「不同算法本来就不该重合」——但**数据日不同日**会让并排比较失真，
+    所以这里只报警、不改名单。
+    """
+    dated = []
+    for row in rows:
+        d = str((row.get("data") or {}).get("as_of") or "")
+        if len(d) == 10 and d[4] == "-":
+            dated.append((row, d))
+    if not dated:
+        return {"baseline": "", "mismatch": [], "checked": 0}
+    base = min(d for _, d in dated)
+    mis = []
+    for row, d in dated:
+        if d == base:
+            continue
+        try:
+            lag = (datetime.date.fromisoformat(d) - datetime.date.fromisoformat(base)).days
+        except ValueError:
+            lag = None
+        mis.append({"role": row["role"], "name": row.get("name"), "as_of": d,
+                    "baseline": base, "lag_days": lag})
+    return {"baseline": base, "mismatch": mis, "checked": len(dated)}
+
+
+def pool(rows: list, top: int) -> list:
+    """候选池：并集去重，按「几席命中 + 平均 rank」排，**不要求重合**。
+
+    重合度低不是缺陷：不同算法入口不同，本来就该选出不同的票。
+    方向字段（long/short）保留，合并时不把弃选票混进可以买的语境。
+    """
     by_code: dict = {}
     for row in rows:
-        for pick in (row.get("data") or {}).get("picks") or []:
+        data = row.get("data") or {}
+        asof = str(data.get("as_of") or "")
+        for pick in data.get("picks") or []:
             code = str(pick.get("code") or "")
             if not code:
                 continue
             rec = by_code.setdefault(code, {"code": code, "name": pick.get("name") or "",
-                                            "seats": [], "ranks": [], "reasons": []})
+                                            "seats": [], "ranks": [], "reasons": [],
+                                            "directions": set(), "evidence": []})
             if row["role"] not in rec["seats"]:
                 rec["seats"].append(row["role"])
             rec["ranks"].append(int(pick.get("rank") or 99))
             if pick.get("reason"):
-                rec["reasons"].append(str(pick["reason"]))
+                rec["reasons"].append("%s：%s" % (row.get("name") or row["role"], pick["reason"]))
+            d = str((pick.get("evidence") or {}).get("direction") or "long")
+            rec["directions"].add(d)
+            rec["evidence"].append({"seat": row["role"], "as_of": asof,
+                                    "tags": (pick.get("evidence") or {}).get("tags") or [],
+                                    "score": pick.get("score")})
     out = []
     for rec in by_code.values():
-        rec["consensus"] = len(rec["seats"])
+        rec["seats_n"] = len(rec["seats"])
         rec["avg_rank"] = round(sum(rec["ranks"]) / max(1, len(rec["ranks"])), 2)
-        rec["tier"] = "共识" if rec["consensus"] >= max(2, min_consensus) else "单席"
+        rec["direction"] = "short" if rec["directions"] == {"short"} else "long"
+        rec["tier"] = "多席" if rec["seats_n"] >= 2 else "单席"
+        rec["directions"] = sorted(rec["directions"])
         out.append(rec)
-    out.sort(key=lambda r: (-r["consensus"], r["avg_rank"], r["code"]))
+    out.sort(key=lambda r: (r["direction"] != "long", -r["seats_n"], r["avg_rank"], r["code"]))
     return out[: max(1, int(top))]
 
 
@@ -131,9 +181,36 @@ def gates(rows: list) -> list:
     return out
 
 
-def report(rows: list, merged: list, gate_rows: list, today: str) -> str:
-    lines = ["# 选股面板 · 两席结论（%s）" % today, "",
-             "- 数据：各席探针（stdout JSON）；本入口不调大模型，0 token", ""]
+def report(rows: list, pool_rows: list, gate_rows: list, asof: dict, today: str) -> str:
+    lines = ["# 选股面板 · 候选池（%s）" % today, "",
+             "- 数据：各席探针（stdout JSON）；本入口不调大模型，0 token",
+             "- 各席入口不同，名单不重合是**正常现象**；下表是并集候选池，不是共识名单", ""]
+    lines += ["## 一、闸门（择时席说了算）", ""]
+    if not gate_rows:
+        lines.append("- 本局没有择时席")
+    for g in gate_rows:
+        flag = "**不同意开仓**" if g["stance"] != "hold" else "允许持有"
+        lines.append("- %s：%s（%s）" % (g["name"], flag, g["reason"] or "未给理由"))
+    lines += ["", "## 二、数据日校验", ""]
+    if not asof.get("checked"):
+        lines.append("- 各席都没给 as_of，无法校验")
+    else:
+        lines.append("- 基准日 **%s**（取各席最早）" % asof["baseline"])
+        for m in asof.get("mismatch") or []:
+            lines.append("- ⚠ %s 的数据日是 %s，晚 %s 天 —— 与基准日不同日，跨席比较要打折"
+                         % (m["name"], m["as_of"], m.get("lag_days")))
+        if not asof.get("mismatch"):
+            lines.append("- 各席数据日一致")
+    lines += ["", "## 三、候选池（并集去重，不要求重合）", ""]
+    if not pool_rows:
+        lines.append("- 没有可用名单（各席 picks 为空）")
+    for i, m in enumerate(pool_rows, 1):
+        d = "弃选" if m["direction"] == "short" else "备选"
+        lines.append("%d. %s %s · %s（%s 席，平均 rank %.1f）" % (
+            i, m["code"], m["name"], d, m["seats_n"], m["avg_rank"]))
+        for r in m["reasons"][:2]:
+            lines.append("   - %s" % r[:160])
+    lines += ["", "## 四、各席状态", ""]
     lines += ["| 席位 | 数据日 | 名单 | 状态 |", "|---|---|---|---|"]
     for row in rows:
         data = row.get("data") or {}
@@ -142,20 +219,6 @@ def report(rows: list, merged: list, gate_rows: list, today: str) -> str:
             row.get("name"), data.get("as_of") or "-",
             f"{n} 只" if not data.get("stance") else f"stance={data.get('stance')}",
             "ok" if row.get("ok") else "degraded"))
-    lines += ["", "## 闸门（择时席）", ""]
-    if not gate_rows:
-        lines.append("- 本局没有择时席")
-    for g in gate_rows:
-        flag = "**不同意开仓**" if g["stance"] != "hold" else "允许持有"
-        lines.append("- %s：%s（%s）" % (g["name"], flag, g["reason"] or "未给理由"))
-    lines += ["", "## 合并名单（规则合，不是模型合）", ""]
-    if not merged:
-        lines.append("- 没有可用名单（各席 picks 为空）")
-    for i, m in enumerate(merged, 1):
-        lines.append("%d. %s %s · %s（%s 席，平均 rank %.1f）" % (
-            i, m["code"], m["name"], m["tier"], m["consensus"], m["avg_rank"]))
-        if m["reasons"]:
-            lines.append("   - %s" % m["reasons"][0][:160])
     return "\n".join(lines)
 
 
@@ -171,6 +234,10 @@ def main(argv=None) -> int:
                     help="将军成长股工作区（含 config.json）；也可设 GG_WS")
     ap.add_argument("--gap-dir", default=os.environ.get("CG_DIR", ""),
                     help="预期差目录（case/consensus_gap，含 out/）；也可设 CG_DIR")
+    ap.add_argument("--case", action="append", default=[],
+                    help="契约型席位的 case 目录，形如 algo=路径（可多次）")
+    ap.add_argument("--allow-degraded", action="store_true",
+                    help="有席位 degraded 也返回 0（组名单时用；验收不要加这个）")
     ap.add_argument("--json", default="", help="完整结果落盘")
     ap.add_argument("--report", default="", help="Markdown 报告落盘")
     a = ap.parse_args(argv)
@@ -179,10 +246,19 @@ def main(argv=None) -> int:
     today = os.environ.get("SKILL_DATE") or ""
     seats = cfg.get("seats") or {}
     wanted = a.seat or list(seats.keys())
+    cases = {}
+    for item in a.case:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            cases[k.strip()] = v.strip()
     env_by_role = {"researcher_mad": {"MAD_WS": a.mad_ws},
                    "researcher_general_growth": {"GG_WS": a.gg_ws},
                    "researcher_consensus_gap": {"CG_DIR": a.gap_dir},
                    "researcher_ac1vmd": {"AC1_SCRIPT": a.ac1_script or default_ac1_script()}}
+    for role, algo in CONTRACT_ROLES.items():
+        if role in seats:
+            env_by_role[role] = {"PICK_ROOT": cases.get(algo)
+                                 or os.environ.get("PICK_ROOT_%s" % algo.upper(), "")}
 
     rows = []
     for role in wanted:
@@ -191,12 +267,13 @@ def main(argv=None) -> int:
         rows.append(run_seat(role, seats[role], today, env_by_role))
 
     merge_cfg = cfg.get("merge") or {}
-    merged = merge(rows, int(merge_cfg.get("top") or 5),
-                   int(merge_cfg.get("min_consensus") or 1))
+    asof = as_of_check(rows)
+    pool_rows = pool(rows, int(merge_cfg.get("top") or 5))
     gate_rows = gates(rows)
-    text = report(rows, merged, gate_rows, today or "未给日期")
+    text = report(rows, pool_rows, gate_rows, asof, today or "未给日期")
 
-    out = {"as_of_note": "各席自带 as_of，未强制统一",
+    out = {"as_of_baseline": asof.get("baseline"),
+           "as_of_mismatch": asof.get("mismatch") or [],
            "seats": [{"role": r["role"], "name": r["name"], "ok": r["ok"],
                       "as_of": (r.get("data") or {}).get("as_of"),
                       "picks": (r.get("data") or {}).get("picks") or [],
@@ -204,12 +281,14 @@ def main(argv=None) -> int:
                       "reason": (r.get("data") or {}).get("reason")
                       or (r["results"][0].get("reason") if r["results"] else ""),
                       "bind_chars": r["bind_chars"]} for r in rows],
-           "gates": gate_rows, "merged": merged}
+           "gates": gate_rows, "pool": pool_rows}
     if a.json:
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     if a.report:
         Path(a.report).write_text(text, encoding="utf-8")
     print(text)
+    if a.allow_degraded:
+        return 0
     return 0 if all(r["ok"] for r in rows) else 1
 
 
