@@ -256,20 +256,28 @@ class MCP:
 
 
 # ───────────────────────────────────────────── 2. 主流程
-PARTICIPANTS = [
-    {"capability": "bull_policy", "action": "argue", "role": "bull",
-     "name": "正方·政策与基本面"},
-    {"capability": "bull_flow", "action": "argue", "role": "bull",
-     "name": "正方·资金与技术"},
+#: 默认只开**分析师**：每个人只跟 Debate 对话，不要正反方的帽子
+ANALYST_SEATS = [
     {"capability": "analyst_electronics", "action": "brief", "role": "analyst",
      "name": "分析师·电子"},
     {"capability": "analyst_pharma", "action": "brief", "role": "analyst",
      "name": "分析师·医药"},
+]
+
+#: 想回到“正反对辩”时再加：--with-debaters（默认不带）
+DEBATER_SEATS = [
+    {"capability": "bull_policy", "action": "argue", "role": "bull",
+     "name": "正方·政策与基本面"},
+    {"capability": "bull_flow", "action": "argue", "role": "bull",
+     "name": "正方·资金与技术"},
     {"capability": "bear_valuation", "action": "argue", "role": "bear",
      "name": "反方·估值与盈利"},
     {"capability": "bear_memory", "action": "argue", "role": "bear",
      "name": "反方·历史与情绪反证"},
 ]
+
+#: 本 panel 实际派活的席位（run() 里会按 --with-debaters 重算）
+PARTICIPANTS = ANALYST_SEATS
 
 
 #: 行业分析师的代理标的：电子（芯片 ETF）/ 医药；（新浪日线，失败记 missing）
@@ -414,11 +422,12 @@ def run(args: argparse.Namespace) -> int:
             "supervisor_brief": brief,
             "calendar": scan.get("calendar") or [],
         }
+        seats = ANALYST_SEATS + (DEBATER_SEATS if args.with_debaters else [])
         params = {
             "topic": args.topic,
             "max_rounds": args.rounds,
             "min_rounds": args.rounds,
-            "participants": PARTICIPANTS,
+            "participants": seats,
             "judge": {"capability": "supervisor", "action": "verdict",
                       "name": "Supervisor（经理/终审）"},
             "judge_every_round": True,
@@ -430,6 +439,8 @@ def run(args: argparse.Namespace) -> int:
             "context": {
                 "evidence": evidence,
                 "models": {
+                    "analyst_electronics": "detective_fast",
+                    "analyst_pharma": "detective_fast",
                     "bull_policy": "detective_fast",
                     "bull_flow": "detective_fast",
                     "bear_valuation": "detective_deep",
@@ -437,7 +448,7 @@ def run(args: argparse.Namespace) -> int:
                 },
             },
         }
-        print(f"④ debate__run：{args.rounds} 轮 × {len(PARTICIPANTS)} 席"
+        print(f"④ debate__run：{args.rounds} 轮 × {len(seats)} 席"
               f"（calendar 已注入 {len(evidence['calendar'])} 条）…", flush=True)
         result = m.tool("debate__run", params, timeout=2500)
         print(f"   轮次 {result.get('rounds')} / 发言 {len(result.get('transcript') or [])} / "
@@ -457,7 +468,7 @@ def run(args: argparse.Namespace) -> int:
                             "speeches": len(result.get("transcript") or []),
                             "image": "flow.jpg"}
             print(f"   消息流：{len(flow_payload['rows'])} 条；"
-                  f"{result.get('rounds')} 轮 × {len(PARTICIPANTS)} 席", flush=True)
+                  f"{result.get('rounds')} 轮 × {len(seats)} 席", flush=True)
 
         # 5) 报告（panel + 消息流一起交给 Reporter）
         print("⑤ report__build…", flush=True)
@@ -513,6 +524,8 @@ def main(argv=None) -> int:
                     help="行情取数命令：stdout 回 JSON（契约见文件头），优先于 --market-json")
     ap.add_argument("--market-json", default="",
                     help="行情 JSON 文件路径；不传则自己抓（东财重试 → 新浪兜底）")
+    ap.add_argument("--with-debaters", action="store_true",
+                    help="再加 4 位正/反辩手（默认只有分析师与 Debate 对话）")
     ap.add_argument("--no-diagram", action="store_true",
                     help="不生成 flow.jpg（默认每次运行都生成）")
     args = ap.parse_args(argv)

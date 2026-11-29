@@ -25,7 +25,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 角色 | capability | 本 panel | 职责 |
 |---|---|---|---|
 | **Coordinator** | `coordinator`（由 Trade Agent 承担） | 已启用 | 接活、拆步骤、往下派；不干活 |
-| **Developer / Worker** | EventScout / 6 席（4 辩手 + 2 分析师）/ 行情 | 已启用 | 干活：事件、辩论、行情 |
+| **Developer / Worker** | EventScout / 分析师（默认 2 席；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、评议、行情 |
 | **Supervisor（经理/终审）** | `supervisor` / `verdict` | 已启用 | 每轮复核 + 最后签发；**不是** pack |
 | **Handoff（送审/台账）** | `handoff` / `pack, ledger` | 已启用 | 把事件+行情压成送审件、记台账 |
 | Debate | `debate` / `run` | 已启用 | 6 席 × N 轮；把 Supervisor 复核回灌下一轮 |
@@ -38,8 +38,11 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 ## 3. 默认轮数与“和 Supervisor 讨论”
 
 - **默认 3 轮**（`trade_agent.py` 与 `panel_params` 都是 3；`limits.debate.max_rounds=10` 只是上限）。
-- **每个席位每轮 1 次**：6 席 × 3 轮 = **18 条发言**；图上逐轮画出来（R1/R2/R3 各有“派题/发言”一对往返），
-  不是只在一条泳道里写“共 3 次”。
+- **默认席位只有分析师**（电子/医药）：每个人只跟 Debate 对话，不带正/反方帽子；要正反对辩加 `--with-debaters`。
+- **每个席位每轮 1 次**：2 席 × 3 轮 = **6 条发言**（带辩手时 6 席 × 3 轮 = 18 条）；图上逐轮画出来
+  （R1/R2/R3 各有“派题/发言”一对往返），不是只在一条泳道里写“共 3 次”。
+- **每个角色一种颜色**：席位与 Debate 的那对往返用该席位自己的颜色（电子紫、医药青…），
+  Debate 红、Supervisor 琥珀、Reporter 绿，一眼分清谁在说话。
 - `judge_every_round=True`：每轮全部席位发言后，Supervisor 复核一次；3 轮 = **3 次复核**。
 - 前 2 次复核（R1、R2）通过 `supervisor_feedback` 回灌给下一轮；所以 3 轮里 **Debate 至少收到 2 次 Supervisor 反馈**，R3 是终审。
 - `judge_stop_on_converge`：Trade Agent 设为 `False`（强制跑满 3 轮）；通用 panel 默认 `True`，保留 `judge_converged` 早停。

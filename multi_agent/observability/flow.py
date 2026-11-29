@@ -68,6 +68,14 @@ def _font_path() -> Path:
 #: 画布尺寸
 W, H = 2400, 1660
 
+#: 每个泳道一种颜色：跟 Debate 的那对往返用席位自己的颜色，一眼分清谁在说话
+_FIXED_COLORS = {
+    "trade": "#1d4ed8", "hub": "#475569", "events": "#0f766e",
+    "sources": "#92400e", "handoff": "#6b7280", "debate": "#b91c1c",
+    "supervisor": "#a16207", "report": "#047857",
+}
+_SEAT_COLORS = ["#7c3aed", "#0891b2", "#db2777", "#4d7c0f", "#4338ca", "#c2410c"]
+
 #: 颜色
 C_BG = "#ffffff"
 C_TITLE = "#0f172a"
@@ -86,16 +94,21 @@ _SEAT_WORDS = ("政策", "资金", "技术", "电子", "医药", "半导体", "�
                "估值", "盈利", "历史", "情绪")
 
 
-def _short_seat(name: str) -> str:
-    """“正方·政策与基本面” → “正方·政策”；“分析师·电子” → “分析师·电子”。"""
+def _seat_parts(name: str) -> Tuple[str, str]:
+    """席位名 → (泳道短名, 角色)；角色只写“分析师/辩手/Worker”，不写正反方帽子。
+
+    “分析师·电子” → (“电子”, “分析师”)；“正方·政策与基本面” → (“政策”, “辩手”)。
+    """
     name = str(name or "席位").strip()
     side, _, rest = name.partition("·")
     if not rest:
-        return name[:8]
-    for w in _SEAT_WORDS:
-        if w in rest:
-            return f"{side}·{w}"
-    return f"{side}·{rest[:4]}"
+        return name[:8], "Worker"
+    word = next((w for w in _SEAT_WORDS if w in rest), rest[:4])
+    if side == "分析师":
+        return word, "分析师"
+    if side in ("正方", "反方"):
+        return word, "辩手"
+    return f"{side}·{word}", "Worker"
 
 
 
@@ -162,9 +175,7 @@ class FlowTrace:
         # 每个席位一条泳道：Debate 与“每个人”的往返必须各自可见，不能合并成一条
         seat_lanes = []
         for i, full in enumerate(names):
-            short = _short_seat(full)
-            role = "分析师" if "分析师" in full else (
-                "辩手" if ("正方" in full or "反方" in full) else "Worker")
+            short, role = _seat_parts(full)
             seat_lanes.append((f"seat{i + 1}", short, f"{short}\n({role})"))
 
         actors = [
@@ -271,7 +282,7 @@ class FlowTrace:
             actors=actors, messages=msgs,
             notes=[
                 "所有 Agent 不点对点直连：注册 / 取任务 / 回结果都走 Hub（HTTP+长轮询）。",
-                "辩论席之间的“对话”不是 socket：引擎把 transcript 压缩后拼进下一席 prompt。",
+                "每个角色一种颜色，席位与 Debate 的那对往返用该席位自己的颜色。",
                 "本 panel 的收口是 Supervisor；风控官与双审计在子图 B（trade 项目已有，panel 未启用）。",
             ],
             meta={"date": date, "sources": src, "events": n_events,
@@ -427,6 +438,11 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
 
     xs = [x0 + lane_gap * i for i in range(n_actor)]
     x_of = {aid: xs[i] for i, (aid, _) in enumerate(actors)}
+    # 每个角色一种颜色：席位互不撞色，Debate/Supervisor 各有各的色
+    seat_ids = [aid for aid, _ in actors if str(aid).startswith("seat")]
+    color_of = dict(_FIXED_COLORS)
+    for i, aid in enumerate(seat_ids):
+        color_of[aid] = _SEAT_COLORS[i % len(_SEAT_COLORS)]
     actor_w = min(168, max(92, lane_gap - 10))
     actor_h = 58
     y_actor, y_line0 = 170, 228
@@ -453,8 +469,9 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     # 生命线和角色框
     for i, (aid, label) in enumerate(actors):
         x = xs[i]
-        d.line([(x, y_line0), (x, y_line1)], fill=C_LINE, width=2)
-        _box(d, x - actor_w / 2, y_actor, actor_w, actor_h, C_ACTOR, C_ACTOR, 10)
+        c = color_of.get(aid, C_ACTOR)
+        d.line([(x, y_line0), (x, y_line1)], fill=c, width=2)
+        _box(d, x - actor_w / 2, y_actor, actor_w, actor_h, c, c, 10)
         _center_text(d, (x - actor_w / 2, y_actor, x + actor_w / 2,
                          y_actor + actor_h), label, f_actor, "#ffffff")
 
@@ -463,8 +480,16 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
         y = y_start + (m.seq - 1) * step
         if y > y_line1 - 16:
             break
-        color = {"request": C_REQ, "return": C_RET,
-                 "self": C_SELF, "note": C_NOTE}.get(m.kind, C_REQ)
+        if m.kind == "self" or m.src == m.dst:
+            color = C_SELF
+        elif m.loop and (m.src in seat_ids or m.dst in seat_ids):
+            # 席位 ↔ Debate：用该席位自己的颜色，谁在跟 Debate 说话一目了然
+            color = color_of[m.src if m.src in seat_ids else m.dst]
+        elif m.loop:
+            color = color_of.get("supervisor", C_REQ)
+        else:
+            color = {"request": C_REQ, "return": C_RET,
+                     "note": C_NOTE}.get(m.kind, C_REQ)
         sx, tx = x_of[m.src], x_of[m.dst]
         if m.kind == "self" or m.src == m.dst:
             loop = 30

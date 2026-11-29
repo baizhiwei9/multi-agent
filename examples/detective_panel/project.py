@@ -656,7 +656,7 @@ class DetectivePanelReporter(MarkdownReporter):
 
     name = "detective-md"
     project = "detective-panel"
-    title = "正反辩论裁决"
+    title = "多席评议裁决"
 
     def sections(self, context: Dict[str, Any]) -> List[Any]:
         panel = context.get("panel") or {}

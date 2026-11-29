@@ -28,10 +28,19 @@ def test_manifests_include_analysts_on_same_worker():
     assert {"analyst_electronics", "analyst_pharma", "supervisor"} <= caps
 
 
-def test_trade_agent_participants_six():
-    assert len(T.PARTICIPANTS) == 6
+def test_trade_agent_default_is_analysts_only():
+    """默认只要分析师：每人只跟 Debate 对话，不带正/反方帽子。"""
+    assert len(T.PARTICIPANTS) == 2
+    assert T.PARTICIPANTS is T.ANALYST_SEATS
     caps = {p["capability"] for p in T.PARTICIPANTS}
-    assert {"analyst_electronics", "analyst_pharma"} <= caps
+    assert caps == {"analyst_electronics", "analyst_pharma"}
+    assert not any("正方" in p["name"] or "反方" in p["name"] for p in T.PARTICIPANTS)
+
+
+def test_with_debaters_adds_four():
+    assert len(T.DEBATER_SEATS) == 4
+    caps = {p["capability"] for p in T.DEBATER_SEATS}
+    assert caps == {"bull_policy", "bull_flow", "bear_valuation", "bear_memory"}
 
 
 def test_sector_snapshot_marks_missing(monkeypatch):
