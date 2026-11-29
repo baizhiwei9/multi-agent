@@ -39,8 +39,10 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 
 `config/detective_panel.json`：
 
-- `analysts`：**分析师人数 = 这个列表的条数**，每条给 `id` / `name` / `sector` / `etf`；
-  加一条就多一个 Worker（会自动注册能力 `analyst_*__brief`，行业证据也按 `etf` 去抓）。
+- `analysts`：**研究员库 = 这个列表**（电子/医药/宏观/AI），每条给 `id` / `name` / `sector` / `etf`；
+  加一条就多一个 Worker（自动注册 `analyst_*__brief`，行业证据按 `etf` 去抓）。
+- `active`：本次默认派谁（空=全部）；也可命令行 `--analysts 宏观,AI` 临时选，
+  写 id 或名字都认，写错直接报错（不静默换人）。
 - `debates`：`per_seat`（每位分析师一场 debate）｜整数 N（分 N 场，席位轮流分组）｜
   `sessions` 显式清单 `[{"name": "...", "seats": ["capability", ...]}]`。
 - `rounds`：每场轮数；`judge_every_round`：true 时每场每轮让 Supervisor 复核（默认只在最后汇总一次）。

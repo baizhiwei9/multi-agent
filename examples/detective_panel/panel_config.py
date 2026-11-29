@@ -20,6 +20,8 @@ DEFAULT_PATH = ROOT / "config" / "detective_panel.json"
 DEFAULT_ANALYSTS: List[Dict[str, str]] = [
     {"id": "analyst_electronics", "name": "电子", "sector": "电子（半导体）", "etf": "sz159995"},
     {"id": "analyst_pharma", "name": "医药", "sector": "医药", "etf": "sh512010"},
+    {"id": "analyst_macro", "name": "宏观", "sector": "宏观（上证指数）", "etf": "sh000001"},
+    {"id": "analyst_ai", "name": "AI", "sector": "AI（人工智能）", "etf": "sz159819"},
 ]
 
 
@@ -49,6 +51,38 @@ def analyst_specs(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
     return out or list(DEFAULT_ANALYSTS)
 
 
-def sector_etfs(cfg: Optional[Dict[str, Any]] = None) -> List[tuple]:
-    """(行业名, ETF 代码)：只给填了 etf 的分析师抓行业快照，空的算 missing。"""
-    return [(s["sector"], s["etf"]) for s in analyst_specs(cfg) if s["etf"]]
+def active_specs(cfg: Optional[Dict[str, Any]] = None,
+                 wanted: Optional[List[str]] = None) -> List[Dict[str, str]]:
+    """本次派谁上场：wanted（命令行）> 配置的 active > 全部。
+
+    选人时 id 与 name 都认（`analyst_macro` 或 `宏观`）；写错的名字直接报错，
+    不静默换人——选错研究员比报错更糟。
+    """
+    cfg = load_config() if cfg is None else cfg
+    specs = analyst_specs(cfg)
+    picked = [str(w).strip() for w in (wanted or []) if str(w).strip()]
+    if not picked:
+        picked = [str(w).strip() for w in (cfg.get("active") or []) if str(w).strip()]
+    if not picked:
+        return specs
+    out: List[Dict[str, str]] = []
+    unknown: List[str] = []
+    for word in picked:
+        bare = word.split("·")[-1]          # 「分析师·医药」也认
+        hit = next((s for s in specs
+                    if word in (s["id"], s["name"]) or bare == s["name"]), None)
+        if hit is None:
+            unknown.append(word)
+        elif hit not in out:
+            out.append(hit)
+    if unknown:
+        names = "、".join(f"{s['id']}({s['name']})" for s in specs)
+        raise SystemExit(f"找不到研究员：{'、'.join(unknown)}；可选：{names}")
+    return out
+
+
+def sector_etfs(cfg: Optional[Dict[str, Any]] = None,
+                specs: Optional[List[Dict[str, str]]] = None) -> List[tuple]:
+    """(行业名, ETF 代码)：按本次上场的研究员取，空的算 missing。"""
+    rows = specs if specs is not None else analyst_specs(cfg)
+    return [(s["sector"], s["etf"]) for s in rows if s["etf"]]

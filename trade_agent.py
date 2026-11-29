@@ -304,13 +304,13 @@ def _seat_short(name: str) -> str:
     return str(name).split("·")[-1] if "·" in str(name) else str(name)
 
 
-def seats_for(cfg: Dict[str, Any], with_debaters: bool = False) -> List[Dict[str, Any]]:
-    """配置里的 seats（capability 名）→ 席位字典；认不出的直接跳过，不静默换成别的席。"""
-    pool = {c["capability"]: c for c in ANALYST_SEATS + DEBATER_SEATS}
-    caps = [str(c) for c in (cfg.get("seats") or [])]
-    seats = [pool[c] for c in caps if c in pool]
-    if not seats:
-        seats = list(ANALYST_SEATS)
+def seats_for(cfg: Dict[str, Any], with_debaters: bool = False,
+              wanted: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """本次上场的分析师：wanted（--analysts）> 配置 active > 全部；再加可选辩手。"""
+    from examples.detective_panel.panel_config import active_specs
+    specs = active_specs(cfg, wanted)
+    seats = [{"capability": sp["id"], "action": "brief", "role": "analyst",
+              "name": f"分析师·{sp['name']}"} for sp in specs]
     if with_debaters:
         have = {c["capability"] for c in seats}
         seats += [c for c in DEBATER_SEATS if c["capability"] not in have]
@@ -370,11 +370,11 @@ def _sector_etfs() -> List[tuple]:
 _SECTOR_ETFS = _sector_etfs()
 
 
-def sector_snapshot() -> Dict[str, Any]:
-    """行业快照：给两位分析师用的相对强弱；抓不到只记 missing，不中断整局。"""
+def sector_snapshot(etfs: Optional[List[tuple]] = None) -> Dict[str, Any]:
+    """行业快照：给本次上场的研究员用；抓不到只记 missing，不中断整局。"""
     items: Dict[str, Any] = {}
     missing: Dict[str, str] = {}
-    for name, sym in _SECTOR_ETFS:
+    for name, sym in (etfs if etfs is not None else _SECTOR_ETFS):
         try:
             rows = _sina_series(sym)
         except Exception as e:  # noqa: BLE001
@@ -468,11 +468,15 @@ def run(args: argparse.Namespace) -> int:
         if market.get("sources"):
             print(f"   源：{market['sources']}", flush=True)
 
-        # 2b) 行业快照（给两位分析师）；注入的 market.sectors 优先
+        # 2a) panel 配置先读：研究员名单/场次/轮数都要用，行业快照也按“本次上场的人”取
+        cfg = load_panel_config(args.config)
+
+        # 2b) 行业快照（给本次上场的研究员）；注入的 market.sectors 优先
         sectors = market.get("sectors") if isinstance(market.get("sectors"), dict) else None
         if not sectors:
             try:
-                sectors = sector_snapshot()
+                from examples.detective_panel.panel_config import active_specs, sector_etfs
+                sectors = sector_snapshot(sector_etfs(specs=active_specs(cfg, args.analysts)))
             except Exception as e:  # noqa: BLE001
                 sectors = {"items": {}, "missing": {"行业": f"{type(e).__name__}: {e}"}}
         if sectors.get("items"):
@@ -509,8 +513,7 @@ def run(args: argparse.Namespace) -> int:
             "calendar": scan.get("calendar") or [],
         }
         # 4) 辩论：几场 debate 由配置决定（config/detective_panel.json），不改代码
-        cfg = load_panel_config(args.config)
-        seats = seats_for(cfg, args.with_debaters)
+        seats = seats_for(cfg, args.with_debaters, args.analysts)
         rounds = int(args.rounds or cfg.get("rounds") or 3)
         sessions = plan_debates(cfg, seats)
         judge_cfg = ({"capability": "supervisor", "action": "verdict",
@@ -630,6 +633,9 @@ def main(argv=None) -> int:
                     default="国常会,资本市场,A股,MSCI,PMI,美联储,韩国央行,统计局,四大行,工业企业利润",
                     help="逗号分隔的事件关键词")
     ap.add_argument("--topic", default="国常会后 A 股是否开始构筑底部")
+    ap.add_argument("--analysts", default=None,
+                    help="本次用哪些研究员：逗号分隔，写 id 或名字都行"
+                         "（如 宏观,AI）；默认用配置里的 active，未配就是全部")
     ap.add_argument("--config", default=None,
                     help="panel 配置（几场 debate / 几轮 / 席位），默认 config/detective_panel.json"
                          "；也可用 PANEL_CONFIG 指定")
@@ -651,6 +657,9 @@ def main(argv=None) -> int:
     ap.add_argument("--no-diagram", action="store_true",
                     help="不生成 flow.jpg（默认每次运行都生成）")
     args = ap.parse_args(argv)
+    if isinstance(getattr(args, "analysts", None), str):
+        args.analysts = [w.strip() for w in args.analysts.replace("，", ",").split(",")
+                         if w.strip()]
     args.keywords = ",".join(x for x in args.keywords.split(",") if x.strip())
     return run(args)
 

@@ -7,12 +7,15 @@ from examples.detective_panel import project as P
 import trade_agent as T
 
 
-def test_two_analyst_seats_declared():
+def test_analyst_seats_declared_from_registry():
+    """研究员库：电子/医药/宏观/AI 四个能力都注册，都是 ANALYST 侧。"""
     names = [p["name"] for p in P.DETECTIVES]
-    assert sum("分析师" in n for n in names) == 2
     seats = [p for p in P.DETECTIVES if "分析师" in p["name"]]
-    assert {s["capability"] for s in seats} == {"analyst_electronics", "analyst_pharma"}
+    caps = {s["capability"] for s in seats}
+    assert {"analyst_electronics", "analyst_pharma",
+            "analyst_macro", "analyst_ai"} <= caps
     assert all(s.get("side") == "ANALYST" for s in seats)
+    assert sum("分析师" in n for n in names) == len(seats) == 4
 
 
 def test_analyst_prompt_is_neutral():
@@ -29,12 +32,31 @@ def test_manifests_include_analysts_on_same_worker():
 
 
 def test_trade_agent_default_is_analysts_only():
-    """默认只要分析师：每人只跟 Debate 对话，不带正/反方帽子。"""
-    assert len(T.PARTICIPANTS) == 2
+    """默认只要研究员（不带正/反方帽子）；人数从配置来。"""
     assert T.PARTICIPANTS is T.ANALYST_SEATS
     caps = {p["capability"] for p in T.PARTICIPANTS}
-    assert caps == {"analyst_electronics", "analyst_pharma"}
+    assert {"analyst_electronics", "analyst_pharma"} <= caps
+    assert "analyst_macro" in caps and "analyst_ai" in caps
     assert not any("正方" in p["name"] or "反方" in p["name"] for p in T.PARTICIPANTS)
+
+
+def test_pick_analysts_by_name_or_id():
+    """想用哪个研究员就用哪个：--analysts 宏观,AI 或 id 都能选，写错直接报错。"""
+    from examples.detective_panel.panel_config import active_specs
+
+    picked = active_specs({}, ["宏观", "analyst_ai"])
+    assert [s["id"] for s in picked] == ["analyst_macro", "analyst_ai"]
+    only = active_specs({"active": ["分析师·医药"],
+                         "analysts": [s for s in __import__(
+                             "examples.detective_panel.panel_config",
+                             fromlist=["analyst_specs"]).analyst_specs()]}, None)
+    assert [s["id"] for s in only] == ["analyst_pharma"]
+    try:
+        active_specs({}, ["军工"])
+    except SystemExit as exc:
+        assert "找不到研究员" in str(exc)
+    else:
+        raise AssertionError("未知研究员应当报错")
 
 
 def test_with_debaters_adds_four():
@@ -105,14 +127,15 @@ def test_plan_debates_modes():
     """几场 debate 由配置决定：per_seat / 整数 N / 显式 sessions，都不用改代码。"""
     seats = list(T.ANALYST_SEATS)
     per = T.plan_debates({"debates": "per_seat"}, seats)
-    assert [s["name"] for s in per] == ["Debate·电子", "Debate·医药"]
+    assert [s["name"] for s in per] == ["Debate·电子", "Debate·医药",
+                                       "Debate·宏观", "Debate·AI"]
     assert all(len(s["seats"]) == 1 for s in per)
 
     one = T.plan_debates({"debates": 1}, seats)
-    assert len(one) == 1 and len(one[0]["seats"]) == 2
+    assert len(one) == 1 and len(one[0]["seats"]) == len(seats)
 
     two = T.plan_debates({"debates": 2}, seats)
-    assert len(two) == 2 and sum(len(s["seats"]) for s in two) == 2
+    assert len(two) == 2 and sum(len(s["seats"]) for s in two) == len(seats)
 
     fixed = T.plan_debates({"sessions": [{"name": "电子场", "seats": ["analyst_electronics"]}]},
                            seats)
