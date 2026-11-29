@@ -183,6 +183,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--hub", required=True)
     p.add_argument("--name", default="multi-agent-hub")
     p.add_argument("--token", default=None)
+    p.add_argument("--role", action="append", default=None,
+                   help="只暴露这些角色（capability，可重复）：DSH 里一个 Agent 挂一个角色")
 
     p = sub.add_parser("mcp-agent", help="把外部 MCP server 的工具挂到 Hub 上当能力")
     p.add_argument("--hub", required=True)
@@ -507,7 +509,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             time.sleep(1)
 
     if a.cmd == "mcp-server":
-        srv_mcp = MCPServer(hub_url=a.hub, token=_token(a), name=a.name)
+        srv_mcp = MCPServer(hub_url=a.hub, token=_token(a), name=a.name,
+                            only_capabilities=a.role)
         for line in sys.stdin:
             line = line.strip()
             if not line:
