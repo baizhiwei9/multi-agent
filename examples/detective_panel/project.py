@@ -959,6 +959,7 @@ class DetectivePanelProject(Project):
             "topic": params.get("topic") or "",
             "panel": params.get("panel") or {},
             "evidence": params.get("evidence") or {},
+            "triage": params.get("triage") or {},
             # 消息传递图（谁把什么交给了谁）随面板一起交给 Reporter，
             # 报告里必须有一节，而不是只在 JPG 里
             "flow": params.get("flow") or {},
