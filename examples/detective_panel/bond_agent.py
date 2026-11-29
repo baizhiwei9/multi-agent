@@ -146,9 +146,9 @@ def cost_summary(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not usage:
             continue
         model = str(usage.get("model") or "")
-        prompt = int(usage.get("prompt") or 0)
-        cached = int(usage.get("cached") or 0)
-        completion = int(usage.get("completion") or 0)
+        prompt = int(usage.get("prompt_tokens") or usage.get("prompt") or 0)
+        cached = int(usage.get("cached_tokens") or usage.get("cached") or 0)
+        completion = int(usage.get("completion_tokens") or usage.get("completion") or 0)
         price = table.get(model) if isinstance(table.get(model), dict) else None
         if price is None:
             missing.append(model or str(call.get("profile") or "?"))

@@ -217,32 +217,6 @@ def _limits():
 
 
 # ═══════════════════════════════════════════════════════════ 后端
-def _usage_of(data: Dict[str, Any], model: str = "") -> Dict[str, Any]:
-    """把各家的 usage 归一成同一组字段：prompt / completion / total / cached / reasoning / model。
-
-    不归一就各写各的：DeepSeek 回 `prompt_cache_hit_tokens`，OpenAI 回
-    `prompt_tokens_details.cached_tokens`，Anthropic 回 `cache_read_input_tokens`。
-    归一之后成本核算只要认这六个字段，换端点不用改账。
-    """
-    u = data.get("usage") if isinstance(data, dict) else None
-    if not isinstance(u, dict):
-        return {}
-    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
-    comp = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
-    cached = (u.get("prompt_cache_hit_tokens") or details.get("cached_tokens")
-              or u.get("cache_read_input_tokens") or 0)
-    prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
-    completion = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
-    return {
-        "model": model,
-        "prompt": prompt,
-        "completion": completion,
-        "total": int(u.get("total_tokens") or (prompt + completion)),
-        "cached": int(cached or 0),
-        "reasoning": int(comp.get("reasoning_tokens") or 0),
-    }
-
-
 def http_caller(url: Optional[str] = None, model: Optional[str] = None,
                 token: Optional[str] = None,
                 timeout: Optional[float] = None,
@@ -279,12 +253,48 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", errors="replace"))
-        _call.last_usage = _usage_of(data, model)   # 端点回的真实用量（含缓存命中）
+        _call.last_usage = _usage_of(data)      # 给 chat() 读，验证缓存命中率
         try:
             return str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError):
             return json.dumps(data, ensure_ascii=False)
     return _call
+
+
+def _usage_of(data: Any) -> Dict[str, int]:
+    """把各家回包的 usage 归一成 {prompt_tokens, completion_tokens, cached_tokens}。
+
+    前缀缓存是**服务端**自动做的；这里只读命中字段，用来验证“有没有真的命中”：
+    - DeepSeek: usage.prompt_cache_hit_tokens / prompt_cache_miss_tokens
+    - OpenAI:   usage.prompt_tokens_details.cached_tokens
+    - 其它:     usage.cache_hit_tokens（容错）
+    读不到就返回空 dict，不编数字。
+    """
+    raw = (data or {}).get("usage") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    details = raw.get("prompt_tokens_details") or {}
+    cached = raw.get("prompt_cache_hit_tokens")
+    if cached is None and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+    if cached is None:
+        cached = raw.get("cache_hit_tokens")
+    out: Dict[str, int] = {}
+    for key, val in (("prompt_tokens", raw.get("prompt_tokens")),
+                     ("completion_tokens", raw.get("completion_tokens")),
+                     ("cached_tokens", cached)):
+        try:
+            if val is not None:
+                out[key] = int(val)
+        except (TypeError, ValueError):
+            continue
+    miss = raw.get("prompt_cache_miss_tokens")
+    try:
+        if miss is not None:
+            out["cache_miss_tokens"] = int(miss)
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def _normalize_url(url: str) -> str:
@@ -410,12 +420,19 @@ def chat(params: Optional[Dict[str, Any]] = None,
     text = str(text or "")
     out_cut = len(text) > max_out
     kept = text[:max_out]
-    usage = dict(getattr(fn, "last_usage", None) or {})
-    model_used = str(usage.get("model") or p.get("model") or os.environ.get("LLM_MODEL")
+    usage = getattr(fn, "last_usage", None) or {}
+    model_used = str(p.get("model") or os.environ.get("LLM_MODEL")
                      or os.environ.get("AUDIT_LLM_MODEL") or "")
-    if model_used:
-        usage["model"] = model_used
+    if not model_used:
+        try:
+            model_used = str(profile_config(str(p.get("profile") or "chat")).get("model") or "")
+        except Exception:  # noqa: BLE001 - 配置读不到不影响主流程
+            model_used = ""
+    if model_used and isinstance(usage, dict):
+        usage.setdefault("model", model_used)
     return {
+        "usage": usage,
+        "cached_tokens": int(usage.get("cached_tokens") or 0),
         "ok": bool(kept.strip()),
         "text": kept,
         "chars": len(kept),

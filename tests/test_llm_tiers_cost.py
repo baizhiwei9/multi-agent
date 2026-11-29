@@ -42,20 +42,21 @@ def test_usage_normalized_across_vendors():
                           "completion_tokens_details": {"reasoning_tokens": 5}}}
     openai = {"usage": {"prompt_tokens": 100, "completion_tokens": 20,
                         "prompt_tokens_details": {"cached_tokens": 70}}}
-    a, b = L._usage_of(deepseek, "m1"), L._usage_of(openai, "m2")
-    assert a["cached"] == 80 and b["cached"] == 70
-    assert a["reasoning"] == 5 and a["total"] == 120
-    assert L._usage_of({}, "m") == {}
+    a, b = L._usage_of(deepseek), L._usage_of(openai)
+    assert a["cached_tokens"] == 80 and b["cached_tokens"] == 70
+    assert a["prompt_tokens"] == 100 and a["completion_tokens"] == 20
+    assert L._usage_of({}) == {}
 
 
 def test_cost_summary_uses_cached_price_and_flags_unpriced():
     calls = [
         {"profile": "detective_deep",
          "usage": {"model": "deepseek-ai/DeepSeek-V4.1-Flash",
-                   "prompt": 1_000_000, "cached": 500_000, "completion": 0}},
+                   "prompt_tokens": 1_000_000, "cached_tokens": 500_000,
+                   "completion_tokens": 0}},
         {"profile": "detective_fast",
-         "usage": {"model": "THUDM/GLM-4-9B-0414", "prompt": 1000, "cached": 0,
-                   "completion": 100}},
+         "usage": {"model": "THUDM/GLM-4-9B-0414", "prompt_tokens": 1000,
+                   "cached_tokens": 0, "completion_tokens": 100}},
         {"profile": "chat", "usage": {"model": "unknown-model", "prompt": 10,
                                       "cached": 0, "completion": 10}},
     ]
