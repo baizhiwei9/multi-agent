@@ -89,41 +89,47 @@ def _sample(ev: dict) -> tuple:
 FIN_INDUSTRIES = ("银行", "保险", "证券", "多元金融")
 MIN_ROE_ANN = 8.0          # 年化 ROE 下限（%）
 MIN_OCF_TO_NP = 0.5        # 经营现金流 / 净利润 下限
-MAX_DEBT_RATIO = 70.0      # 资产负债率上限（非金融）
+MAX_DEBT_RATIO_HARD = 85.0  # 排雷口径：只拦极高杠杆（非金融）
 
 
 def _fundamental(ev: dict) -> tuple:
-    """财报质量：盈利是否变现、资本回报、杠杆。数据来自 fundamental_probe。"""
+    """财报只做「排雷」，不做好坏排序。
+
+    为什么降级（2026-11-30，用户反例）：光模块 60 日腰斩（新易盛 −44.6%、光迅 −50.5%），
+    但财报是 营收 +178% / 净利 +212% / ROE 44%（中际旭创）——存量质量解释不了边际定价。
+    所以这里只拦三类「账已经坏掉」的极端项，其余一律放行并附带数值供人看：
+
+      亏损（净利润 ≤ 0） · 年报经营现金流为负 · 资产负债率 >85%（金融除外）
+
+    ROE、毛利率、OCF/净利 0~1 之间、负债 70~85 一律**不否决**：
+    扩张期公司现金流为负、ROE 阶段性偏低都是常态，用它们否决会误杀真在扩张的公司。
+    """
     f = ev.get("fund") if isinstance(ev.get("fund"), dict) else None
     if not f:
         return None, "未取到财报"
     period = str(f.get("report_period") or "")
-    months = int(period[4:6]) if len(period) == 8 and period[4:6].isdigit() else 12
-    roe = _num(f.get("roe"))
-    roe_ann = roe * 12.0 / months if (roe is not None and months) else None
-    ocf_np = _num(f.get("ocf_to_np_annual"))   # 只用年报口径，Q3 累计季节性太强
+    np_ = _num(f.get("np"))
+    ocf = _num(f.get("ocf"))
+    ocf_np = _num(f.get("ocf_to_np_annual"))
     debt = _num(f.get("debt_ratio"))
-    rev, npg = _num(f.get("rev_yoy")), _num(f.get("np_yoy"))
+    roe = _num(f.get("roe"))
     industry = str(ev.get("industry") or "")
 
-    # 营收下滑但净利增长 → 可能靠非经常损益/降本，不下结论只要求核
-    if rev is not None and rev < -10 and npg is not None and npg > 0:
-        return None, "营收 %+.0f%% 下滑而净利 %+.0f%% 增长，需核非经常损益" % (rev, npg)
-
     fails = []
-    if ocf_np is not None and ocf_np < MIN_OCF_TO_NP:
-        fails.append("年报经营现金流/净利润 %.2f（<%.1f）" % (ocf_np, MIN_OCF_TO_NP))
-    if roe_ann is not None and roe_ann < MIN_ROE_ANN:
-        fails.append("年化 ROE %.1f%%（<%.0f%%）" % (roe_ann, MIN_ROE_ANN))
-    if (debt is not None and debt > MAX_DEBT_RATIO
+    if np_ is not None and np_ <= 0:
+        fails.append("净利润为负（%s）" % period)
+    if ocf_np is not None and ocf_np < 0:
+        # 只用年报比值判号：当期累计 OCF 为负多半是季节性回款（实测豪鹏、厦门钨业被误杀）
+        fails.append("年报经营现金流为负（OCF/净利 %.2f）" % ocf_np)
+    if (debt is not None and debt > MAX_DEBT_RATIO_HARD
             and not any(k in industry for k in FIN_INDUSTRIES)):
-        fails.append("资产负债率 %.0f%%（>%.0f%%）" % (debt, MAX_DEBT_RATIO))
+        fails.append("资产负债率 %.0f%%（>%.0f%%）" % (debt, MAX_DEBT_RATIO_HARD))
     if fails:
         return False, "；".join(fails)
-    return True, "ROE年化 %.1f%%、年报OCF/净利 %.2f、负债率 %.0f%%（%s）" % (
-        roe_ann if roe_ann is not None else float("nan"),
-        ocf_np if ocf_np is not None else float("nan"),
-        debt if debt is not None else float("nan"), period)
+    return True, "排雷通过（期%s，ROE %s、OCF/净利 %s、负债 %s%%）" % (
+        period, roe if roe is not None else "-",
+        ocf_np if ocf_np is not None else "-",
+        debt if debt is not None else "-")
 
 
 def _valuation(ev: dict) -> tuple:
