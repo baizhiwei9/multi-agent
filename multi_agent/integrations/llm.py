@@ -236,11 +236,17 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
     token = (token or cfg.get("token") or os.environ.get("LLM_TOKEN")
              or os.environ.get("AUDIT_LLM_TOKEN", ""))
     timeout = float(timeout or _limits().timeout_s)
+    temperature = cfg.get("temperature")   # 不填就用端点默认；填了才发，避免改变旧行为
 
     def _call(prompt: str) -> str:
-        body = json.dumps({"model": model, "stream": False,
-                           "messages": [{"role": "user", "content": prompt}]},
-                          ensure_ascii=False).encode("utf-8")
+        payload = {"model": model, "stream": False,
+                   "messages": [{"role": "user", "content": prompt}]}
+        if temperature is not None:
+            try:
+                payload["temperature"] = float(temperature)
+            except (TypeError, ValueError):
+                pass
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -415,6 +421,15 @@ def chat(params: Optional[Dict[str, Any]] = None,
     out_cut = len(text) > max_out
     kept = text[:max_out]
     usage = getattr(fn, "last_usage", None) or {}
+    model_used = str(p.get("model") or os.environ.get("LLM_MODEL")
+                     or os.environ.get("AUDIT_LLM_MODEL") or "")
+    if not model_used:
+        try:
+            model_used = str(profile_config(str(p.get("profile") or "chat")).get("model") or "")
+        except Exception:  # noqa: BLE001 - 配置读不到不影响主流程
+            model_used = ""
+    if model_used and isinstance(usage, dict):
+        usage.setdefault("model", model_used)
     return {
         "usage": usage,
         "cached_tokens": int(usage.get("cached_tokens") or 0),
@@ -422,9 +437,9 @@ def chat(params: Optional[Dict[str, Any]] = None,
         "text": kept,
         "chars": len(kept),
         "est_tokens": int((len(full) + len(kept)) * 0.75),
+        "usage": usage,
         "backend": backend,
-        "model": str(p.get("model") or os.environ.get("LLM_MODEL")
-                     or os.environ.get("AUDIT_LLM_MODEL") or ""),
+        "model": model_used,
         "truncated": prompt_cut or out_cut,
         "prompt_truncated": prompt_cut,
         "output_truncated": out_cut,
