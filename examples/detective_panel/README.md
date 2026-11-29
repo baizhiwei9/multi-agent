@@ -1,6 +1,6 @@
 # 正反辩论（detective_panel）
 
-框架内检索 → 四席两正两反 → 默认 3 轮 → 最后一次裁决。全部 DeepSeek，只有反方用思考模式。
+框架内检索 → 四席两正两反 + 2 位行业分析师（电子/医药） → 默认 3 轮 → 每轮 Supervisor 复核。
 
 ```
 关键词 ─→ news/collect（框架内检索：调 Hub 的 search/*，过滤去重）
@@ -224,7 +224,7 @@ python examples/detective_panel/run_once.py --topic "..." --keywords "..." \
 
 | 文件 | 作用 |
 |---|---|
-| `project.py` | 四席 + 检索官 + 裁决官 + 报告官；`panel_params()` 给出可直接调的参数 |
+| `project.py` | 4 席 + 2 位行业分析师 + 检索官 + Supervisor + 报告官；`panel_params()` 给出可直接调的参数 |
 | `run_once.py` | 一条命令跑完（检索 → 辩论 → 报告 → 成本） |
 | `run_demo.py` | 零依赖端到端演示（内存 Hub，不检索） |
 | `serve_panel.py` | 常驻服务：Hub + N worker，打印 DSH 的 MCP 配置 |

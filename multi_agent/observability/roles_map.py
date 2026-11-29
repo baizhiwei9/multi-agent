@@ -52,7 +52,7 @@ def render(out_path: str | Path) -> None:
     d.text((dx + 18, dy + 12), "Developer / Worker（干活）", font=f_node, fill=C_TITLE)
     boxes = [
         (180, "EventScout\n多源爬虫 + 事件官"),
-        (700, "4 席辩论\nbull / bear"),
+        (700, "N 席辩论\nbull / bear / 分析师"),
         (1220, "行情快照\n东财日线"),
     ]
     for bx, label in boxes:
@@ -134,7 +134,7 @@ def render(out_path: str | Path) -> None:
            "代码已对齐：capability=supervisor 是经理/终审；capability=handoff 是送审/台账。",
            font=f_small, fill=C_TITLE)
     d.text((60, 1122),
-           "Debate 每轮后把 4 席发言交给 Supervisor 复核；前 N-1 次复核回灌下一轮（默认 3 轮 → 回灌 2 次）。",
+           "Debate 每轮后把全部席位发言交给 Supervisor 复核；前 N-1 次复核回灌下一轮（默认 3 轮 → 回灌 2 次）。",
            font=f_small, fill=C_TITLE)
     d.text((60, 1154),
            "风控官 / 审计 A / 审计 B(J) 仍在 futures_balance，panel 未启用；Coordinator 由 Trade Agent 承担。",

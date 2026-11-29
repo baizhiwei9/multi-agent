@@ -25,10 +25,10 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 角色 | capability | 本 panel | 职责 |
 |---|---|---|---|
 | **Coordinator** | `coordinator`（由 Trade Agent 承担） | 已启用 | 接活、拆步骤、往下派；不干活 |
-| **Developer / Worker** | EventScout / 4 席 / 行情 | 已启用 | 干活：事件、辩论、行情 |
+| **Developer / Worker** | EventScout / 6 席（4 辩手 + 2 分析师）/ 行情 | 已启用 | 干活：事件、辩论、行情 |
 | **Supervisor（经理/终审）** | `supervisor` / `verdict` | 已启用 | 每轮复核 + 最后签发；**不是** pack |
 | **Handoff（送审/台账）** | `handoff` / `pack, ledger` | 已启用 | 把事件+行情压成送审件、记台账 |
-| Debate | `debate` / `run` | 已启用 | 4 席 × N 轮；把 Supervisor 复核回灌下一轮 |
+| Debate | `debate` / `run` | 已启用 | 6 席 × N 轮；把 Supervisor 复核回灌下一轮 |
 | Judge/裁决 | 已并入 Supervisor | — | 旧名字 `judge` 已改成 `supervisor` |
 | 风控官 / 审计 A / 审计 B(J) | `risk` / `auditor` / `J` | **未启用** | 在 `futures_balance`；见子图 B |
 
@@ -38,7 +38,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 ## 3. 默认轮数与“和 Supervisor 讨论”
 
 - **默认 3 轮**（`trade_agent.py` 与 `panel_params` 都是 3；`limits.debate.max_rounds=10` 只是上限）。
-- `judge_every_round=True`：每轮 4 席发言后，Supervisor 复核一次；3 轮 = **3 次复核**。
+- `judge_every_round=True`：每轮全部席位发言后，Supervisor 复核一次；3 轮 = **3 次复核**。
 - 前 2 次复核（R1、R2）通过 `supervisor_feedback` 回灌给下一轮；所以 3 轮里 **Debate 至少收到 2 次 Supervisor 反馈**，R3 是终审。
 - 实跑验证：R2/R3 的 8 条发言全部明确写了“回应经理/监理上一轮复核”，不是各说各话。
 - `judge_stop_on_converge`：Trade Agent 设为 `False`（强制跑满 3 轮）；通用 panel 默认 `True`，保留 `judge_converged` 早停。
@@ -56,10 +56,10 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 7 | Hub → TA/Coordinator | 事件结果 |
 | 8 | TA/Coordinator → Handoff | `pack(events_digest + 行情)` |
 | 9 | Handoff → TA/Coordinator | `{payload(brief), chars, truncated, notes}` |
-| 10 | TA/Coordinator → Hub | `debate/run {4 席, 3 轮, judge_every_round=true}` |
+| 10 | TA/Coordinator → Hub | `debate/run {6 席, 3 轮, judge_every_round=true}` |
 | 11 | Hub → Debate | 派发 panel |
-| 12 | Debate → 四席 | 每轮每席 `speak(round, transcript, supervisor_feedback)`；共 12 次 |
-| 13 | Debate → Supervisor | `review(round r)`：每轮 4 席后复核（loop 1..3） |
+| 12 | Debate → 六席 | 每轮每席 `speak(round, transcript, supervisor_feedback)`；共 18 次 |
+| 13 | Debate → Supervisor | `review(round r)`：每轮 6 席后复核（loop 1..3） |
 | 14 | Supervisor → Debate | `verdict + critique`：3 次；前 2 次回灌下一轮 |
 | 15 | Debate → Hub | panel result（12 条发言 + 3 次复核） |
 | 16 | Hub → TA/Coordinator | transcript + supervisor verdict |
@@ -69,7 +69,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 20 | TA/Coordinator → 自己 | 落盘 + 渲染 `flow.jpg` |
 
 > **Agent 之间没有点对点 socket**：注册 / 取任务 / 回结果全部走 Hub（HTTP + 长轮询）；
-> 四席之间的“对话”是引擎把 transcript 拼进下一席 prompt，不是直连。
+> 席位之间的“对话”是引擎把 transcript 拼进下一席 prompt，不是直连。
 
 ## 5. 图怎么读
 

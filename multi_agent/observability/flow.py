@@ -6,7 +6,7 @@
 `FlowTrace`（角色 + 消息 + 载荷摘要），再画成序列图：
 
     Trade Agent → Hub → EventScout → 数据源
-    Trade Agent → Hub → Debate → 4 席 → Judge → Reporter
+    Trade Agent → Hub → Debate（N 席，可含行业分析师） → Judge → Reporter
 
 用法
 ----
@@ -139,6 +139,7 @@ class FlowTrace:
             ("sources", "数据源\n(6 源)"),
             ("handoff", "Handoff\n(送审/台账)"),
             ("debate", "Debate\n(评议器)"),
+            ("analysts", "Analysts\n(行业)"),
             ("supervisor", "Supervisor\n(经理/终审)"),
             ("report", "Reporter\n(报告)"),
         ]
@@ -147,6 +148,8 @@ class FlowTrace:
         if not n_people:
             n_people = len({str(t.get("speaker") or "")
                             for t in (debate.get("transcript") or [])}) or 4
+        names = [str(n) for n in (debate.get("participants") or [])]
+        analysts = [n for n in names if "分析师" in n]
         has_scan = bool(scan.get("date") or n_events or n_sched or keywords)
         has_brief = bool(brief_chars)
 
@@ -180,6 +183,10 @@ class FlowTrace:
                 f"{n_people} 席 × {rounds} 轮；calendar={n_cal}", "request"),
             Msg("hub", "debate", "派发 panel",
                 "participants / judge / context.evidence", "request"),
+            *([Msg("debate", "analysts", "派行业问题",
+                   f"{len(analysts)} 位：" + "、".join(analysts), "request"),
+               Msg("analysts", "debate", "行业证据 + 倾向",
+                   "sectors.* / 景气与政策边际", "return")] if analysts else []),
             Msg("debate", "debate", "speak(round, transcript)",
                 f"每轮每席一次；共 {speeches} 次", "self"),
             Msg("debate", "supervisor", "review(round r)",

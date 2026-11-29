@@ -8,7 +8,7 @@
     正方（提"该做"）  政策与基本面 bull_policy / 资金与技术 bull_flow
     反方（提"不该做"）估值与盈利 bear_valuation / 历史与情绪反证 bear_memory
 
-    4 席 × 3 轮 = 12 条发言 + 最后 1 次裁决 = 13 次模型调用
+    4 席（2 正 2 反）+ 2 位行业分析师 = 6 席；6 × 3 轮 = 18 条发言 + 3 次复核 = 21 次模型调用
 
 检索在框架内：关键词进，事件出
 ------------------------------
@@ -37,7 +37,7 @@
 1. 所有席位只读同一份 `evidence`，不许自己找数——不统一证据，四个 Agent 会各编一套。
 2. 未配模型端点时不许假装跑过：发言带 `【模拟·未配模型】`，报告标"结论不作数"。
 3. 上限由 `config/limits.json` 的 `debate` 段控制（participants 6 / speeches 24 /
-   rounds 10）；4 席 × 3 轮 = 12 条，留出裁决与重试余量。
+   rounds 10）；6 席 × 3 轮 = 18 条，仍在 24 条硬闸内，留出复核与重试余量。
 
 引擎口径（别写错，否则立场恒为 None、裁决恒为 MODIFY）
    BULL → stance 看多, decision APPROVE
@@ -101,6 +101,26 @@ DETECTIVES: List[Dict[str, Any]] = [
                       "涨停家数与炸板率是否只是脉冲",
                       "成交额放大是否可持续",
                       "期权 PCR / 偏斜是否已转向乐观（乐观即拥挤）"],
+    },
+    {
+        "capability": "analyst_electronics", "action": "brief", "name": "分析师·电子",
+        "profile": "detective_fast", "side": "ANALYST",
+        "focus": "电子/半导体行业分析师：景气、订单与库存、价格与产能、政策与出口管制；"
+                 "与 Supervisor 注册在同一 worker（同一 agent 进程）",
+        "checklist": ["电子板块近 20 日相对上证/沪深300 的强弱（sectors 字段）",
+                      "半导体/AI 链的订单、稼动率与库存周期，证据里有没有体现",
+                      "出口管制/国产替代/关税对供需的边际影响",
+                      "当前估值位置与盈利预期，哪个更可能先动"],
+    },
+    {
+        "capability": "analyst_pharma", "action": "brief", "name": "分析师·医药",
+        "profile": "detective_fast", "side": "ANALYST",
+        "focus": "医药行业分析师：集采/医保谈判、创新药出海、估值与机构仓位；"
+                 "与 Supervisor 注册在同一 worker（同一 agent 进程）",
+        "checklist": ["医药板块近 20 日相对强弱与量能（sectors 字段）",
+                      "集采/医保谈判/创新药出海的边际变化",
+                      "板块估值分位与机构仓位线索（证据有什么写什么）",
+                      "防御属性：大盘下跌时相对抗跌是否成立"],
     },
 ]
 
@@ -264,10 +284,19 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     rnd = params.get("round") or 1
     checklist = "\n".join(f"  {i}. {c}" for i, c in enumerate(person["checklist"], 1))
     side = person.get("side") or ""
-    stance_hint = ("你这一席负责**支持**（BULL）：给出该做的理由与触发条件，"
-                   "但不许编证据。" if side == "BULL" else
-                   "你这一席负责**反对**（BEAR）：专挑站不住的地方，给出证伪阈值，"
-                   "但不许为了反对而反对。")
+    if side == "BULL":
+        stance_hint = ("你这一席负责**支持**（BULL）：给出该做的理由与触发条件，"
+                       "但不许编证据。")
+        seat_line = f"你是{side}席，改主意也要说清依据"
+    elif side == "BEAR":
+        stance_hint = ("你这一席负责**反对**（BEAR）：专挑站不住的地方，给出证伪阈值，"
+                       "但不许为了反对而反对。")
+        seat_line = f"你是{side}席，改主意也要说清依据"
+    else:
+        stance_hint = ("你是**行业分析师**（不预设立场）：只就行业景气、价格/订单、"
+                       "政策边际与估值位置给判断；可以给倾向，但要写清成立条件与证伪阈值；"
+                       "不许编证据，也不替多空双方站台。")
+        seat_line = "倾向可以有，但要写清条件；没有行业数据就直说缺"
     parts = [
         f"议题：{topic}",
         f"你的席位：{person['name']}（{side}）。{stance_hint}",
@@ -289,7 +318,7 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     parts += [
         "",
         "只输出三行，不要寒暄、不要复述证据全文：",
-        f"立场：BULL / BEAR / NEUTRAL（你是{side}席，改主意也要说清依据）",
+        f"立场：BULL / BEAR / NEUTRAL（{seat_line}）",
         "依据：（≤3 条，每条必须写明引用了哪个证据字段）",
         "证伪条件：（什么情况发生就说明你这个立场错了）",
         "",
@@ -662,6 +691,11 @@ class DetectivePanelReporter(MarkdownReporter):
                 parts.append(f"{name} {v.get('close')}"
                              + (f"({chg:+.2f}%)" if isinstance(chg, (int, float)) else ""))
             ev_lines.append(f"- 行情（as_of {market.get('as_of') or '—'}）：" + "、".join(parts))
+        sectors = evidence.get("sectors") or {}
+        for name, v in (sectors.get("items") or {}).items():
+            ev_lines.append(f"- 行业 {name}（{v.get('code')}）：收 {v.get('close')}，"
+                            f"当日 {v.get('chg_pct')}%，20 日 {v.get('ret20')}%，"
+                            f"距 MA20 {v.get('dev_ma20_pct')}%")
         hist = market.get("history") or {}
         ma_parts = [f"{k} MA40 {v.get('ma40')}（偏离 {v.get('dev_ma40_pct')}%）"
                     for k, v in list(hist.items())[:4] if v.get("ma40") is not None]
@@ -703,7 +737,7 @@ class DetectivePanelReporter(MarkdownReporter):
 class DetectivePanelProject(Project):
     name = "detective-panel"
     title = "正反辩论裁决"
-    description = "框架内检索 → 两正两反四席 → 默认 3 轮 → 最后一次裁决 → 报告"
+    description = "框架内检索 → 两正两反四席 + 2 位行业分析师 → 默认 3 轮 → 每轮复核 → 报告"
     audit_project: Optional[str] = None
     default_params = {"topic": "（未给议题）"}
 
@@ -822,7 +856,7 @@ def panel_params(topic: str, evidence: Dict[str, Any], max_rounds: int = 3,
                  models: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """直接喂给 `debate/run` 的参数（DSH 侧 MCP tool 调的就是这一份）。
 
-    · `max_rounds=3`：默认 3 轮；4 席 × 3 轮 = 12 条发言，engine 上限 24。
+    · `max_rounds=3`：默认 3 轮；6 席 × 3 轮 = 18 条发言，engine 上限 24。
     · `judge_every_round=False`：只在最后一轮裁一次，省掉中间 2 次裁决调用。
     · `models`：按 capability 覆盖档位（DSH 可以用它指定谁用思考模式）。
     """

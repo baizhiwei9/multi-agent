@@ -7,7 +7,7 @@
     1. events__scan   事件侦察官：爬虫按关键词搜「这一天」的新闻 → 事件包 + 未来日历
     2. 行情           注入优先（--market-cmd / --market-json）；没注入才自己抓：
                       东财（带重试）→ 新浪（兜底）；单个指数失败只记 missing，不中断
-    3. debate__run    4 席 × N 轮辩论，context.evidence.calendar 由第 1 步注入
+    3. debate__run    4 席（2 正 2 反）+ 2 位行业分析师 × N 轮，calendar 由第 1 步注入
     4. report__build  出 Markdown 报告
     5. 落盘           event_scan.json / trade_result.json / trade_report.md
 
@@ -261,11 +261,46 @@ PARTICIPANTS = [
      "name": "正方·政策与基本面"},
     {"capability": "bull_flow", "action": "argue", "role": "bull",
      "name": "正方·资金与技术"},
+    {"capability": "analyst_electronics", "action": "brief", "role": "analyst",
+     "name": "分析师·电子"},
+    {"capability": "analyst_pharma", "action": "brief", "role": "analyst",
+     "name": "分析师·医药"},
     {"capability": "bear_valuation", "action": "argue", "role": "bear",
      "name": "反方·估值与盈利"},
     {"capability": "bear_memory", "action": "argue", "role": "bear",
      "name": "反方·历史与情绪反证"},
 ]
+
+
+#: 行业分析师的代理标的：电子（芯片 ETF）/ 医药；（新浪日线，失败记 missing）
+_SECTOR_ETFS = [("电子（半导体）", "sz159995"), ("医药", "sh512010")]
+
+
+def sector_snapshot() -> Dict[str, Any]:
+    """行业快照：给两位分析师用的相对强弱；抓不到只记 missing，不中断整局。"""
+    items: Dict[str, Any] = {}
+    missing: Dict[str, str] = {}
+    for name, sym in _SECTOR_ETFS:
+        try:
+            rows = _sina_series(sym)
+        except Exception as e:  # noqa: BLE001
+            missing[name] = f"{type(e).__name__}: {e}"
+            continue
+        closes = [r[1] for r in rows]
+        if len(closes) < 25:
+            missing[name] = "样本不足（<25 根日线）"
+            continue
+        close, prev = closes[-1], closes[-2]
+        ma20 = sum(closes[-20:]) / 20
+        ma40 = (sum(closes[-40:]) / 40 if len(closes) >= 40
+                else sum(closes) / len(closes))
+        items[name] = {"code": sym, "close": round(close, 3),
+                       "chg_pct": round((close / prev - 1) * 100, 2),
+                       "ret20": round((close / closes[-21] - 1) * 100, 2),
+                       "dev_ma20_pct": round((close / ma20 - 1) * 100, 2),
+                       "dev_ma40_pct": round((close / ma40 - 1) * 100, 2),
+                       "above_ma20": close > ma20, "above_ma40": close > ma40}
+    return {"items": items, "missing": missing, "source": "sina-daily(ETF)"}
 
 
 def _brief_text(scan: Dict[str, Any], market: Dict[str, Any]) -> str:
@@ -279,6 +314,15 @@ def _brief_text(scan: Dict[str, Any], market: Dict[str, Any]) -> str:
         chg_txt = f"{chg:+.2f}%" if isinstance(chg, (int, float)) else "—"
         lines.append(f"- {name}: close={v.get('close')}，"
                      f"chg={chg_txt}，成交={v.get('amount_yi')}亿")
+    lines.append("")
+    lines.append("## 行业（分析师用）")
+    sec = (market or {}).get("sectors") or {}
+    if not (sec.get("items") or {}):
+        lines.append("- （无行业快照：分析师只按事件与日历判断）")
+    for name, v in (sec.get("items") or {}).items():
+        lines.append(f"- {name}（{v.get('code')}）：收 {v.get('close')}，"
+                     f"当日 {v.get('chg_pct')}%，20 日 {v.get('ret20')}%，"
+                     f"距 MA20 {v.get('dev_ma20_pct')}%")
     lines.append("")
     lines.append("## 未来日历")
     for c in scan.get("calendar") or []:
@@ -330,6 +374,21 @@ def run(args: argparse.Namespace) -> int:
         if market.get("sources"):
             print(f"   源：{market['sources']}", flush=True)
 
+        # 2b) 行业快照（给两位分析师）；注入的 market.sectors 优先
+        sectors = market.get("sectors") if isinstance(market.get("sectors"), dict) else None
+        if not sectors:
+            try:
+                sectors = sector_snapshot()
+            except Exception as e:  # noqa: BLE001
+                sectors = {"items": {}, "missing": {"行业": f"{type(e).__name__}: {e}"}}
+        if sectors.get("items"):
+            txt = "、".join(
+                f"{k} {v.get('chg_pct'):+.2f}%（20日 {v.get('ret20'):+.1f}%）"
+                for k, v in sectors["items"].items())
+            print(f"   行业：{txt}", flush=True)
+        for k, why in (sectors.get("missing") or {}).items():
+            print(f"   缺行业 {k}：{why}", flush=True)
+
         # 3) 监理：把事件 + 行情压成送审件（零 token，超长截断）
         brief = ""
         sup: Dict[str, Any] = {}
@@ -350,6 +409,7 @@ def run(args: argparse.Namespace) -> int:
         evidence = {
             "as_of": args.date,
             "market": market,
+            "sectors": sectors,
             "events_digest": scan.get("digest") or "",
             "supervisor_brief": brief,
             "calendar": scan.get("calendar") or [],
@@ -377,8 +437,8 @@ def run(args: argparse.Namespace) -> int:
                 },
             },
         }
-        print(f"④ debate__run：{args.rounds} 轮 × 4 席（calendar 已注入 "
-              f"{len(evidence['calendar'])} 条）…", flush=True)
+        print(f"④ debate__run：{args.rounds} 轮 × {len(PARTICIPANTS)} 席"
+              f"（calendar 已注入 {len(evidence['calendar'])} 条）…", flush=True)
         result = m.tool("debate__run", params, timeout=2500)
         print(f"   轮次 {result.get('rounds')} / 发言 {len(result.get('transcript') or [])} / "
               f"决策 {result.get('decision')}", flush=True)
