@@ -132,6 +132,18 @@ def _fundamental(ev: dict) -> tuple:
         debt if debt is not None else "-")
 
 
+def _valuation_pct(ev: dict) -> tuple:
+    """估值分位：只出提示，**永不否决**（分位高≠不能买，成长股可长期停留高分位）。"""
+    v = ev.get("val") if isinstance(ev.get("val"), dict) else None
+    if not v:
+        return None, "无估值分位"
+    pp, pe = _num(v.get("pe_pct5y")), _num(v.get("pe_ttm"))
+    if pp is None or pe is None:
+        return None, "无 PE 分位"
+    tag = "偏贵" if pp >= 80 else ("偏便宜" if pp <= 30 else "中性")
+    return None, "PE %.1f 处近5年 %.0f%% 分位（%s）" % (pe, pp, tag)
+
+
 def _valuation(ev: dict) -> tuple:
     pe_ttm = _num(ev.get("pe_ttm"))
     fwd = _num(ev.get("forward_pe")) or _num(ev.get("pe27E"))
@@ -179,8 +191,9 @@ def judge_pick(pick: dict, seat_asof: str, baseline: str, stance: str) -> dict:
     gate_note = ""
     if stance and stance != "hold":
         gate_note = "闸门 %s：即使个股结构成立也不能开新仓" % stance
+    note = _valuation_pct(ev)[1]
     return {"code": pick.get("code"), "name": pick.get("name"), "verdict": verdict,
-            "why": why, "gate": gate_note,
+            "why": why, "gate": gate_note, "note": note,
             "checks": {k: {"ok": v[0], "detail": v[1]} for k, v in checks.items()}}
 
 
