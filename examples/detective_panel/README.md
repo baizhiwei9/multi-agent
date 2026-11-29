@@ -1,6 +1,7 @@
 # 正反辩论（detective_panel）
 
-框架内检索 → 四席两正两反 → 默认 3 轮 → 最后一次裁决。全部 DeepSeek，只有反方用思考模式。
+框架内检索 → 分析师（人数由 `config/detective_panel.json` 的 `analysts` 决定）各与一场 Debate 对话
+→ 讨论完交给 Supervisor（经理）汇总 → 出报告。
 
 ```
 关键词 ─→ news/collect（框架内检索：调 Hub 的 search/*，过滤去重）
@@ -224,7 +225,7 @@ python examples/detective_panel/run_once.py --topic "..." --keywords "..." \
 
 | 文件 | 作用 |
 |---|---|
-| `project.py` | 四席 + 检索官 + 裁决官 + 报告官；`panel_params()` 给出可直接调的参数 |
+| `project.py` | 辩手 4 席（可选）+ 分析师（按配置生成）+ 检索官 + Supervisor + 报告官 |
 | `run_once.py` | 一条命令跑完（检索 → 辩论 → 报告 → 成本） |
 | `run_demo.py` | 零依赖端到端演示（内存 Hub，不检索） |
 | `serve_panel.py` | 常驻服务：Hub + N worker，打印 DSH 的 MCP 配置 |
@@ -236,3 +237,10 @@ python examples/detective_panel/run_once.py --topic "..." --keywords "..." \
 - 只做讨论与裁决，不构成投资建议；证据空着时的结论一律不作数。
 - 位置在 `multi-agent` 公开仓，**不得引用私有库**。
 - 席位/轮次/字数/token 上限在 `config/limits.json` 的 `debate` 段，改配置不改代码。
+- **用哪个研究员**：`--analysts 宏观,AI`（或配置 `active: ["analyst_macro"]`），不写就是全部。
+- **新闻先评估再进评议**：`news__triage` 给每条打交易重要性分（0–10），只留过线的（默认 ≥6、最多 12 条），
+  报告里有“新闻评估”一节；模型不可用时按上游分值兜底并标 degraded。
+- **几场 debate、几个分析师** 在 `config/detective_panel.json`：
+  `analysts` 一条一个人（加一条就多一个 Worker，ETF 也在这填）；`debates` 取
+  `per_seat`（每位分析师一场）/ 整数 N（分 N 场）/ `sessions` 显式清单；`rounds` 轮数。
+  改这个文件即可，不用动 `project.py` / `trade_agent.py`。

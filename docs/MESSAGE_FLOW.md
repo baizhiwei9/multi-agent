@@ -25,51 +25,67 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 角色 | capability | 本 panel | 职责 |
 |---|---|---|---|
 | **Coordinator** | `coordinator`（由 Trade Agent 承担） | 已启用 | 接活、拆步骤、往下派；不干活 |
-| **Developer / Worker** | EventScout / 4 席 / 行情 | 已启用 | 干活：事件、辩论、行情 |
+| **Developer / Worker** | EventScout / News（取数+重要性评估）/ 分析师（人数见 `config/detective_panel.json`；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、筛新闻、评议、行情 |
 | **Supervisor（经理/终审）** | `supervisor` / `verdict` | 已启用 | 每轮复核 + 最后签发；**不是** pack |
 | **Handoff（送审/台账）** | `handoff` / `pack, ledger` | 已启用 | 把事件+行情压成送审件、记台账 |
-| Debate | `debate` / `run` | 已启用 | 4 席 × N 轮；把 Supervisor 复核回灌下一轮 |
+| Debate | `debate` / `run` | 已启用 | 6 席 × N 轮；把 Supervisor 复核回灌下一轮 |
 | Judge/裁决 | 已并入 Supervisor | — | 旧名字 `judge` 已改成 `supervisor` |
 | 风控官 / 审计 A / 审计 B(J) | `risk` / `auditor` / `J` | **未启用** | 在 `futures_balance`；见子图 B |
 
 - 改名对照：`judge` → `supervisor`；`supervisor`（pack/ledger）→ `handoff`。
 - MCP 工具：`supervisor__verdict`、`handoff__pack`、`handoff__ledger`。
 
-## 3. 默认轮数与“和 Supervisor 讨论”
+## 2.4 新闻评估（triage）：先把噪音挡在外面
+
+抓完新闻不直接进评议：`news__triage` 先给每条打 0–10 的**交易重要性**分，写一句“影响哪个变量”，
+只把 `>= min_score`（默认 6）的送进证据包，最多留 12 条；模型不可用时按上游分值兜底并标 `degraded`，
+不假装评估过。报告里有“新闻评估（重要性过滤）”一节，图里有 `News(新闻评估)` 泳道。
+
+## 2.5 配置（改 JSON，不改代码）
+
+`config/detective_panel.json`：
+
+- `analysts`：**研究员库 = 这个列表**（电子/医药/宏观/AI），每条给 `id` / `name` / `sector` / `etf`；
+  加一条就多一个 Worker（自动注册 `analyst_*__brief`，行业证据按 `etf` 去抓）。
+- `active`：本次默认派谁（空=全部）；也可命令行 `--analysts 宏观,AI` 临时选，
+  写 id 或名字都认，写错直接报错（不静默换人）。
+- `debates`：`per_seat`（每位分析师一场 debate）｜整数 N（分 N 场，席位轮流分组）｜
+  `sessions` 显式清单 `[{"name": "...", "seats": ["capability", ...]}]`。
+- `rounds`：每场轮数；`judge_every_round`：true 时每场每轮让 Supervisor 复核（默认只在最后汇总一次）。
+- 优先级：命令行 `--config` > 环境变量 `PANEL_CONFIG` > 上面这个文件。
+
+## 3. 轮数、汇报与出报告的先后
+
+**讨论 → 经理汇总 → 报告**，这三步是硬顺序：`trade_agent` 跑完所有 debate 场次后，
+必须调一次 `supervisor__verdict`（把各场 transcript 合并成一份汇总稿）拿到经理裁决，
+才允许进 `report/build`；图里第 40–42 条消息就是“提交经理汇总 → 汇总（经理）→ 经理汇总裁决”。
+
+
 
 - **默认 3 轮**（`trade_agent.py` 与 `panel_params` 都是 3；`limits.debate.max_rounds=10` 只是上限）。
-- `judge_every_round=True`：每轮 4 席发言后，Supervisor 复核一次；3 轮 = **3 次复核**。
+- **默认席位只有分析师**（电子/医药）：每个人只跟 Debate 对话，不带正/反方帽子；要正反对辩加 `--with-debaters`。
+- **每个席位每轮 1 次**：2 席 × 3 轮 = **6 条发言**（带辩手时 6 席 × 3 轮 = 18 条）；图上逐轮画出来
+  （R1/R2/R3 各有“派题/发言”一对往返），不是只在一条泳道里写“共 3 次”。
+- **每个角色一种颜色**：席位与 Debate 的那对往返用该席位自己的颜色（电子紫、医药青…），
+  Debate 红、Supervisor 琥珀、Reporter 绿，一眼分清谁在说话。
+- `judge_every_round=True`：每轮全部席位发言后，Supervisor 复核一次；3 轮 = **3 次复核**。
 - 前 2 次复核（R1、R2）通过 `supervisor_feedback` 回灌给下一轮；所以 3 轮里 **Debate 至少收到 2 次 Supervisor 反馈**，R3 是终审。
-- 实跑验证：R2/R3 的 8 条发言全部明确写了“回应经理/监理上一轮复核”，不是各说各话。
 - `judge_stop_on_converge`：Trade Agent 设为 `False`（强制跑满 3 轮）；通用 panel 默认 `True`，保留 `judge_converged` 早停。
+- **消息图先交给 Reporter 再落盘**：Trade Agent 在 `report/build` 之前就把 `flow trace`（59 条消息）传给 Reporter，
+  报告里有一节“消息流程图（Debate ⇄ 每个 Worker × N 轮 → Reporter）”；`flow.jpg` / `flow_trace.json` 只是同一份 trace 的图与机器可读副本。
 
-## 4. 消息清单（2026-11-27 实跑，3 轮 / 12 条发言 / 20 条消息）
+## 4. 消息清单（2026-11-27 实跑，6 席 × 3 轮，59 条消息）
 
 | # | 从 → 到 | 传的是什么 |
 |---|---|---|
-| 1 | TA/Coordinator → Hub | `events/scan {date, keywords, horizon}` |
-| 2 | Hub → EventScout | 派发 `events/scan` |
-| 3 | EventScout → 数据源 | 6 源并行爬取（只收当天） |
-| 4 | 数据源 → EventScout | `{title, content, published, url, source}` + 各源条数 |
-| 5 | EventScout → 自己 | EventOfficer：规则 + 事实 → 未来日历 |
-| 6 | EventScout → Hub | `{events, scheduled, digest, calendar}` |
-| 7 | Hub → TA/Coordinator | 事件结果 |
-| 8 | TA/Coordinator → Handoff | `pack(events_digest + 行情)` |
-| 9 | Handoff → TA/Coordinator | `{payload(brief), chars, truncated, notes}` |
-| 10 | TA/Coordinator → Hub | `debate/run {4 席, 3 轮, judge_every_round=true}` |
-| 11 | Hub → Debate | 派发 panel |
-| 12 | Debate → 四席 | 每轮每席 `speak(round, transcript, supervisor_feedback)`；共 12 次 |
-| 13 | Debate → Supervisor | `review(round r)`：每轮 4 席后复核（loop 1..3） |
-| 14 | Supervisor → Debate | `verdict + critique`：3 次；前 2 次回灌下一轮 |
-| 15 | Debate → Hub | panel result（12 条发言 + 3 次复核） |
-| 16 | Hub → TA/Coordinator | transcript + supervisor verdict |
-| 17 | TA/Coordinator → Hub | `report/build` |
-| 18 | Hub → Reporter | panel result |
-| 19 | Reporter → TA/Coordinator | Markdown |
-| 20 | TA/Coordinator → 自己 | 落盘 + 渲染 `flow.jpg` |
+| 1–7 | TA → Hub → EventScout → 数据源 | `events/scan` 派发、6 源爬取、EventOfficer 补日历、结果回传 |
+| 8–9 | TA ⇄ Handoff | `pack(events_digest + 行情)` → 送审件 |
+| 10–11 | TA → Hub → Debate | `debate/run {6 席, 3 轮, judge_every_round}` |
+| 12–53 | **Debate ⇄ 6 席 × 3 轮** | 每轮逐席：`派题 R{r}`（行业/正方/反方问题）→ `发言 R{r}`（字数/立场）；每轮末 `复核 R{r}` → `裁决 R{r}`（前两轮回灌） |
+| 54–55 | Debate → Hub → TA | 18 条发言 + 裁决 + 预算 |
+| 56–59 | TA → Hub → **Reporter** → TA → 自己 | `report/build`（panel + flow trace）→ Markdown（含消息流程图）→ 落盘 `trade_report.md / flow_trace.json / flow.jpg` |
 
-> **Agent 之间没有点对点 socket**：注册 / 取任务 / 回结果全部走 Hub（HTTP + 长轮询）；
-> 四席之间的“对话”是引擎把 transcript 拼进下一席 prompt，不是直连。
+> 完整 59 行（逐条 seq / 载荷）在报告的“消息流程图”一节与 `flow_trace.json` 里；图见 `flow.jpg`。
 
 ## 5. 图怎么读
 

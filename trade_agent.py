@@ -7,7 +7,7 @@
     1. events__scan   事件侦察官：爬虫按关键词搜「这一天」的新闻 → 事件包 + 未来日历
     2. 行情           注入优先（--market-cmd / --market-json）；没注入才自己抓：
                       东财（带重试）→ 新浪（兜底）；单个指数失败只记 missing，不中断
-    3. debate__run    4 席 × N 轮辩论，context.evidence.calendar 由第 1 步注入
+    3. debate__run    4 席（2 正 2 反）+ 2 位行业分析师 × N 轮，calendar 由第 1 步注入
     4. report__build  出 Markdown 报告
     5. 落盘           event_scan.json / trade_result.json / trade_report.md
 
@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from multi_agent.observability.flow import FlowTrace
+from examples.detective_panel.panel_config import flow_mode, triage_cfg
 
 HERE = Path(__file__).resolve().parent
 PY = sys.executable
@@ -256,7 +257,17 @@ class MCP:
 
 
 # ───────────────────────────────────────────── 2. 主流程
-PARTICIPANTS = [
+#: 默认只开**分析师**：人从配置来（config/detective_panel.json 的 analysts 几条就是几个人）
+def _analyst_seats() -> List[Dict[str, Any]]:
+    from examples.detective_panel.panel_config import analyst_specs
+    return [{"capability": spec["id"], "action": "brief", "role": "analyst",
+             "name": f"分析师·{spec['name']}"} for spec in analyst_specs()]
+
+
+ANALYST_SEATS = _analyst_seats()
+
+#: 想回到“正反对辩”时再加：--with-debaters（默认不带）
+DEBATER_SEATS = [
     {"capability": "bull_policy", "action": "argue", "role": "bull",
      "name": "正方·政策与基本面"},
     {"capability": "bull_flow", "action": "argue", "role": "bull",
@@ -266,6 +277,222 @@ PARTICIPANTS = [
     {"capability": "bear_memory", "action": "argue", "role": "bear",
      "name": "反方·历史与情绪反证"},
 ]
+
+#: 本 panel 实际派活的席位（run() 里会按 --with-debaters 重算）
+PARTICIPANTS = ANALYST_SEATS
+
+#: 席位档位：谁用快模型、谁用深模型
+MODELS = {
+    "analyst_electronics": "detective_fast",
+    "analyst_pharma": "detective_fast",
+    "bull_policy": "detective_fast",
+    "bull_flow": "detective_fast",
+    "bear_valuation": "detective_deep",
+    "bear_memory": "detective_deep",
+}
+
+#: panel 配置（几场 debate、几轮、哪些席位）默认放在这里；PANEL_CONFIG 可覆盖
+DEFAULT_CONFIG = HERE / "config" / "detective_panel.json"
+
+
+def load_panel_config(path: Optional[str] = None) -> Dict[str, Any]:
+    """读 panel 配置（与 panel 侧共用一份实现）；文件不在就用空配置。"""
+    from examples.detective_panel.panel_config import load_config
+    return load_config(path)
+
+
+def _seat_short(name: str) -> str:
+    return str(name).split("·")[-1] if "·" in str(name) else str(name)
+
+
+def seats_for(cfg: Dict[str, Any], with_debaters: bool = False,
+              wanted: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """本次上场的分析师：wanted（--analysts）> 配置 active > 全部；再加可选辩手。"""
+    from examples.detective_panel.panel_config import active_specs
+    specs = active_specs(cfg, wanted)
+    seats = [{"capability": sp["id"], "action": "brief", "role": "analyst",
+              "name": f"分析师·{sp['name']}"} for sp in specs]
+    if with_debaters:
+        have = {c["capability"] for c in seats}
+        seats += [c for c in DEBATER_SEATS if c["capability"] not in have]
+    return seats
+
+
+def plan_debates(cfg: Dict[str, Any], seats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """配置 → 场次清单。改 `debates`/`sessions` 就能改几场，不用动代码。
+
+    - `per_seat`（默认）：每位分析师一场，Debate·电子 / Debate·医药
+    - 整数 N：分 N 场，席位按顺序轮流分组（N=1 就是全部席位一场）
+    - `sessions`：显式清单 `[{"name": "...", "seats": ["capability", ...]}]`
+    """
+    pool = {c["capability"]: c for c in seats}
+    raw = cfg.get("sessions") or []
+    if raw:
+        out = []
+        for i, item in enumerate(raw):
+            caps = [str(c) for c in (item.get("seats") or pool)]
+            members = [pool[c] for c in caps if c in pool]
+            if members:
+                out.append({"name": str(item.get("name") or f"Debate#{i + 1}"),
+                            "seats": members})
+        if out:
+            return out
+    mode = cfg.get("debates", "per_seat")
+    if isinstance(mode, str) and mode.strip().lower() == "per_seat":
+        return [{"name": f"Debate·{_seat_short(c['name'])}", "seats": [c]} for c in seats]
+    try:
+        n = max(1, int(mode))
+    except (TypeError, ValueError):
+        n = 1
+    n = min(n, len(seats))
+    groups: List[List[Dict[str, Any]]] = [[] for _ in range(n)]
+    for i, c in enumerate(seats):
+        groups[i % n].append(c)
+    return [{"name": f"Debate#{i + 1}", "seats": g}
+            for i, g in enumerate(groups) if g]
+
+
+def _news_batches(events: List[Dict[str, Any]], minutes: int = 5) -> List[List[Dict[str, Any]]]:
+    """按发布时间的 minutes 窗口分桶（默认 5 分钟一批），空桶自然不出。"""
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for e in events:
+        ts = str(e.get("published") or e.get("time") or "").strip()
+        key = "未标时间"
+        if ts:
+            try:
+                dt = datetime.strptime(ts.replace("T", " ")[:19], "%Y-%m-%d %H:%M:%S")
+                floor_min = (dt.minute // minutes) * minutes
+                key = f"{dt.strftime('%Y-%m-%d %H')}:{floor_min:02d}"
+            except ValueError:
+                key = ts[:16]
+        buckets.setdefault(key, []).append(e)
+    out = [buckets[k] for k in sorted(buckets) if k != "未标时间"]
+    if "未标时间" in buckets:
+        out.append(buckets["未标时间"])
+    # 批数上限：太碎就并批（每批仍是一个时间窗的连续新闻），避免一次跑几十个模型调用
+    cap = 8
+    if len(out) > cap:
+        head, tail = out[: cap - 1], out[cap - 1:]
+        merged = [it for chunk in tail for it in chunk]
+        out = head + [merged]
+    return out
+
+
+def _views_then_debate(m, args, seats: List[Dict[str, Any]],
+                       evidence: Dict[str, Any], rounds: int,
+                       routed: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+                       unmatched: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """研究员各出观点 → 经理汇总 → 经理与 Debate 质询方多轮 → 经理终裁。"""
+    views: List[Dict[str, Any]] = []
+    for i, seat in enumerate(seats, 1):
+        print(f"④.a 研究员观点[{i}/{len(seats)}]：{seat['name']}…", flush=True)
+        v = m.tool(f"{seat['capability']}__{seat['action']}",
+                   {"topic": args.topic, "evidence": evidence, "round": 1,
+                    "assigned_events": (routed or {}).get(seat["capability"], [])},
+                   timeout=300)
+        text = str(v.get("text") or "")
+        views.append({"speaker": seat["name"], "round": 1, "text": text,
+                      "stance": v.get("stance"), "capability": seat["capability"]})
+        print(f"   {seat['name']}：{text.splitlines()[0][:60] if text else '（空）'}", flush=True)
+
+    print("④.b 经理汇总研究员观点…", flush=True)
+    summary = m.tool("supervisor__verdict", {
+        "topic": args.topic, "round": 0,
+        "participants": [s["name"] for s in seats],
+        "transcript": _summary_text(views), "evidence": evidence}, timeout=300)
+    head = str(summary.get("text") or "").splitlines()
+    print(f"   经理立场：{head[0][:60] if head else '（空）'}", flush=True)
+
+    print(f"④.c Debate：经理 × 质询方，{rounds} 轮…", flush=True)
+    debate = m.tool("debate__run", {
+        "topic": args.topic, "max_rounds": rounds, "min_rounds": rounds,
+        "participants": [{"capability": "supervisor", "action": "argue",
+                          "name": "经理（Supervisor）"},
+                         {"capability": "challenger", "action": "argue",
+                          "name": "Debate·质询方"}],
+        "judge": None, "judge_every_round": False, "stop_on_consensus": False,
+        "context": {"evidence": evidence, "prior": str(summary.get("text") or "")},
+        "timeout_s": 600, "_timeout_s": 2400}, timeout=2500)
+    dt = debate.get("transcript") or []
+    print(f"   辩论：轮次 {debate.get('rounds')} / 发言 {len(dt)}", flush=True)
+
+    debate_t = [{"speaker": f"辩论·{t.get('speaker') or '-'}", "round": t.get("round"),
+                 "text": str(t.get("text") or ""), "stance": t.get("stance")} for t in dt]
+
+    audit: Dict[str, Any] = {}
+    print("④.c2 审计/风控复核…", flush=True)
+    audit = m.tool("audit__review", {"topic": args.topic, "evidence": evidence,
+                                     "transcript": _summary_text(views + debate_t),
+                                     "profile": "judge_pro"}, timeout=300)
+    head_a = str(audit.get("text") or "").splitlines()
+    print(f"   审计：{head_a[0][:60] if head_a else '（空）'}", flush=True)
+
+    print("④.d 经理终裁…", flush=True)
+    final = m.tool("supervisor__verdict", {
+        "topic": args.topic, "round": 0,
+        "participants": [s["name"] for s in seats],
+        "transcript": _summary_text(views + debate_t), "evidence": evidence}, timeout=300)
+
+    return {
+        "mode": "panel", "flow_mode": "views_then_debate", "rounds": rounds,
+        "participants": [s["name"] for s in seats],
+        "transcript": views + debate_t, "views": views,
+        "debate": {"rounds": debate.get("rounds"), "speeches": len(debate_t),
+                   "transcript": debate_t, "decision": debate.get("decision")},
+        "manager_summary": summary, "audit": audit,
+        "routing": {"matched": {k: len(v) for k, v in (routed or {}).items() if v},
+                    "unmatched": [str(it.get("title") or "") for it in (unmatched or [])]},
+        "decision": final.get("decision") or "MODIFY", "judge": final,
+        "speeches": len(views) + len(debate_t),
+        "stopped_reason": "views_then_debate",
+        "chars_used": sum(int(v.get("chars") or 0) for v in [summary, final]),
+    }
+
+
+def _summary_text(transcript: List[Dict[str, Any]], limit: int = 5000) -> str:
+    """多场发言压成给经理看的一份汇总稿：每场、每轮、每席都留一行。"""
+    if not transcript:
+        return ""
+    per = max(120, limit // max(1, len(transcript)))
+    lines = [f"[{t.get('debate') or '-'}｜R{t.get('round')} {t.get('speaker') or '-'}] "
+             f"{str(t.get('text') or '').strip()[:per]}" for t in transcript]
+    return "\n".join(lines)[-limit:]
+
+
+#: 行业分析师的代理标的：从配置的 analysts[].etf 来（新浪日线，失败记 missing）
+def _sector_etfs() -> List[tuple]:
+    from examples.detective_panel.panel_config import sector_etfs
+    return sector_etfs()
+
+
+_SECTOR_ETFS = _sector_etfs()
+
+
+def sector_snapshot(etfs: Optional[List[tuple]] = None) -> Dict[str, Any]:
+    """行业快照：给本次上场的研究员用；抓不到只记 missing，不中断整局。"""
+    items: Dict[str, Any] = {}
+    missing: Dict[str, str] = {}
+    for name, sym in (etfs if etfs is not None else _SECTOR_ETFS):
+        try:
+            rows = _sina_series(sym)
+        except Exception as e:  # noqa: BLE001
+            missing[name] = f"{type(e).__name__}: {e}"
+            continue
+        closes = [r[1] for r in rows]
+        if len(closes) < 25:
+            missing[name] = "样本不足（<25 根日线）"
+            continue
+        close, prev = closes[-1], closes[-2]
+        ma20 = sum(closes[-20:]) / 20
+        ma40 = (sum(closes[-40:]) / 40 if len(closes) >= 40
+                else sum(closes) / len(closes))
+        items[name] = {"code": sym, "close": round(close, 3),
+                       "chg_pct": round((close / prev - 1) * 100, 2),
+                       "ret20": round((close / closes[-21] - 1) * 100, 2),
+                       "dev_ma20_pct": round((close / ma20 - 1) * 100, 2),
+                       "dev_ma40_pct": round((close / ma40 - 1) * 100, 2),
+                       "above_ma20": close > ma20, "above_ma40": close > ma40}
+    return {"items": items, "missing": missing, "source": "sina-daily(ETF)"}
 
 
 def _brief_text(scan: Dict[str, Any], market: Dict[str, Any]) -> str:
@@ -279,6 +506,15 @@ def _brief_text(scan: Dict[str, Any], market: Dict[str, Any]) -> str:
         chg_txt = f"{chg:+.2f}%" if isinstance(chg, (int, float)) else "—"
         lines.append(f"- {name}: close={v.get('close')}，"
                      f"chg={chg_txt}，成交={v.get('amount_yi')}亿")
+    lines.append("")
+    lines.append("## 行业（分析师用）")
+    sec = (market or {}).get("sectors") or {}
+    if not (sec.get("items") or {}):
+        lines.append("- （无行业快照：分析师只按事件与日历判断）")
+    for name, v in (sec.get("items") or {}).items():
+        lines.append(f"- {name}（{v.get('code')}）：收 {v.get('close')}，"
+                     f"当日 {v.get('chg_pct')}%，20 日 {v.get('ret20')}%，"
+                     f"距 MA20 {v.get('dev_ma20_pct')}%")
     lines.append("")
     lines.append("## 未来日历")
     for c in scan.get("calendar") or []:
@@ -309,6 +545,56 @@ def run(args: argparse.Namespace) -> int:
         for e in (scan.get("scheduled") or []):
             print(f"   - {e['date']} {e['event']}", flush=True)
 
+        # 1.5) 新闻评估：新闻太多，先按 batch_minutes（默认 5 分钟）分窗口，再让新闻研究员打分
+        triage: Dict[str, Any] = {}
+        tcfg = triage_cfg(load_panel_config(args.config))
+        if scan.get("events") and "news__triage" in tools and tcfg["enabled"]:
+            batches = _news_batches(scan["events"], tcfg["batch_minutes"])
+            kept_all: List[Dict[str, Any]] = []
+            scanned = 0
+            degraded = False
+            print(f"①.5 news__triage：{len(scan['events'])} 条 → {len(batches)} 批"
+                  f"（{tcfg['batch_minutes']} 分钟/批；空批跳过）…", flush=True)
+            for chunk in batches:
+                r = m.tool("news__triage", {"topic": args.topic, "items": chunk,
+                                            "limit": tcfg["limit"],
+                                            "min_score": tcfg["min_score"],
+                                            "profile": tcfg["profile"]}, timeout=300)
+                scanned += int(r.get("scanned") or len(chunk))
+                kept_all += r.get("kept") or []
+                degraded = degraded or bool(r.get("degraded"))
+            kept_all.sort(key=lambda it: -(it.get("importance") or 0))
+            kept_all = kept_all[: tcfg["limit"]]
+            triage = {"scanned": scanned, "kept": kept_all,
+                      "dropped": max(0, scanned - len(kept_all)),
+                      "min_score": tcfg["min_score"], "limit": tcfg["limit"],
+                      "batch_minutes": tcfg["batch_minutes"], "batches": len(batches),
+                      "degraded": degraded,
+                      "reason": "部分批次模型不可用，按上游分值兜底" if degraded else ""}
+            scan["triage"] = triage
+            print(f"   新闻评估：{scanned} 条 → 重要 {len(kept_all)} 条 / 丢 {triage['dropped']}"
+                  f"（{len(batches)} 批；degraded={degraded}）", flush=True)
+            if kept_all:
+                scan["digest_curated"] = ("## 精选新闻（新闻评估后，按重要性）\n"
+                                          + "\n".join(
+                    f"- [{it.get('importance')}/10 {it.get('impact')}] "
+                    f"{it.get('title')}｜{it.get('why')}" for it in kept_all))
+        elif scan.get("events") and not tcfg["enabled"]:
+            print("   新闻评估：配置已关（triage.enabled=false），跳过", flush=True)
+        elif scan.get("events"):
+            print("   新闻评估跳过：panel 没注册 news__triage", flush=True)
+
+        # 1.6) Coordinator 分发：按每位研究员自己的关键词把事件派下去（一条可命中多人）
+        from examples.detective_panel.panel_config import active_specs, route_events
+        _cfg = load_panel_config(args.config)
+        _specs = active_specs(_cfg, args.analysts)
+        routed, unmatched = route_events(
+            (triage.get("kept") or scan.get("events") or []), _specs)
+        hit_n = sum(len(v) for v in routed.values())
+        print(f"①.6 Coordinator 分发：命中 {hit_n} 条次 → "
+              f"{ {k: len(v) for k, v in routed.items() if v} }；"
+              f"未命中 {len(unmatched)} 条 → 直接给经理", flush=True)
+
         # 2) 行情：注入优先；抓取失败只降级，不中断
         print(f"② 行情（{args.market_cmd or args.market_json or '自动抓取'}）…", flush=True)
         try:
@@ -330,6 +616,25 @@ def run(args: argparse.Namespace) -> int:
         if market.get("sources"):
             print(f"   源：{market['sources']}", flush=True)
 
+        # 2a) panel 配置先读：研究员名单/场次/轮数都要用，行业快照也按“本次上场的人”取
+        cfg = load_panel_config(args.config)
+
+        # 2b) 行业快照（给本次上场的研究员）；注入的 market.sectors 优先
+        sectors = market.get("sectors") if isinstance(market.get("sectors"), dict) else None
+        if not sectors:
+            try:
+                from examples.detective_panel.panel_config import active_specs, sector_etfs
+                sectors = sector_snapshot(sector_etfs(specs=active_specs(cfg, args.analysts)))
+            except Exception as e:  # noqa: BLE001
+                sectors = {"items": {}, "missing": {"行业": f"{type(e).__name__}: {e}"}}
+        if sectors.get("items"):
+            txt = "、".join(
+                f"{k} {v.get('chg_pct'):+.2f}%（20日 {v.get('ret20'):+.1f}%）"
+                for k, v in sectors["items"].items())
+            print(f"   行业：{txt}", flush=True)
+        for k, why in (sectors.get("missing") or {}).items():
+            print(f"   缺行业 {k}：{why}", flush=True)
+
         # 3) 监理：把事件 + 行情压成送审件（零 token，超长截断）
         brief = ""
         sup: Dict[str, Any] = {}
@@ -350,43 +655,100 @@ def run(args: argparse.Namespace) -> int:
         evidence = {
             "as_of": args.date,
             "market": market,
-            "events_digest": scan.get("digest") or "",
+            "sectors": sectors,
+            "events_digest": scan.get("digest_curated") or scan.get("digest") or "",
             "supervisor_brief": brief,
             "calendar": scan.get("calendar") or [],
         }
-        params = {
-            "topic": args.topic,
-            "max_rounds": args.rounds,
-            "min_rounds": args.rounds,
-            "participants": PARTICIPANTS,
-            "judge": {"capability": "supervisor", "action": "verdict",
-                      "name": "Supervisor（经理/终审）"},
-            "judge_every_round": True,
-            "judge_stop_on_converge": False,   # 3 轮都要复核，不因 APPROVE 提前停
-            "stop_on_consensus": False,
-            "max_tokens": 400000,
-            "timeout_s": 600,
-            "_timeout_s": 2400,
-            "context": {
-                "evidence": evidence,
-                "models": {
-                    "bull_policy": "detective_fast",
-                    "bull_flow": "detective_fast",
-                    "bear_valuation": "detective_deep",
-                    "bear_memory": "detective_deep",
-                },
-            },
-        }
-        print(f"④ debate__run：{args.rounds} 轮 × 4 席（calendar 已注入 "
-              f"{len(evidence['calendar'])} 条）…", flush=True)
-        result = m.tool("debate__run", params, timeout=2500)
-        print(f"   轮次 {result.get('rounds')} / 发言 {len(result.get('transcript') or [])} / "
-              f"决策 {result.get('decision')}", flush=True)
+        # 4) 辩论：几场 debate 由配置决定（config/detective_panel.json），不改代码
+        seats = seats_for(cfg, args.with_debaters, args.analysts)
+        rounds = int(args.rounds or cfg.get("rounds") or 3)
+        mode = flow_mode(cfg)
+        if mode == "views_then_debate":
+            # 研究员各出观点 → 经理汇总 → 经理与 Debate 质询方多轮 → 经理终裁
+            result = _views_then_debate(m, args, seats, evidence, rounds,
+                                        routed=routed, unmatched=unmatched)
+        else:
+            sessions = plan_debates(cfg, seats)
+            judge_cfg = ({"capability": "supervisor", "action": "verdict",
+                          "name": "Supervisor（经理/终审）"}
+                         if cfg.get("judge_every_round") else None)
+            panels: List[Dict[str, Any]] = []
+            for i, sess in enumerate(sessions, 1):
+                params = {
+                    "topic": f"{args.topic}｜{sess['name']}",
+                    "max_rounds": rounds,
+                    "min_rounds": rounds,
+                    "participants": sess["seats"],
+                    "judge": judge_cfg,
+                    "judge_every_round": bool(judge_cfg),
+                    "judge_stop_on_converge": False,
+                    "stop_on_consensus": False,
+                    "max_tokens": 400000,
+                    "timeout_s": 600,
+                    "_timeout_s": 2400,
+                    "context": {"evidence": evidence, "models": MODELS},
+                }
+                print(f"④ debate__run[{i}/{len(sessions)}]：{sess['name']}｜{rounds} 轮 × "
+                      f"{len(sess['seats'])} 席（calendar {len(evidence['calendar'])} 条）…",
+                      flush=True)
+                r = m.tool("debate__run", params, timeout=2500)
+                print(f"   {sess['name']}：轮次 {r.get('rounds')} / 发言 "
+                      f"{len(r.get('transcript') or [])} / 决策 {r.get('decision')}", flush=True)
+                panels.append({**sess, "result": r})
 
-        # 5) 报告
+            transcript: List[Dict[str, Any]] = []
+            for p in panels:
+                for t in p["result"].get("transcript") or []:
+                    transcript.append({**t, "debate": p["name"]})
+            speakers = [c["name"] for p in panels for c in p["seats"]]
+
+            # 4.5) 讨论完 → 向经理（Supervisor）汇报，由经理汇总，再出报告
+            print(f"④.5 supervisor__verdict：汇总 {len(panels)} 场 debate → 经理汇报…",
+                  flush=True)
+            summary = m.tool("supervisor__verdict", {
+                "topic": args.topic, "round": 0, "session": "summary",
+                "participants": speakers,
+                "transcript": _summary_text(transcript),
+                "evidence": evidence}, timeout=300)
+            print(f"   经理汇总：{str(summary.get('text') or '').splitlines()[0][:60]}", flush=True)
+
+            result = {
+                "mode": "panel", "flow_mode": "analyst_debate", "rounds": rounds,
+                "participants": speakers, "transcript": transcript,
+                "decision": summary.get("decision") or "MODIFY",
+                "judge": summary, "stopped_reason": "multi_debate",
+                "speeches": len(transcript),
+                "chars_used": sum(int(p["result"].get("chars_used") or 0) for p in panels),
+                "debates": [{"name": p["name"], "seats": [c["name"] for c in p["seats"]],
+                             "rounds": p["result"].get("rounds"),
+                             "speeches": len(p["result"].get("transcript") or []),
+                             "decision": p["result"].get("decision"),
+                             "judge": str((p["result"].get("judge") or {}).get("text") or "")}
+                            for p in panels],
+            }
+
+        # 4.5) 先把消息流整理出来：它要交给 Reporter，报告里有一节，
+        #      而不是等报告写完再补一张只落在硬盘上的图
+        trace = None
+        flow_payload: Dict[str, Any] = {}
+        if not args.no_diagram:
+            trace = FlowTrace.from_bundle(
+                scan, market, result, report_chars=0, topic=args.topic,
+                brief_chars=len(brief),
+                brief_truncated=bool(sup.get("truncated")))
+            flow_payload = {"rows": trace.as_rows(), "actors": list(trace.actors),
+                            "rounds": result.get("rounds"),
+                            "speeches": len(result.get("transcript") or []),
+                            "image": "flow.jpg"}
+            print(f"   消息流：{len(flow_payload['rows'])} 条；"
+                  f"{result.get('rounds')} 轮 × {len(seats)} 席", flush=True)
+
+        # 5) 报告（panel + 消息流一起交给 Reporter）
         print("⑤ report__build…", flush=True)
         rep = m.tool("report__build", {"topic": args.topic, "panel": result,
-                                       "evidence": evidence}, timeout=180)
+                                       "evidence": evidence, "triage": triage,
+                                       "flow": flow_payload}, timeout=180)
         md = rep.get("markdown") or ""
 
         out = Path(args.out_dir)
@@ -400,12 +762,9 @@ def run(args: argparse.Namespace) -> int:
         (out / "trade_report.md").write_text(md, encoding="utf-8")
         print(f"\n报告：{out / 'trade_report.md'}（{len(md)} 字）", flush=True)
 
-        # 每次运行都出消息传递图：角色 + 消息 + 载荷摘要
-        if not args.no_diagram:
-            trace = FlowTrace.from_bundle(scan, market, result,
-                                          report_chars=len(md), topic=args.topic,
-                                          brief_chars=len(brief),
-                                          brief_truncated=bool(sup.get("truncated")))
+        # 落盘消息传递图：角色 + 消息 + 载荷摘要（Reporter 已在报告里引用）
+        if trace is not None:
+            trace.meta["report_chars"] = len(md)
             trace.save_json(out / "flow_trace.json")
             try:
                 trace.render(out / "flow.jpg")
@@ -427,7 +786,14 @@ def main(argv=None) -> int:
                     default="国常会,资本市场,A股,MSCI,PMI,美联储,韩国央行,统计局,四大行,工业企业利润",
                     help="逗号分隔的事件关键词")
     ap.add_argument("--topic", default="国常会后 A 股是否开始构筑底部")
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--analysts", default=None,
+                    help="本次用哪些研究员：逗号分隔，写 id 或名字都行"
+                         "（如 宏观,AI）；默认用配置里的 active，未配就是全部")
+    ap.add_argument("--config", default=None,
+                    help="panel 配置（几场 debate / 几轮 / 席位），默认 config/detective_panel.json"
+                         "；也可用 PANEL_CONFIG 指定")
+    ap.add_argument("--rounds", type=int, default=None,
+                    help="覆盖配置里的轮数（默认读 config 的 rounds，未配则 3）")
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--pages", type=int, default=2)
     ap.add_argument("--llm", default="auto", choices=("auto", "always", "never"),
@@ -439,9 +805,14 @@ def main(argv=None) -> int:
                     help="行情取数命令：stdout 回 JSON（契约见文件头），优先于 --market-json")
     ap.add_argument("--market-json", default="",
                     help="行情 JSON 文件路径；不传则自己抓（东财重试 → 新浪兜底）")
+    ap.add_argument("--with-debaters", action="store_true",
+                    help="再加 4 位正/反辩手（默认只有分析师与 Debate 对话）")
     ap.add_argument("--no-diagram", action="store_true",
                     help="不生成 flow.jpg（默认每次运行都生成）")
     args = ap.parse_args(argv)
+    if isinstance(getattr(args, "analysts", None), str):
+        args.analysts = [w.strip() for w in args.analysts.replace("，", ",").split(",")
+                         if w.strip()]
     args.keywords = ",".join(x for x in args.keywords.split(",") if x.strip())
     return run(args)
 

@@ -6,7 +6,7 @@
 `FlowTrace`（角色 + 消息 + 载荷摘要），再画成序列图：
 
     Trade Agent → Hub → EventScout → 数据源
-    Trade Agent → Hub → Debate → 4 席 → Judge → Reporter
+    Trade Agent → Hub → Debate（N 席，可含行业分析师） → Judge → Reporter
 
 用法
 ----
@@ -68,6 +68,16 @@ def _font_path() -> Path:
 #: 画布尺寸
 W, H = 2400, 1660
 
+#: 每个泳道一种颜色：跟 Debate 的那对往返用席位自己的颜色，一眼分清谁在说话
+_FIXED_COLORS = {
+    "trade": "#1d4ed8", "hub": "#475569", "events": "#0f766e",
+    "sources": "#92400e", "handoff": "#6b7280", "debate": "#b91c1c",
+    "supervisor": "#a16207", "report": "#047857",
+}
+_SEAT_COLORS = ["#7c3aed", "#0891b2", "#db2777", "#4d7c0f", "#4338ca", "#c2410c"]
+#: 多场 debate 各自一种红/橙，和席位颜色不撞
+_DEBATE_COLORS = ["#b91c1c", "#c2410c", "#9f1239", "#7c2d12"]
+
 #: 颜色
 C_BG = "#ffffff"
 C_TITLE = "#0f172a"
@@ -80,6 +90,28 @@ C_SELF = "#9333ea"
 C_NOTE = "#f59e0b"
 C_BOX = "#f8fafc"
 C_BORDER = "#e2e8f0"
+
+#: 席位名缩写：图上泳道只有 ~120px 宽，必须短
+_SEAT_WORDS = ("政策", "资金", "技术", "电子", "医药", "半导体", "军工", "消费",
+               "估值", "盈利", "历史", "情绪")
+
+
+def _seat_parts(name: str) -> Tuple[str, str]:
+    """席位名 → (泳道短名, 角色)；角色只写“分析师/辩手/Worker”，不写正反方帽子。
+
+    “分析师·电子” → (“电子”, “分析师”)；“正方·政策与基本面” → (“政策”, “辩手”)。
+    """
+    name = str(name or "席位").strip()
+    side, _, rest = name.partition("·")
+    if not rest:
+        return name[:8], "Worker"
+    word = next((w for w in _SEAT_WORDS if w in rest), rest[:4])
+    if side == "分析师":
+        return word, "分析师"
+    if side in ("正方", "反方"):
+        return word, "辩手"
+    return f"{side}·{word}", "Worker"
+
 
 
 @dataclass
@@ -102,12 +134,177 @@ class FlowTrace:
     notes: List[str] = field(default_factory=list)
     meta: Dict[str, Any] = field(default_factory=dict)
 
+    # ---------- 构建（views 模式：研究员观点 → 经理汇总 → 经理×质询方辩论 → 报告） ----------
+    @classmethod
+    def _views_trace(cls, scan: Dict[str, Any], market: Dict[str, Any],
+                     debate: Dict[str, Any], report_chars: int, topic: str,
+                     brief_chars: int, brief_truncated: bool) -> "FlowTrace":
+        meta = scan.get("meta") or {}
+        src = meta.get("sources") or {}
+        date = scan.get("date") or meta.get("date") or ""
+        keywords = meta.get("keywords") or []
+        n_events = len(scan.get("events") or [])
+        n_sched = len(scan.get("scheduled") or [])
+        n_cal = len(scan.get("calendar") or [])
+        triage = scan.get("triage") or {}
+        views = debate.get("views") or []
+        duel = debate.get("debate") or {}
+        rounds = int(duel.get("rounds") or debate.get("rounds") or 1)
+        decision = debate.get("decision")
+        judge = str((debate.get("judge") or {}).get("text") or "")
+        summary = str((debate.get("manager_summary") or {}).get("text") or "")
+        spot = market.get("spot") or {}
+        spot_txt = "、".join(f"{k}{v.get('chg_pct', 0):+.2f}%" for k, v in list(spot.items())[:4]) or "—"
+        src_txt = " / ".join(f"{k} {v}" for k, v in src.items() if v) or "—"
+
+        seat_lanes = []
+        for i, v in enumerate(views):
+            full = str(v.get("speaker") or f"研究员{i + 1}")
+            short, role = _seat_parts(full)
+            seat_lanes.append((f"seat{i + 1}", short, f"{short}\n({role})", full))
+
+        actors = [
+            ("trade", "Trade Agent\n/ Coordinator"),
+            ("hub", "Hub\n(8787)"),
+            ("events", "EventScout\n(事件官)"),
+            *([("news", "News\n(新闻评估)")] if triage else []),
+            ("sources", "数据源\n(6 源)"),
+            ("handoff", "Handoff\n(送审/台账)"),
+            *[(k, lab) for k, _, lab, _ in seat_lanes],
+            ("supervisor", "Supervisor\n(经理)"),
+            ("debate", "Debate\n(评议器)"),
+            ("challenger", "Debate\n(质询方)"),
+            ("audit", "审计/风控"),
+            ("report", "Reporter\n(报告)"),
+        ]
+
+        msgs: List[Msg] = []
+        if scan.get("date") or n_events:
+            msgs += [
+                Msg("trade", "hub", "submit events/scan",
+                    f"date={date}；keywords={len(keywords)}；horizon=5", "request"),
+                Msg("hub", "events", "派发 task", "capability=events / action=scan", "request"),
+                Msg("events", "sources", "crawl(keyword, date)", "6 源并行；只收当天", "request"),
+                Msg("sources", "events", "原始新闻",
+                    f"{src_txt}；合计 {sum(src.values()) if src else '—'} 条", "return"),
+                Msg("events", "events", "EventOfficer", "规则 + 事实 → 未来日历", "self"),
+                Msg("events", "hub", "scan result",
+                    f"events={n_events}；scheduled={n_sched}；calendar={n_cal}", "return"),
+                Msg("hub", "trade", "events result", "digest + calendar + meta.sources", "return"),
+            ]
+        if triage:
+            msgs += [
+                Msg("trade", "hub", "submit news/triage",
+                    f"{triage.get('scanned') or n_events} 条 → {triage.get('batches') or 1} 批"
+                    f"（{triage.get('batch_minutes') or 5} 分钟/批）", "request"),
+                Msg("hub", "news", "重要性评估",
+                    f"打分 0-10；阈值 {triage.get('min_score')}；最多留 {triage.get('limit')} 条",
+                    "request"),
+                Msg("news", "hub", "重要新闻清单",
+                    f"保留 {len(triage.get('kept') or [])} / 丢弃 {triage.get('dropped')}"
+                    + ("（模型不可用，按上游分值兜底）" if triage.get("degraded") else ""),
+                    "return"),
+                Msg("hub", "trade", "triage result", "kept + why + impact", "return"),
+            ]
+        if brief_chars:
+            msgs += [
+                Msg("trade", "handoff", "handoff/pack", "events_digest + 行情 → 送审件", "request"),
+                Msg("handoff", "trade", "brief", f"{brief_chars} 字；truncated={brief_truncated}",
+                    "return"),
+            ]
+
+        routing = debate.get("routing") or {}
+        matched = routing.get("matched") or {}
+        for i, (lane, short, _, full) in enumerate(seat_lanes, 1):
+            item = next((v for v in views if str(v.get("speaker")) == full), {})
+            text = str(item.get("text") or "")
+            cap = str(item.get("capability") or "")
+            n_assigned = int(matched.get(cap) or 0)
+            msgs += [
+                Msg("trade", "hub", f"分发事件 → {short}",
+                    f"按关键词命中 {n_assigned} 条（Coordinator 也知道每人关注什么）",
+                    "request"),
+                Msg("hub", lane, "brief",
+                    f"assigned_events={n_assigned}；只读同一份 evidence", "request"),
+                Msg(lane, "hub", "观点", f"{len(text)} 字；立场 {item.get('stance') or '—'}",
+                    "return"),
+                Msg("hub", "trade", "观点回传", "text", "return"),
+            ]
+
+        msgs += [
+            Msg("trade", "hub", "未命中事件 → 经理",
+                f"{len(routing.get('unmatched') or [])} 条没有对应研究员，直接给经理",
+                "request"),
+            Msg("trade", "hub", "提交经理汇总", f"{len(views)} 份研究员观点 + 未命中事件",
+                "request"),
+            Msg("hub", "supervisor", "汇总（经理）", "把观点并成一条可被质询的立场", "request"),
+            Msg("supervisor", "trade", "经理立场",
+                (summary.splitlines()[0][:40] if summary else "（无）"), "return"),
+            Msg("trade", "hub", "提交 Debate", "经理立场 + 同一份证据", "request"),
+            Msg("hub", "debate", "派发 panel", f"经理 × 质询方；{rounds} 轮", "request"),
+        ]
+        loop_caps: Dict[str, str] = {}
+        for r in range(1, rounds + 1):
+            tag = f"R{r}"
+            loop_caps[tag] = f"第 {r} 轮｜经理 × 质询方"
+            msgs += [
+                Msg("debate", "supervisor", f"陈述 {tag}", "守住立场，给出条件与证伪", "request",
+                    loop=tag),
+                Msg("supervisor", "debate", f"立场 {tag}", "方向/条件/失效值", "return", loop=tag),
+                Msg("debate", "challenger", f"质询 {tag}", "反例、被忽略的证据、假设", "request",
+                    loop=tag),
+                Msg("challenger", "debate", f"反例 {tag}", "要求回应", "return", loop=tag),
+            ]
+        msgs += [
+            Msg("debate", "hub", "debate result", f"{duel.get('speeches') or 0} 条发言",
+                "return"),
+            Msg("hub", "trade", "辩论结果", "transcript", "return"),
+            Msg("supervisor", "audit", "提交审计/风控",
+                "经理立场 + 辩论全文", "request"),
+            Msg("audit", "supervisor", "审计结论",
+                (str((debate.get("audit") or {}).get("text") or "").splitlines() or ["（无）"])[0][:40],
+                "return"),
+            Msg("trade", "hub", "提交终裁", "观点 + 辩论 + 审计", "request"),
+            Msg("hub", "supervisor", "终裁", "汇总后签发", "request"),
+            Msg("supervisor", "trade", "经理终裁", f"decision={decision}", "return"),
+            Msg("trade", "hub", "submit report/build",
+                f"topic + panel + flow trace（{len(msgs) + 4} 条消息）", "request"),
+            Msg("hub", "report", "派发 report/build", "panel + flow trace", "request"),
+            Msg("report", "trade", "Markdown 报告",
+                (f"{report_chars:,} 字（含消息流程图）" if report_chars
+                 else "含消息流程图（本节由 Reporter 生成）"), "return"),
+            Msg("trade", "trade", "落盘 + 渲染",
+                "trade_report.md / trade_result.json / flow.jpg", "self"),
+        ]
+        for i, m in enumerate(msgs, start=1):
+            m.seq = i
+        used = {m.src for m in msgs} | {m.dst for m in msgs}
+        actors = [a for a in actors if a[0] in used]
+        return cls(title=topic or "多智能体消息传递图",
+                   subtitle=f"{date}｜观点模式：{len(views)} 位研究员 → 经理 × 质询方 "
+                            f"{rounds} 轮｜裁决 {decision}｜行情 {spot_txt}",
+                   actors=actors, messages=msgs,
+                   notes=[
+                       "每个角色一种颜色：研究员与 Debate 的往返用该席位自己的颜色。",
+                       "顺序是硬的：研究员各出观点 → 经理汇总立场 → 经理×质询方多轮 → 经理终裁 → 报告。",
+                       "所有 Agent 不点对点直连：注册 / 取任务 / 回结果都走 Hub。",
+                   ],
+                   meta={"date": date, "sources": src, "events": n_events,
+                         "scheduled": n_sched, "calendar": n_cal, "rounds": rounds,
+                         "speeches": len(views) + int(duel.get("speeches") or 0),
+                         "decision": decision, "participants": len(views),
+                         "seats": len(seat_lanes), "flow_mode": "views_then_debate",
+                         "loop_caps": loop_caps, "report_chars": report_chars})
+
     # ---------- 构建 ----------
     @classmethod
     def from_bundle(cls, scan: Dict[str, Any], market: Dict[str, Any],
                     debate: Dict[str, Any], report_chars: int = 0,
                     topic: str = "", brief_chars: int = 0,
                     brief_truncated: bool = False) -> "FlowTrace":
+        if str(debate.get("flow_mode") or "") == "views_then_debate":
+            return cls._views_trace(scan, market, debate, report_chars, topic,
+                                    brief_chars, brief_truncated)
         meta = scan.get("meta") or {}
         src = meta.get("sources") or {}
         n_events = len(scan.get("events") or [])
@@ -132,21 +329,68 @@ class FlowTrace:
                             for k, v in list(spot.items())[:4]) or "—"
         src_txt = " / ".join(f"{k} {v}" for k, v in src.items() if v) or "—"
 
+        # 席位名：引擎回包的 participants 为准；缺了从 transcript 取；再退默认 4 席
+        names = [str(n) for n in (debate.get("participants") or [])]
+        if not names:
+            names = list(dict.fromkeys(str(t.get("speaker") or "")
+                                       for t in (debate.get("transcript") or [])))
+        if not names:
+            names = ["正方·政策与基本面", "正方·资金与技术",
+                     "反方·估值与盈利", "反方·历史与情绪反证"]
+        n_people = len(names)
+
+        # 每个席位一条泳道：Debate 与“每个人”的往返必须各自可见，不能合并成一条
+        seat_lanes = []
+        for i, full in enumerate(names):
+            short, role = _seat_parts(full)
+            seat_lanes.append((f"seat{i + 1}", short, f"{short}\n({role})"))
+
+        seat_of = {full: lane for full, (lane, _, _) in zip(names, seat_lanes)}
+        short_of = {full: short for full, (_, short, _) in zip(names, seat_lanes)}
+
+        # 场次：配置里几场 debate 就画几条评议器泳道（没配就一场）
+        raw_sessions = debate.get("debates") or []
+        sessions: List[Dict[str, Any]] = []
+        for i, item in enumerate(raw_sessions):
+            mem = [str(x) for x in (item.get("seats") or []) if str(x) in seat_of]
+            if mem:
+                sessions.append({
+                    "name": str(item.get("name") or f"Debate#{i + 1}"),
+                    "seats": mem,
+                    "rounds": int(item.get("rounds") or rounds or 1),
+                    "speeches": item.get("speeches"),
+                    "decision": item.get("decision"),
+                    "judge": str(item.get("judge") or ""),
+                })
+        if not sessions:
+            sessions = [{"name": "Debate", "seats": list(names),
+                         "rounds": int(rounds or 1), "speeches": speeches,
+                         "decision": decision, "judge": judge}]
+        judge_every = bool(debate.get("judge_every_round"))
+
+        debate_lanes: List[Tuple[str, str]] = []
+        for i, sess in enumerate(sessions):
+            single = len(sessions) == 1
+            lane = "debate" if single else f"debate{i + 1}"
+            tail = sess["name"].split("·")[-1]
+            label = "Debate\n(评议器)" if single else f"Debate{i + 1}\n({tail})"
+            sess["lane"] = lane
+            debate_lanes.append((lane, label))
+
+        triage = scan.get("triage") or {}
+        news_lane = [("news", "News\n(新闻评估)")] if triage else []
         actors = [
             ("trade", "Trade Agent\n/ Coordinator"),
             ("hub", "Hub\n(8787)"),
             ("events", "EventScout\n(事件官)"),
+            *news_lane,
             ("sources", "数据源\n(6 源)"),
             ("handoff", "Handoff\n(送审/台账)"),
-            ("debate", "Debate\n(评议器)"),
+            *debate_lanes,
+            *[(k, lab) for k, _, lab in seat_lanes],
             ("supervisor", "Supervisor\n(经理/终审)"),
             ("report", "Reporter\n(报告)"),
         ]
-        # 席位数：优先读引擎回包的 participants，其次数 transcript 里的发言席，最后才退回 4
-        n_people = len(debate.get("participants") or [])
-        if not n_people:
-            n_people = len({str(t.get("speaker") or "")
-                            for t in (debate.get("transcript") or [])}) or 4
         has_scan = bool(scan.get("date") or n_events or n_sched or keywords)
         has_brief = bool(brief_chars)
 
@@ -168,6 +412,22 @@ class FlowTrace:
                 Msg("hub", "trade", "events result",
                     "digest + calendar + meta.sources", "return"),
             ]
+        if triage:
+            kept_n = len(triage.get("kept") or [])
+            msgs += [
+                Msg("trade", "hub", "submit news/triage",
+                    f"候选 {triage.get('scanned') or n_events} 条 → 只问“哪条对交易重要”",
+                    "request"),
+                Msg("hub", "news", "重要性评估",
+                    f"打分 0-10；阈值 {triage.get('min_score')}；最多留 {triage.get('limit')} 条",
+                    "request"),
+                Msg("news", "hub", "重要新闻清单",
+                    f"保留 {kept_n} 条 / 丢弃 {triage.get('dropped')} 条"
+                    + ("（模型未配置，按上游分值兜底）" if triage.get("degraded") else ""),
+                    "return"),
+                Msg("hub", "trade", "triage result",
+                    "kept[{importance, impact, why}] + dropped", "return"),
+            ]
         if has_brief:
             msgs += [
                 Msg("trade", "handoff", "handoff/pack",
@@ -175,30 +435,77 @@ class FlowTrace:
                 Msg("handoff", "trade", "brief",
                     f"{brief_chars} 字；truncated={brief_truncated}", "return"),
             ]
+        rounds = int(rounds or 1)
+        # 发言明细：(轮, 席位) → 该条 transcript，图上写字数与立场，不写“若干”
+        by_seat: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        for t in (debate.get("transcript") or []):
+            by_seat.setdefault((int(t.get("round") or 1), str(t.get("speaker") or "")), t)
+
+        loop_caps: Dict[str, str] = {}
+        multi = len(sessions) > 1
+        for i, sess in enumerate(sessions, 1):
+            lane = sess["lane"]
+            rds = int(sess["rounds"] or 1)
+            n_s = len(sess["seats"])
+            msgs += [
+                Msg("trade", "hub", "submit debate/run",
+                    (f"{sess['name']}｜{n_s} 席 × {rds} 轮" if multi
+                     else f"{n_s} 席 × {rds} 轮（每席每轮 1 次）；calendar={n_cal}"),
+                    "request"),
+                Msg("hub", lane, "派发 panel",
+                    "participants / judge / context.evidence", "request"),
+            ]
+            # 每一轮都完整画：Debate 逐席派题 → 逐席回言（可多场并排）
+            for r in range(1, rds + 1):
+                tag = f"S{i}R{r}" if multi else f"R{r}"
+                loop_caps[tag] = (f"第 {r} 轮｜{sess['name']}" if multi
+                                  else f"第 {r} 轮")
+                for full in sess["seats"]:
+                    k = seat_of[full]
+                    short = short_of[full]
+                    item = by_seat.get((r, full)) or {}
+                    txt = str(item.get("text") or "")
+                    stance = item.get("stance") or "—"
+                    msgs += [
+                        Msg(lane, k, f"派题 {tag[-2:]}",
+                            f"{short}：景气/订单/政策边际（第 {r}/{rds} 轮）",
+                            "request", loop=tag),
+                        Msg(k, lane, f"发言 {tag[-2:]}",
+                            f"{len(txt)} 字；立场 {stance}（第 {r}/{rds} 轮）",
+                            "return", loop=tag),
+                    ]
+                if judge_every:
+                    msgs += [
+                        Msg(lane, "supervisor", f"复核 {tag[-2:]}",
+                            f"{n_s} 席发完 → 第 {r}/{rds} 轮复核",
+                            "request", loop=tag),
+                        Msg("supervisor", lane, f"裁决 {tag[-2:]}",
+                            "verdict + critique" if r < rds else "签发 verdict",
+                            "return", loop=tag),
+                    ]
+            msgs += [
+                Msg(lane, "hub", "panel result",
+                    f"{sess.get('speeches') or 0} 条发言；decision={sess.get('decision')}",
+                    "return"),
+                Msg("hub", "trade", "debate result",
+                    "transcript + 决策", "return"),
+            ]
+
+        # 讨论完 → 向经理（Supervisor）汇报 → 经理汇总 → 再出报告
         msgs += [
-            Msg("trade", "hub", "submit debate/run",
-                f"{n_people} 席 × {rounds} 轮；calendar={n_cal}", "request"),
-            Msg("hub", "debate", "派发 panel",
-                "participants / judge / context.evidence", "request"),
-            Msg("debate", "debate", "speak(round, transcript)",
-                f"每轮每席一次；共 {speeches} 次", "self"),
-            Msg("debate", "supervisor", "review(round r)",
-                f"r=1..{rounds}；每轮 {n_people} 席后复核", "request", loop="round"),
-            Msg("supervisor", "debate", "verdict + critique",
-                (f"原文 {judge_stance or decision}；引擎 {decision}；"
-                 f"每轮 1 次，前 {max(0, (rounds or 1) - 1)} 次回灌下一轮" if judge
-                 else f"未产出裁决（{stopped or '无 supervisor'}）"), "return",
-                loop="round"),
-            Msg("debate", "hub", "panel result",
-                f"{speeches} 条发言；decision={decision}", "return"),
-            Msg("hub", "trade", "debate result",
-                "transcript + judge + 预算", "return"),
+            Msg("trade", "hub", "提交经理汇总",
+                f"{len(sessions)} 场 debate 的发言合并", "request"),
+            Msg("hub", "supervisor", "汇总（经理）",
+                f"合并 {len(sessions)} 场 × 各席位 → 一份汇报", "request"),
+            Msg("supervisor", "trade", "经理汇总裁决",
+                f"decision={decision}；{speeches} 条发言", "return"),
             Msg("trade", "hub", "submit report/build",
-                "topic + panel", "request"),
+                f"topic + panel + flow trace（{len(msgs) + 4} 条消息）", "request"),
             Msg("hub", "report", "派发 report/build",
-                "panel result", "request"),
-            Msg("report", "trade", "Markdown",
-                f"{report_chars:,} 字", "return"),
+                "panel result + flow trace（消息图交给报告）", "request"),
+            Msg("report", "trade", "Markdown 报告",
+                (f"{report_chars:,} 字（含消息流程图）" if report_chars
+                 else "含消息流程图（本节由 Reporter 生成）"), "return"),
             Msg("trade", "trade", "落盘 + 渲染",
                 "trade_report.md / trade_result.json / flow.jpg", "self"),
         ]
@@ -215,7 +522,7 @@ class FlowTrace:
             actors=actors, messages=msgs,
             notes=[
                 "所有 Agent 不点对点直连：注册 / 取任务 / 回结果都走 Hub（HTTP+长轮询）。",
-                "辩论席之间的“对话”不是 socket：引擎把 transcript 压缩后拼进下一席 prompt。",
+                "每个角色一种颜色，席位与 Debate 的那对往返用该席位自己的颜色。",
                 "本 panel 的收口是 Supervisor；风控官与双审计在子图 B（trade 项目已有，panel 未启用）。",
             ],
             meta={"date": date, "sources": src, "events": n_events,
@@ -223,7 +530,9 @@ class FlowTrace:
                   "rounds": rounds, "speeches": speeches,
                   "decision": decision, "chars": chars,
                   "participants": n_people, "has_scan": has_scan,
-                  "has_brief": has_brief,
+                  "has_brief": has_brief, "seats": len(seat_lanes),
+                  "debates": len(sessions), "judge_every": judge_every,
+                  "loop_caps": loop_caps,
                   "report_chars": report_chars},
         )
 
@@ -260,6 +569,12 @@ class FlowTrace:
 
     def render(self, out_path: str | Path) -> None:
         render_sequence(self, out_path)
+
+    def as_rows(self) -> List[Dict[str, Any]]:
+        """给 Reporter 用：一条消息一行，报告里原样列出“谁交给了谁”。"""
+        return [{"seq": m.seq, "src": m.src, "dst": m.dst, "label": m.label,
+                 "payload": m.payload, "kind": m.kind, "loop": m.loop}
+                for m in self.messages]
 
 
 # ───────────────────────────────────────────── 绘图工具
@@ -336,112 +651,160 @@ def _center_text(draw: ImageDraw.ImageDraw, box: Tuple[float, float, float, floa
 def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     if Image is None:
         raise RuntimeError("需要 Pillow 才能画图：pip install pillow")
-    img = Image.new("RGB", (W, H), C_BG)
+    actors = trace.actors
+    n_actor = len(actors)
+    n_msg = len(trace.messages)
+    lane_gap = 122 if n_actor >= 11 else (158 if n_actor >= 9 else 196)
+    y_start = 300
+    step = 30 if n_msg > 40 else (36 if n_msg > 28 else 44)
+    y_line1 = y_start + step * max(1, n_msg) + 22
+    x0 = 135
+    lane_end = x0 + lane_gap * max(0, n_actor - 1)
+    list_w, gap_x = 1010, 80
+    Wc = int(lane_end + gap_x + list_w + 40)
+    sub_h = 340
+    Hc = int(y_line1 + 50 + sub_h + 80)
+
+    img = Image.new("RGB", (Wc, Hc), C_BG)
     d = ImageDraw.Draw(img)
     f_title, f_sub = _font(42), _font(21)
-    f_actor, f_msg = _font(19), _font(15)
+    f_actor = _font(19 if n_actor <= 9 else (16 if n_actor <= 11 else 14))
+    f_msg = _font(15 if n_msg <= 30 else 13)
     f_small, f_tiny = _font(14), _font(13)
 
     # 标题
     d.text((80, 42), trace.title, font=f_title, fill=C_TITLE)
     d.text((82, 102), trace.subtitle, font=f_sub, fill=C_SUB)
-    d.text((W - 360, 48), datetime.now().strftime("%Y-%m-%d %H:%M"),
+    d.text((Wc - 360, 48), datetime.now().strftime("%Y-%m-%d %H:%M"),
            font=f_small, fill=C_SUB)
 
-    # 角色位置
-    actors = trace.actors
-    n = len(actors)
-    x0, x1 = 135, 1505
-    xs = [x0 + (x1 - x0) * i / (n - 1) for i in range(n)]
+    xs = [x0 + lane_gap * i for i in range(n_actor)]
     x_of = {aid: xs[i] for i, (aid, _) in enumerate(actors)}
-    actor_w, actor_h = 168, 58
-    y_actor, y_line0, y_line1 = 170, 228, 1170
+    # 每个角色一种颜色：席位互不撞色，Debate/Supervisor 各有各的色
+    seat_ids = [aid for aid, _ in actors if str(aid).startswith("seat")]
+    debate_ids = [aid for aid, _ in actors if str(aid).startswith("debate")]
+    color_of = dict(_FIXED_COLORS)
+    for i, aid in enumerate(debate_ids):
+        color_of[aid] = _DEBATE_COLORS[i % len(_DEBATE_COLORS)]
+    for i, aid in enumerate(seat_ids):
+        color_of[aid] = _SEAT_COLORS[i % len(_SEAT_COLORS)]
+    actor_w = min(168, max(92, lane_gap - 10))
+    actor_h = 58
+    y_actor, y_line0 = 170, 228
 
-    # 生命线
+    # 轮次框：每一轮一个框（不填充，免得盖住生命线），框住 Debate→各席→Supervisor
+    loop_groups: Dict[str, List[Msg]] = {}
+    for m in trace.messages:
+        if m.loop:
+            loop_groups.setdefault(m.loop, []).append(m)
+    n_seats = int(trace.meta.get("seats") or sum(
+        1 for aid, _ in actors if str(aid).startswith("seat")))
+    caps = trace.meta.get("loop_caps") or {}
+    for tag, group in loop_groups.items():
+        ys = [y_start + (m.seq - 1) * step for m in group]
+        # 轮次框只框住这一轮真正参加的角色（多场 debate 各框各的）
+        xs_g = [x_of[m.src] for m in group] + [x_of[m.dst] for m in group]
+        gx1, gx2 = min(xs_g) - 56, max(xs_g) + 56
+        d.rounded_rectangle([gx1, min(ys) - 20, gx2, max(ys) + 10],
+                            radius=10, outline="#bfdbfe", width=2)
+        cap = caps.get(tag) or f"第 {tag} 轮"
+        cy = min(ys) - 38
+        cw = d.textlength(cap, font=f_tiny)
+        d.rectangle([gx1 + 4, cy - 2, gx1 + 10 + cw, cy + 16], fill=C_BG)
+        d.text((gx1 + 6, cy), cap, font=f_tiny, fill="#1d4ed8")
+
+    # 生命线和角色框
     for i, (aid, label) in enumerate(actors):
         x = xs[i]
-        d.line([(x, y_line0), (x, y_line1)], fill=C_LINE, width=2)
-        _box(d, x - actor_w / 2, y_actor, actor_w, actor_h, C_ACTOR, C_ACTOR, 10)
+        c = color_of.get(aid, C_ACTOR)
+        d.line([(x, y_line0), (x, y_line1)], fill=c, width=2)
+        _box(d, x - actor_w / 2, y_actor, actor_w, actor_h, c, c, 10)
         _center_text(d, (x - actor_w / 2, y_actor, x + actor_w / 2,
                          y_actor + actor_h), label, f_actor, "#ffffff")
 
-    # 消息：y 从 300 起，步长 42
-    y_start, step = 300, 42
-    loop_msgs = [m for m in trace.messages if m.loop]
-    if loop_msgs:
-        ys = [y_start + (m.seq - 1) * step for m in loop_msgs]
-        lx1 = x_of.get("debate", 1000) - 110
-        lx2 = x_of.get("supervisor", 1275) + 110
-        d.rounded_rectangle([lx1, min(ys) - 24, lx2, max(ys) + 18],
-                            radius=10, outline="#93c5fd", width=2, fill="#eff6ff")
-        rounds_n = trace.meta.get("rounds") or 1
-        d.text((lx2 + 8, min(ys) - 8),
-               f"loop 1..{rounds_n}（复核×{rounds_n}，回灌×{max(0, rounds_n - 1)}）",
-               font=f_tiny, fill="#1d4ed8")
+    # 消息
     for m in trace.messages:
         y = y_start + (m.seq - 1) * step
-        if y > y_line1 - 20:
+        if y > y_line1 - 16:
             break
-        color = {"request": C_REQ, "return": C_RET,
-                 "self": C_SELF, "note": C_NOTE}.get(m.kind, C_REQ)
+        if m.kind == "self" or m.src == m.dst:
+            color = C_SELF
+        elif m.loop and (m.src in seat_ids or m.dst in seat_ids):
+            # 席位 ↔ Debate：用该席位自己的颜色，谁在跟 Debate 说话一目了然
+            color = color_of[m.src if m.src in seat_ids else m.dst]
+        elif m.loop:
+            color = color_of.get("supervisor", C_REQ)
+        else:
+            color = {"request": C_REQ, "return": C_RET,
+                     "note": C_NOTE}.get(m.kind, C_REQ)
         sx, tx = x_of[m.src], x_of[m.dst]
         if m.kind == "self" or m.src == m.dst:
-            # 自消息：右侧小环
-            loop = 34
+            loop = 30
             d.line([(sx, y), (sx + loop, y)], fill=color, width=2)
-            d.line([(sx + loop, y), (sx + loop, y + 16)], fill=color, width=2)
-            d.line([(sx + loop, y + 16), (sx + 4, y + 16)], fill=color, width=2)
-            _arrow(d, sx + 4, y + 16, sx, y + 16, color, 2)
-            label = f"{m.seq}. {m.label}"
-            lines = _wrap(d, label, f_msg, 210)
-            for i, ln in enumerate(lines[:2]):
-                d.text((sx + loop + 8, y - 16 + i * 17), ln, font=f_msg, fill=color)
+            d.line([(sx + loop, y), (sx + loop, y + 14)], fill=color, width=2)
+            d.line([(sx + loop, y + 14), (sx + 4, y + 14)], fill=color, width=2)
+            _arrow(d, sx + 4, y + 14, sx, y + 14, color, 2)
+            lines = _wrap(d, f"{m.seq}. {m.label}", f_msg, 190)
+            d.text((sx + loop + 6, y - 15), lines[0], font=f_msg, fill=color)
         else:
             _arrow(d, sx, y, tx, y, color, 2)
-            # 序号圆点
             d.ellipse([sx - 8, y - 8, sx + 8, y + 8], fill=color)
             d.text((sx - 5 if m.seq < 10 else sx - 7, y - 6), str(m.seq),
                    font=f_tiny, fill="#ffffff")
-            label = m.label
-            maxw = max(150, abs(tx - sx) - 24)
-            lines = _wrap(d, label, f_msg, min(maxw, 300))
-            cx = (sx + tx) / 2
-            for i, ln in enumerate(lines[:2]):
-                lw = d.textlength(ln, font=f_msg)
-                d.text((cx - lw / 2, y - 16 - (len(lines[:2]) - 1 - i) * 17),
-                       ln, font=f_msg, fill=color)
+            # 辩论段（Debate ⇄ 席位/ Supervisor）的标签一律贴 Debate 一侧，
+            # 集中在同一列；居中会被 6 条泳道切成互相压字
+            if m.loop and ("debate" in (m.src, m.dst)):
+                lines = _wrap(d, m.label, f_msg, 108)
+                if m.src == "debate":
+                    d.text((sx + 9, y - 18), lines[0], font=f_msg, fill=color)
+                else:
+                    w = d.textlength(lines[0], font=f_msg)
+                    d.text((tx - 9 - w, y - 18), lines[0], font=f_msg, fill=color)
+            else:
+                maxw = max(150, abs(tx - sx) - 24)
+                lines = _wrap(d, m.label, f_msg, min(maxw, 320))
+                cx = (sx + tx) / 2
+                d.text((cx - d.textlength(lines[0], font=f_msg) / 2, y - 18),
+                       lines[0], font=f_msg, fill=color)
 
     # 图例 / 消息清单
-    tx0, ty0, tx1, ty1 = 1610, 165, 2340, 1170
+    tx0, ty0 = int(lane_end + gap_x), 165
+    tx1, ty1 = Wc - 40, y_line1
     _box(d, tx0, ty0, tx1 - tx0, ty1 - ty0, "#ffffff", C_BORDER, 10)
     d.text((tx0 + 18, ty0 + 14), "消息清单（传递内容）", font=_font(20), fill=C_TITLE)
     d.text((tx0 + 18, ty0 + 46), "seq  从 → 到 / 载荷摘要", font=f_tiny, fill=C_SUB)
     y = ty0 + 76
-    row_h = 45
+    row_h = min(45, max(24, (ty1 - 10 - y) // max(1, n_msg)))
+    short = {"trade": "TA", "hub": "Hub", "events": "ES", "sources": "源",
+             "handoff": "HO", "debate": "Debate", "supervisor": "Sup",
+             "report": "Rep"}
+    for j, (aid, label) in enumerate(actors):
+        short.setdefault(aid, str(label).split("\n")[0])
     for m in trace.messages:
         if y + row_h > ty1 - 10:
             break
         bg = "#f8fafc" if m.seq % 2 else "#ffffff"
         d.rectangle([tx0 + 10, y, tx1 - 10, y + row_h - 2], fill=bg)
         d.text((tx0 + 16, y + 6), f"{m.seq:02d}", font=f_tiny, fill=m_color(m.kind))
-        short = {"trade": "TA", "hub": "Hub", "events": "ES", "sources": "源",
-                 "handoff": "HO", "debate": "Debate", "supervisor": "Sup",
-                 "report": "Rep"}
         d.text((tx0 + 48, y + 6),
                f"{short.get(m.src, m.src)} → {short.get(m.dst, m.dst)}",
                font=f_tiny, fill=C_TITLE)
         lines = _wrap(d, m.payload or m.label, f_tiny, tx1 - tx0 - 70)
-        for i, ln in enumerate(lines[:2]):
-            d.text((tx0 + 48, y + 24 + i * 15), ln, font=f_tiny, fill=C_SUB)
+        keep = 2 if row_h >= 40 else 1
+        base = y + (23 if row_h >= 40 else 18)
+        for i, ln in enumerate(lines[:keep]):
+            d.text((tx0 + 48, base + i * 15), ln, font=f_tiny, fill=C_SUB)
         y += row_h
 
     # 底部子图 A：Agent 间通讯
-    _subgraph_agent_hub(d, (80, 1200, 1150, 1560), f_small, f_tiny)
+    _subgraph_agent_hub(d, (80, y_line1 + 50, int(Wc * 0.5) - 40,
+                            y_line1 + 50 + sub_h), f_small, f_tiny)
     # 底部子图 B：风控/双审计
-    _subgraph_risk_audit(d, (1180, 1200, 2330, 1560), f_small, f_tiny)
+    _subgraph_risk_audit(d, (int(Wc * 0.5) - 10, y_line1 + 50, Wc - 60,
+                             y_line1 + 50 + sub_h), f_small, f_tiny)
 
     # 注释
-    yy = 1578
+    yy = y_line1 + 50 + sub_h + 20
     for note in trace.notes:
         d.text((82, yy), "· " + note, font=f_tiny, fill=C_SUB)
         yy += 18

@@ -1,0 +1,111 @@
+{
+  "_doc": "侦探团 panel 配置：analysts=研究员库（每条含 keywords，Coordinator 按它分发事件；加一条多一人）；active=本次默认派谁（空=全部）；flow=views_then_debate（事件→Coordinator 分发→研究员观点→经理汇总→经理×Debate 辩论→审计/风控→报告）| analyst_debate（旧）；triage=新闻评估（enabled/profile/batch_minutes/min_score/limit）；audit=辩论后的审计/风控复核（enabled/capability/action）；debates=per_seat|N|sessions；rounds。改这里即可。",
+  "analysts": [
+    {
+      "id": "analyst_electronics",
+      "name": "电子",
+      "sector": "电子（半导体）",
+      "etf": "sz159995",
+      "keywords": [
+        "半导体",
+        "芯片",
+        "电子",
+        "光模块",
+        "存储",
+        "算力硬件",
+        "消费电子"
+      ],
+      "kb": "kb/电子"
+    },
+    {
+      "id": "analyst_pharma",
+      "name": "医药",
+      "sector": "医药",
+      "etf": "sh512010",
+      "keywords": [
+        "医药",
+        "创新药",
+        "集采",
+        "医保",
+        "CXO",
+        "生物"
+      ],
+      "kb": "kb/医药"
+    },
+    {
+      "id": "analyst_macro",
+      "name": "宏观",
+      "sector": "宏观（上证指数）",
+      "etf": "sh000001",
+      "keywords": [
+        "国常会",
+        "降准",
+        "降息",
+        "LPR",
+        "PMI",
+        "财政",
+        "央行",
+        "美联储",
+        "国债",
+        "汇率",
+        "流动性"
+      ],
+      "kb": "kb/宏观"
+    },
+    {
+      "id": "analyst_ai",
+      "name": "AI",
+      "sector": "AI（人工智能）",
+      "etf": "sz159819",
+      "keywords": [
+        "AI",
+        "人工智能",
+        "大模型",
+        "算力",
+        "英伟达",
+        "数据中心",
+        "GPU"
+      ],
+      "kb": "kb/AI"
+    }
+  ],
+  "debates": "per_seat",
+  "rounds": 3,
+  "judge_every_round": false,
+  "sessions": [],
+  "active": [],
+  "flow": "views_then_debate",
+  "triage": {
+    "enabled": true,
+    "profile": "detective_fast",
+    "batch_minutes": 5,
+    "min_score": 6,
+    "limit": 12
+  },
+  "audit": {
+    "enabled": true,
+    "capability": "audit",
+    "action": "review",
+    "name": "审计/风控"
+  },
+  "kb": {
+    "_doc": "每个角色一个知识库目录（RAG 语料）。dirs: 角色 capability → 目录（相对仓库根）。rag.cmd 为空=本地关键词检索兜底；配了命令=外部 RAG 程序（stdin 收 JSON，stdout 回 JSON，契约见 kb/README.md）。chunk_chars/top_k/max_chars 控制切块与注入长度。",
+    "enabled": true,
+    "dirs": {
+      "analyst_electronics": "kb/电子",
+      "analyst_pharma": "kb/医药",
+      "analyst_macro": "kb/宏观",
+      "analyst_ai": "kb/AI",
+      "supervisor": "kb/经理",
+      "challenger": "kb/质询方",
+      "audit": "kb/审计",
+      "news": "kb/新闻"
+    },
+    "rag": {
+      "cmd": "",
+      "top_k": 3,
+      "chunk_chars": 500,
+      "max_chars": 1600
+    }
+  }
+}
