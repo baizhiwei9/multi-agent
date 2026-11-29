@@ -182,3 +182,61 @@ def test_analyst_count_comes_from_config():
                                         "analyst_defense"]
     assert len(PC.sector_etfs(cfg)) == 3
     assert sum(1 for cap in [s["id"] for s in specs]) == 3
+
+
+def test_prompt_tells_researcher_who_and_what():
+    """提示词必须写明“你是哪一位研究员、关注什么、全局信息怎么用”。"""
+    seat = next(p for p in P.DETECTIVES if p["capability"] == "analyst_macro")
+    prompt = P._prompt_for(seat, {"topic": "t", "evidence": {}, "round": 1})
+    assert "你的身份" in prompt and "宏观" in prompt
+    assert "证据包是全局面" in prompt
+    assert "新闻是全市场抓的" in prompt
+    assert "我的范围没有证据" in prompt
+
+
+def _fake_llm(text: str):
+    def _fake(profile, system, prompt):
+        return {"text": text, "degraded": False, "model": "fake"}
+    return _fake
+
+
+def test_news_triage_scores_and_filters(monkeypatch):
+    """新闻评估：模型打分后只留过线的，按重要性降序。"""
+    items = [{"title": f"新闻{i}", "source": "x", "score": 3} for i in range(1, 6)]
+    fake = _fake_llm('[{"i":1,"score":9,"impact":"bull","why":"降准直接放水"},'
+                     '{"i":2,"score":4,"impact":"neutral","why":"行业例行数据"},'
+                     '{"i":3,"score":7,"impact":"bear","why":"出口管制升级"}]')
+    monkeypatch.setattr(P, "_ask_llm", fake)
+    out = P.install().handlers()["news"]["triage"](
+        {"items": items, "limit": 12, "min_score": 6, "topic": "t"}, {})
+    assert out["degraded"] is False
+    assert [it["title"] for it in out["kept"]] == ["新闻1", "新闻3"]
+    assert out["kept"][0]["importance"] == 9.0
+    assert out["dropped"] == 3
+
+
+def test_news_triage_falls_back_when_model_missing(monkeypatch):
+    """模型不可用：按上游分值兜底，明确标 degraded，不假装评估过。"""
+    def _down(profile, system, prompt):
+        return {"text": "", "degraded": True, "reason": "LLM_URL 未配置"}
+
+    monkeypatch.setattr(P, "_ask_llm", _down)
+    items = [{"title": "a", "score": 1}, {"title": "b", "score": 5}, {"title": "c", "score": 9}]
+    out = P.install().handlers()["news"]["triage"]({"items": items, "limit": 2}, {})
+    assert out["degraded"] is True and "未配置" in out["reason"]
+    assert [it["title"] for it in out["kept"]] == ["c", "b"]
+
+
+def test_flow_has_news_triage_lane():
+    from multi_agent.observability.flow import FlowTrace
+
+    scan = {"date": "2026-11-27", "events": [{"title": "x"}], "meta": {},
+            "triage": {"scanned": 3, "kept": [{"title": "x", "importance": 9}],
+                       "dropped": 2, "min_score": 6, "limit": 12, "degraded": False}}
+    debate = {"rounds": 1, "participants": ["分析师·宏观"],
+              "transcript": [{"round": 1, "speaker": "分析师·宏观", "text": "x"}],
+              "decision": "MODIFY"}
+    trace = FlowTrace.from_bundle(scan, {}, debate, topic="t")
+    assert any(a[0] == "news" for a in trace.actors)
+    assert any(m.dst == "news" and "评估" in m.label for m in trace.messages)
+    assert any(m.src == "news" and "重要新闻" in m.label for m in trace.messages)

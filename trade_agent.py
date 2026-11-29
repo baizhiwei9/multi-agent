@@ -447,6 +447,28 @@ def run(args: argparse.Namespace) -> int:
         for e in (scan.get("scheduled") or []):
             print(f"   - {e['date']} {e['event']}", flush=True)
 
+        # 1.5) 新闻评估：几百条里只有几条重要，先让新闻研究员打分，只把过线的送进评议
+        triage: Dict[str, Any] = {}
+        if scan.get("events") and "news__triage" in tools:
+            cands = sorted(scan["events"],
+                           key=lambda e: (-(e.get("score") or 0),
+                                          -(e.get("priority") or 0)))[:60]
+            print(f"①.5 news__triage：{len(cands)} 条候选 → 打分筛重要…", flush=True)
+            triage = m.tool("news__triage", {"topic": args.topic, "items": cands,
+                                             "limit": 12, "min_score": 6}, timeout=300)
+            scan["triage"] = triage
+            kept = triage.get("kept") or []
+            print(f"   新闻评估：扫描 {triage.get('scanned')} → 重要 {len(kept)} 条 / "
+                  f"丢弃 {triage.get('dropped')} 条（阈值 {triage.get('min_score')}；"
+                  f"degraded={triage.get('degraded')}）", flush=True)
+            if kept:
+                scan["digest_curated"] = ("## 精选新闻（新闻评估后，按重要性）\n"
+                                          + "\n".join(
+                    f"- [{it.get('importance')}/10 {it.get('impact')}] "
+                    f"{it.get('title')}｜{it.get('why')}" for it in kept))
+        elif scan.get("events"):
+            print("   新闻评估跳过：panel 没注册 news__triage", flush=True)
+
         # 2) 行情：注入优先；抓取失败只降级，不中断
         print(f"② 行情（{args.market_cmd or args.market_json or '自动抓取'}）…", flush=True)
         try:
@@ -508,7 +530,7 @@ def run(args: argparse.Namespace) -> int:
             "as_of": args.date,
             "market": market,
             "sectors": sectors,
-            "events_digest": scan.get("digest") or "",
+            "events_digest": scan.get("digest_curated") or scan.get("digest") or "",
             "supervisor_brief": brief,
             "calendar": scan.get("calendar") or [],
         }
@@ -594,7 +616,7 @@ def run(args: argparse.Namespace) -> int:
         # 5) 报告（panel + 消息流一起交给 Reporter）
         print("⑤ report__build…", flush=True)
         rep = m.tool("report__build", {"topic": args.topic, "panel": result,
-                                       "evidence": evidence,
+                                       "evidence": evidence, "triage": triage,
                                        "flow": flow_payload}, timeout=180)
         md = rep.get("markdown") or ""
 

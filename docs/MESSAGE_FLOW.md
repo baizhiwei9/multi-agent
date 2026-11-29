@@ -25,7 +25,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 角色 | capability | 本 panel | 职责 |
 |---|---|---|---|
 | **Coordinator** | `coordinator`（由 Trade Agent 承担） | 已启用 | 接活、拆步骤、往下派；不干活 |
-| **Developer / Worker** | EventScout / 分析师（人数见 `config/detective_panel.json`；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、评议、行情 |
+| **Developer / Worker** | EventScout / News（取数+重要性评估）/ 分析师（人数见 `config/detective_panel.json`；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、筛新闻、评议、行情 |
 | **Supervisor（经理/终审）** | `supervisor` / `verdict` | 已启用 | 每轮复核 + 最后签发；**不是** pack |
 | **Handoff（送审/台账）** | `handoff` / `pack, ledger` | 已启用 | 把事件+行情压成送审件、记台账 |
 | Debate | `debate` / `run` | 已启用 | 6 席 × N 轮；把 Supervisor 复核回灌下一轮 |
@@ -34,6 +34,12 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 
 - 改名对照：`judge` → `supervisor`；`supervisor`（pack/ledger）→ `handoff`。
 - MCP 工具：`supervisor__verdict`、`handoff__pack`、`handoff__ledger`。
+
+## 2.4 新闻评估（triage）：先把噪音挡在外面
+
+抓完新闻不直接进评议：`news__triage` 先给每条打 0–10 的**交易重要性**分，写一句“影响哪个变量”，
+只把 `>= min_score`（默认 6）的送进证据包，最多留 12 条；模型不可用时按上游分值兜底并标 `degraded`，
+不假装评估过。报告里有“新闻评估（重要性过滤）”一节，图里有 `News(新闻评估)` 泳道。
 
 ## 2.5 配置（改 JSON，不改代码）
 

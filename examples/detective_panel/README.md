@@ -238,6 +238,8 @@ python examples/detective_panel/run_once.py --topic "..." --keywords "..." \
 - 位置在 `multi-agent` 公开仓，**不得引用私有库**。
 - 席位/轮次/字数/token 上限在 `config/limits.json` 的 `debate` 段，改配置不改代码。
 - **用哪个研究员**：`--analysts 宏观,AI`（或配置 `active: ["analyst_macro"]`），不写就是全部。
+- **新闻先评估再进评议**：`news__triage` 给每条打交易重要性分（0–10），只留过线的（默认 ≥6、最多 12 条），
+  报告里有“新闻评估”一节；模型不可用时按上游分值兜底并标 degraded。
 - **几场 debate、几个分析师** 在 `config/detective_panel.json`：
   `analysts` 一条一个人（加一条就多一个 Worker，ETF 也在这填）；`debates` 取
   `per_seat`（每位分析师一场）/ 整数 N（分 N 场）/ `sessions` 显式清单；`rounds` 轮数。

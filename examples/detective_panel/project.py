@@ -132,6 +132,7 @@ JUDGE: Dict[str, Any] = {
 
 #: 检索官：把关键词交给框架内的取数能力
 NEWS_CAP, NEWS_ACTION = "news", "collect"
+TRIAGE_ACTION = "triage"
 
 #: 报告官（零 token，纯拼装）
 REPORT_CAP, REPORT_ACTION = "report", "build"
@@ -297,9 +298,19 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
                        "政策边际与估值位置给判断；可以给倾向，但要写清成立条件与证伪阈值；"
                        "不许编证据，也不替多空双方站台。")
         seat_line = "倾向可以有，但要写清条件；没有行业数据就直说缺"
+    focus = str(person.get("focus") or "").strip()
     parts = [
         f"议题：{topic}",
-        f"你的席位：{person['name']}（{side}）。{stance_hint}",
+        f"你的身份：{person['name']} —— {focus or '本席位研究员'}。{stance_hint}",
+        f"你的席位：{person['name']}（{side}）。",
+        "",
+        "证据包是全局面，不都是你的：",
+        "  · crawl 新闻是全市场抓的、量很大，已由新闻研究员按“对交易的重要性”筛过一轮；",
+        "  · 行情是宽基指数，行业只给你自己那一行（sectors 里对应你负责的行业）；",
+        "  · 日历是全市场事件。",
+        "用法：从全局里挑跟你负责范围有关的用（政策、供需、订单、估值），"
+        "跟你无关的别人行情/别行业事件不用硬拉进来；挑不出来就写「我的范围没有证据」，"
+        "不许拿全局数据冒充本行业数据，也不许编。",
         "",
         "唯一可信证据（只能引用这里的字段，不许引入外部数字或记忆）：",
         ev,
@@ -731,6 +742,26 @@ class DetectivePanelReporter(MarkdownReporter):
             cut = digest if len(digest) <= 1600 else digest[:1600] + " …"
             sections.insert(2, ("当日事件摘要（事件官）", [cut]))
 
+        # 新闻评估：几百条新闻先打分，只把重要的送进评议
+        triage = context.get("triage") or {}
+        kept = triage.get("kept") or []
+        if triage:
+            lines = [f"- 扫描 {triage.get('scanned')} 条 → **重要 {len(kept)} 条** / "
+                     f"丢弃 {triage.get('dropped')} 条（阈值 {triage.get('min_score')}，"
+                     f"上限 {triage.get('limit')}）"]
+            if triage.get("degraded"):
+                lines.append(f"- 注意：模型未参与评估（{triage.get('reason') or 'degraded'}），"
+                             "下面是按上游分值兜底的排序")
+            for it in kept[:12]:
+                lines.append(f"- `{it.get('importance')}/10` **{it.get('title')}**"
+                             f"（{it.get('impact') or 'neutral'}）："
+                             f"{it.get('why') or '—'}")
+            if not kept:
+                lines.append("- 没有过线的新闻：本轮评议只用行情与日历，不硬凑新闻")
+            sections.insert(next((i for i, sec in enumerate(sections)
+                                  if str(sec[0]).startswith("各席发言")), len(sections)),
+                            ("新闻评估（重要性过滤）", lines))
+
         # 多场 debate：每场一行结论，再交给经理汇总
         debates = panel.get("debates") or []
         if len(debates) > 1:
@@ -791,9 +822,9 @@ class DetectivePanelProject(Project):
         self.roles = (
             [RoleSpec(d["capability"], [d["action"]], d["focus"],
                       instances=self._instances) for d in DETECTIVES]
-            + [RoleSpec(NEWS_CAP, [NEWS_ACTION],
-                        "检索官：关键词 → Hub 的 search/* 或取数命令，过滤在框架内",
-                        instances=1),
+            + [RoleSpec(NEWS_CAP, [NEWS_ACTION, TRIAGE_ACTION],
+                        "新闻官：取数 + 重要性评估（像审计那样给每条新闻打交易重要性分，"
+                        "只把过线的送进评议）", instances=1),
                RoleSpec("events", ["scan"],
                         "事件侦察官：爬虫按关键词搜当日新闻 → 事件包 + 未来日历",
                         instances=1),
@@ -811,7 +842,8 @@ class DetectivePanelProject(Project):
     def handlers(self) -> Dict[str, Dict[str, Any]]:
         # debate / moderator 由 integrations.debate.register 提供，这里必须排除
         out: Dict[str, Dict[str, Any]] = {
-            NEWS_CAP: {NEWS_ACTION: self._news_collect},
+            NEWS_CAP: {NEWS_ACTION: self._news_collect,
+                       TRIAGE_ACTION: self._news_triage},
             "events": {"scan": self._events_scan},
             "handoff": {
                 "pack": lambda p, c: supervisor_pack(p or {}, c),
@@ -828,6 +860,83 @@ class DetectivePanelProject(Project):
     def _news_collect(self, params: Dict[str, Any],
                       ctx: Dict[str, Any]) -> Dict[str, Any]:
         return self._searcher.collect(params or {})
+
+    # —— 新闻评估：像审计那样先给每条新闻打“交易重要性”，只把过线的送进评议
+    def _news_triage(self, params: Dict[str, Any],
+                     ctx: Dict[str, Any]) -> Dict[str, Any]:
+        items = [it for it in (params.get("items") or []) if isinstance(it, dict)]
+        limit = max(1, min(int(params.get("limit") or 12), 40))
+        floor = float(params.get("min_score") or 6)
+        topic = str(params.get("topic") or "").strip()
+        base = {"scanned": len(items), "min_score": floor, "limit": limit}
+        if not items:
+            return {**base, "kept": [], "dropped": 0, "degraded": True,
+                    "reason": "上游没抓到新闻，没有可评估的条目"}
+
+        cands = items[:60]
+
+        def _rank_fallback(note: str) -> Dict[str, Any]:
+            ranked = sorted(cands, key=lambda it: (-(it.get("score") or 0),
+                                                   -(it.get("priority") or 0)))
+            kept = [{**it, "importance": it.get("score"),
+                     "why": it.get("impact_hint") or "按上游分值排序（未过模型）",
+                     "impact": it.get("impact_hint") or "neutral"} for it in ranked[:limit]]
+            return {**base, "kept": kept, "dropped": max(0, len(items) - len(kept)),
+                    "degraded": True, "reason": note}
+
+        prompt = "\n".join([
+            f"议题：{topic or '（未给）'}",
+            f"下面是今天抓到的 {len(cands)} 条候选新闻。你是新闻研究员，只回答一件事："
+            "哪几条对今天的交易真正重要。",
+            "按交易重要性打 0-10 分（10=会直接改变仓位/方向，5=只值得提一句，3=背景噪音），"
+            "并写一句为什么（≤30 字，必须说明影响哪个变量：政策/流动性/盈利/风险偏好/供需）。",
+            "",
+            "候选：",
+            *[f"[{i}] {str(it.get('title') or '')}｜{it.get('source') or ''}｜"
+              f"{it.get('published') or ''}｜{str(it.get('summary') or '')[:80]}"
+              for i, it in enumerate(cands, 1)],
+            "",
+            '只输出 JSON 数组，不要解释：'
+            '[{"i": 1, "score": 8, "impact": "bull|bear|neutral", "why": "..."}]',
+        ])
+        res = _ask_llm("detective_fast", "你是新闻研究员，负责把噪音挡在评议之外。", prompt)
+        text = str(res.get("text") or "")
+        if res.get("degraded") or not text.strip():
+            return _rank_fallback(str(res.get("reason") or "模型未配置，按上游分值兜底"))
+
+        raw = text.strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```[a-zA-Z]*\s*|```$", "", raw).strip()
+        m = re.search(r"\[.*\]", raw, re.S)
+        try:
+            rows = json.loads(m.group(0) if m else raw)
+        except ValueError:
+            return _rank_fallback("模型回的不是合法 JSON，按上游分值兜底")
+        if not isinstance(rows, list) or not rows:
+            return _rank_fallback("模型没给出评分，按上游分值兜底")
+
+        scored: List[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                idx = int(row.get("i"))
+                score = float(row.get("score"))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= idx <= len(cands):
+                continue
+            item = cands[idx - 1]
+            scored.append({**item, "importance": round(score, 1),
+                           "why": str(row.get("why") or "")[:120],
+                           "impact": str(row.get("impact") or "neutral").lower()})
+        if not scored:
+            return _rank_fallback("模型评分对不上候选序号，按上游分值兜底")
+
+        scored.sort(key=lambda it: -float(it.get("importance") or 0))
+        kept = [it for it in scored if float(it.get("importance") or 0) >= floor][:limit]
+        return {**base, "kept": kept, "dropped": max(0, len(items) - len(kept)),
+                "degraded": False, "reason": ""}
 
     def _events_scan(self, params: Dict[str, Any],
                      ctx: Dict[str, Any]) -> Dict[str, Any]:

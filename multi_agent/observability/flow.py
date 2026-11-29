@@ -212,10 +212,13 @@ class FlowTrace:
             sess["lane"] = lane
             debate_lanes.append((lane, label))
 
+        triage = scan.get("triage") or {}
+        news_lane = [("news", "News\n(新闻评估)")] if triage else []
         actors = [
             ("trade", "Trade Agent\n/ Coordinator"),
             ("hub", "Hub\n(8787)"),
             ("events", "EventScout\n(事件官)"),
+            *news_lane,
             ("sources", "数据源\n(6 源)"),
             ("handoff", "Handoff\n(送审/台账)"),
             *debate_lanes,
@@ -243,6 +246,22 @@ class FlowTrace:
                     f"events={n_events}；scheduled={n_sched}；calendar={n_cal}", "return"),
                 Msg("hub", "trade", "events result",
                     "digest + calendar + meta.sources", "return"),
+            ]
+        if triage:
+            kept_n = len(triage.get("kept") or [])
+            msgs += [
+                Msg("trade", "hub", "submit news/triage",
+                    f"候选 {triage.get('scanned') or n_events} 条 → 只问“哪条对交易重要”",
+                    "request"),
+                Msg("hub", "news", "重要性评估",
+                    f"打分 0-10；阈值 {triage.get('min_score')}；最多留 {triage.get('limit')} 条",
+                    "request"),
+                Msg("news", "hub", "重要新闻清单",
+                    f"保留 {kept_n} 条 / 丢弃 {triage.get('dropped')} 条"
+                    + ("（模型未配置，按上游分值兜底）" if triage.get("degraded") else ""),
+                    "return"),
+                Msg("hub", "trade", "triage result",
+                    "kept[{importance, impact, why}] + dropped", "return"),
             ]
         if has_brief:
             msgs += [
