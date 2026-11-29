@@ -356,7 +356,9 @@ def _news_batches(events: List[Dict[str, Any]], minutes: int = 5) -> List[List[D
     """按发布时间的 minutes 窗口分桶（默认 5 分钟一批），空桶自然不出。"""
     buckets: Dict[str, List[Dict[str, Any]]] = {}
     for e in events:
-        ts = str(e.get("published") or e.get("time") or "").strip()
+        ts = str(e.get("published") or e.get("published_at")
+                 or e.get("publish_time") or e.get("datetime")
+                 or e.get("time") or "").strip()
         key = "未标时间"
         if ts:
             try:
@@ -413,6 +415,8 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "judge": None, "judge_every_round": False, "stop_on_consensus": False,
         "context": {"evidence": evidence, "prior": str(summary.get("text") or "")},
         "timeout_s": 600, "_timeout_s": 2400}, timeout=2500)
+    if isinstance(debate, dict) and debate.get("ok") is False:
+        raise RuntimeError(f"debate/run 失败：{debate.get('error') or '未知错误'}")
     dt = debate.get("transcript") or []
     print(f"   辩论：轮次 {debate.get('rounds')} / 发言 {len(dt)}", flush=True)
 
@@ -518,7 +522,9 @@ def _brief_text(scan: Dict[str, Any], market: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 未来日历")
     for c in scan.get("calendar") or []:
-        lines.append(f"- {c.get('date')} {c.get('event')}")
+        note = str(c.get("note") or "").strip()
+        lines.append(f"- {c.get('date')} {c.get('event')}"
+                     + (f"（{note[:120]}）" if note else ""))
     return "\n".join(lines)
 
 

@@ -51,12 +51,13 @@ MISSING: Dict[str, str] = {
     "moneyflow_realtime": "盘中实时资金流：东财 push2 限流时不补抓，只用库内定稿数据",
 }
 
-DEFAULT_ROOT = os.environ.get("DATAHUB_ROOT") or "/home/work/dumate/5eaa88f7d2d5403f9ae855f5fcfd7f34/workspace/datahub"
+#: DataHub 是**可选**集成：不写死任何机器路径。没配就明确报"不可用"，
+#: 不静默去读别人的工作区，也不让默认部署因为没装 datahub-multi-tier 而起不来。
+DEFAULT_ROOT = os.environ.get("DATAHUB_ROOT", "").strip()
 
 #: DataHub 主仓库（datahub-multi-tier）。估值/库存/资金流都落在这里的持久层，
 #: 取数优先读库；只有库里没有时才轮到本地 CSV 缓存（价格域）或采集器实时抓。
-DEFAULT_HUB = os.environ.get("DATAHUB_PATH") or (
-    "/home/work/dumate/5eaa88f7d2d5403f9ae855f5fcfd7f34/workspace/projects/datahub-multi-tier")
+DEFAULT_HUB = os.environ.get("DATAHUB_PATH", "").strip()
 
 #: 口径限制（不是缺数据，是口径只有这么细；catalog 里照实说）
 GAPS = {
@@ -66,8 +67,9 @@ GAPS = {
 }
 
 
-def _root(params: Dict[str, Any]) -> Path:
-    return Path(str(params.get("datahub_root") or DEFAULT_ROOT))
+def _root(params: Dict[str, Any]) -> Optional[Path]:
+    raw = str(params.get("datahub_root") or DEFAULT_ROOT or "").strip()
+    return Path(raw) if raw else None
 
 
 def _read_json_series(path: Path) -> Optional[List[Tuple[str, float]]]:
@@ -112,6 +114,10 @@ def series(params: Dict[str, Any]) -> Dict[str, Any]:
     if not code:
         return {"ok": False, "error": "series 需要 code"}
     root = _root(params)
+    if root is None:
+        return {"ok": False,
+                "error": "未配置 DATAHUB_ROOT（DataHub 本地缓存目录）；"
+                         "默认框架不依赖 DataHub，要用就显式配置"}
     if market == "index":
         cands = [root / "indices" / f"{code}.json", root / "concepts" / f"{code}.json"]
         for path in cands:
@@ -130,11 +136,19 @@ def series(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _hub_path(params: Dict[str, Any]) -> str:
-    return str(params.get("datahub_path") or DEFAULT_HUB)
+    return str(params.get("datahub_path") or DEFAULT_HUB or "").strip()
 
 
-def _persisted(_params=None):
-    """拿 DataHub 的持久层读函数；未安装 datahub-multi-tier 时明确失败，不静默。"""
+def _persisted(params=None):
+    """拿 DataHub 的持久层读函数；未配置/未安装时明确失败，不静默。"""
+    hub = _hub_path(params or {})
+    if not hub:
+        raise RuntimeError(
+            "未配置 DataHub 路径（DATAHUB_PATH 或 datahub_path）；"
+            "默认框架不依赖 DataHub，要用就显式指定"
+        )
+    if not Path(hub).exists():
+        raise RuntimeError(f"DataHub 路径不存在：{hub}")
     try:
         from data_hub.core.persist import load_persisted
     except ImportError as e:
@@ -170,6 +184,10 @@ def _pct_rank(values: List[float], current: float,
 def catalog(params: Dict[str, Any]) -> Dict[str, Any]:
     """能取什么：域、指标、已有多少标的、缺什么（缺的明说，不补零）。"""
     root = _root(params)
+    if root is None:
+        return {"ok": False,
+                "error": "未配置 DATAHUB_ROOT（DataHub 本地缓存目录）；"
+                         "默认框架不依赖 DataHub，要用就显式配置"}
     counts = {d: 0 for d in ("index", "stock", "concept")}
     for domain, sub, pattern in (("index", "indices", "*.json"), ("stock", "stocks", "*.csv"),
                                  ("concept", "concepts", "*.json")):
@@ -180,17 +198,20 @@ def catalog(params: Dict[str, Any]) -> Dict[str, Any]:
                  "concept": counts["concept"], "valuation": 0, "moneyflow": 0,
                  "inventory": 0}
     store = ""
-    try:
-        from data_hub.core.persist import stats as hub_stats
-        st = hub_stats()
-        store = str(st.get("db_path") or "")
-        types = st.get("types") or {}
-        for name in ("industry_valuation", "sector_flow", "futures_inventory"):
-            key = {"industry_valuation": "valuation", "sector_flow": "moneyflow",
-                   "futures_inventory": "inventory"}[name]
-            available[key] = int(types.get(name, 0))
-    except Exception as e:  # noqa: BLE001
-        store = f"不可用：{type(e).__name__}: {e}"
+    if not _hub_path(params):
+        store = "未配置（DATAHUB_PATH 为空；默认框架不依赖 DataHub）"
+    else:
+        try:
+            from data_hub.core.persist import stats as hub_stats
+            st = hub_stats()
+            store = str(st.get("db_path") or "")
+            types = st.get("types") or {}
+            for name in ("industry_valuation", "sector_flow", "futures_inventory"):
+                key = {"industry_valuation": "valuation", "sector_flow": "moneyflow",
+                       "futures_inventory": "inventory"}[name]
+                available[key] = int(types.get(name, 0))
+        except Exception as e:  # noqa: BLE001
+            store = f"不可用：{type(e).__name__}: {e}"
     return {"ok": True, "root": str(root), "hub": _hub_path(params), "store": store,
             "items": ITEMS, "gaps": GAPS, "missing": MISSING,
             "available": available,

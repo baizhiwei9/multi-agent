@@ -101,6 +101,10 @@ python examples/detective_panel/run_topic.py "今天有什么预定事件会影�
 关键词格式：逗号、顿号、分号、空格都当分隔符。命中规则是标题或摘要包含任一关键词；
 同标题只留一条。
 
+> **DataHub 不是默认依赖**：本 panel 默认走 `fetch_news.py` / `EventScout` 的公开源，
+> 不 import `data_hub`。要接 DataHub，按 `docs/NEWS_COLLECTION.md` 写一个
+> `NewsCollector` 子类（或注入 `NEWS_FETCH_CMD`），核心框架只保留契约与说明。
+
 ## 二、默认参数（就是要省 token）
 
 | 项 | 默认 | 为什么 |

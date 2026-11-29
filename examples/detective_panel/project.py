@@ -938,7 +938,9 @@ class DetectivePanelReporter(MarkdownReporter):
         if ma_parts:
             ev_lines.append("- 均线：" + "；".join(ma_parts))
         for item in (evidence.get("calendar") or [])[:8]:
-            ev_lines.append(f"- 日历 {item.get('date')}：{item.get('event')}")
+            note = str(item.get("note") or "").strip()
+            ev_lines.append(f"- 日历 {item.get('date')}：{item.get('event')}"
+                            + (f"（{note[:120]}）" if note else ""))
         brief_chars = len(str(evidence.get("supervisor_brief") or ""))
         if brief_chars:
             ev_lines.append(f"- 送审件：{brief_chars} 字（handoff/pack）")
@@ -965,7 +967,8 @@ class DetectivePanelReporter(MarkdownReporter):
         if ev_lines:
             sections.append(("证据与日历", ev_lines))
         if digest:
-            cut = digest if len(digest) <= 1600 else digest[:1600] + " …"
+            cut = re.sub(r"(?m)^#{1,6}\s*", "", digest)
+            cut = cut if len(cut) <= 1600 else cut[:1600] + " …"
             sections.append(("当日事件摘要（事件官）", [cut]))
 
         # 新闻评估：几百条新闻先打分，只把重要的送进评议
@@ -1160,6 +1163,15 @@ class DetectivePanelProject(Project):
         kb = _kb_retrieve({"capability": NEWS_CAP, "name": "新闻研究员",
                            "focus": "新闻重要性评估：挡住噪音，只放行会改仓位/方向的"},
                           {"topic": topic, "assigned_events": cands[:10]})
+
+        def _cand_line(i: int, it: Dict[str, Any]) -> str:
+            body = str(it.get("summary") or it.get("text")
+                       or it.get("content") or "")[:80]
+            ts = str(it.get("published") or it.get("published_at")
+                     or it.get("publish_time") or "")
+            return (f"[{i}] {str(it.get('title') or '')}｜{it.get('source') or ''}｜"
+                    f"{ts}｜{body}")
+
         prompt = "\n".join([
             f"议题：{topic or '（未给）'}",
             *([kb, ""] if kb else []),
@@ -1169,9 +1181,7 @@ class DetectivePanelProject(Project):
             "并写一句为什么（≤30 字，必须说明影响哪个变量：政策/流动性/盈利/风险偏好/供需）。",
             "",
             "候选：",
-            *[f"[{i}] {str(it.get('title') or '')}｜{it.get('source') or ''}｜"
-              f"{it.get('published') or ''}｜{str(it.get('summary') or '')[:80]}"
-              for i, it in enumerate(cands, 1)],
+            *[_cand_line(i, it) for i, it in enumerate(cands, 1)],
             "",
             '只输出 JSON 数组，不要解释：'
             '[{"i": 1, "score": 8, "impact": "bull|bear|neutral", "why": "..."}]',
@@ -1256,10 +1266,18 @@ class DetectivePanelProject(Project):
 
 
 # ───────────────────────────────────────────── 8. 席位清单（DSH/流水线复用）
-def participants() -> List[Dict[str, Any]]:
-    """panel 的 `participants[]`：两正两反，顺序即发言顺序。"""
+def participants(with_debaters: bool = False) -> List[Dict[str, Any]]:
+    """panel 的 `participants[]`：默认只分析师（人数由配置定），顺序即发言顺序。
+
+    `with_debaters=True` 才把 4 位正/反辩手加进来；默认口径与
+    `trade_agent.py` 一致（views_then_debate：分析师 → Supervisor → Debate）。
+    注意 engine 的 `debate.max_participants` 默认是 6，4 位辩手 + 4 位分析师
+    的 8 席不能再一次性提交给 `debate/run`。
+    """
+    people = [d for d in DETECTIVES
+              if with_debaters or d.get("side") == "ANALYST"]
     return [{"capability": d["capability"], "action": d["action"],
-             "name": d["name"], "role": d["side"]} for d in DETECTIVES]
+             "name": d["name"], "role": d["side"]} for d in people]
 
 
 def judge_target() -> Dict[str, Any]:
@@ -1281,10 +1299,12 @@ def load_evidence(path: Optional[str] = None) -> Dict[str, Any]:
 
 def panel_params(topic: str, evidence: Dict[str, Any], max_rounds: int = 3,
                  judge_every_round: bool = False,
-                 models: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                 models: Optional[Dict[str, str]] = None,
+                 with_debaters: bool = False) -> Dict[str, Any]:
     """直接喂给 `debate/run` 的参数（DSH 侧 MCP tool 调的就是这一份）。
 
-    · `max_rounds=3`：默认 3 轮；6 席 × 3 轮 = 18 条发言，engine 上限 24。
+    · 默认只派配置里的分析师（当前 4 位）；`with_debaters=True` 才加 4 位辩手。
+      4 位分析师 × 3 轮 = 12 条发言，engine 上限 24，participants 上限 6。
     · `judge_every_round=False`：只在最后一轮裁一次，省掉中间 2 次裁决调用。
     · `models`：按 capability 覆盖档位（DSH 可以用它指定谁用思考模式）。
     """
@@ -1294,7 +1314,7 @@ def panel_params(topic: str, evidence: Dict[str, Any], max_rounds: int = 3,
         ctx["models"] = models
     return {
         "topic": topic,
-        "participants": participants(),
+        "participants": participants(with_debaters=with_debaters),
         "judge": judge_target(),
         "max_rounds": int(max_rounds),
         "judge_every_round": bool(judge_every_round),

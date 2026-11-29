@@ -10,9 +10,6 @@ import pytest
 from multi_agent.integrations import data_feed as D
 from multi_agent.integrations import equity_pick as EP
 
-CSV = "/home/work/dumate/5eaa88f7d2d5403f9ae855f5fcfd7f34/workspace/tda_run/sw_l1_daily.csv"
-
-
 def _dates(n: int, start: str = "2025-01-01") -> list[str]:
     d0 = date.fromisoformat(start)
     return [(d0 + timedelta(days=i)).isoformat() for i in range(n)]
@@ -138,3 +135,11 @@ def test_datahub_unavailable_is_explicit(tmp_path, monkeypatch):
     """DataHub 路径指错时，要明确报不可用，不能返回空表装成功。"""
     out = D.valuation({"datahub_path": str(tmp_path / "nope")})
     assert out["ok"] is False and "DataHub" in out["error"]
+
+
+def test_no_default_datahub_path(monkeypatch):
+    """默认不猜 DataHub 路径：env/params 都没给就明确报未配置。"""
+    monkeypatch.delenv("DATAHUB_ROOT", raising=False)
+    monkeypatch.delenv("DATAHUB_PATH", raising=False)
+    out = D.series({"market": "index", "code": "801010"})
+    assert out["ok"] is False and "DATAHUB_ROOT" in out["error"]

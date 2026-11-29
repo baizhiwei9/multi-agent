@@ -20,3 +20,5 @@ config/llm.local.json
 # 示例/测试的日志 fixture 必须入库（上面的 *.log 会把它们一起忽略）
 # 例：examples/game_server/fixture/logs/server.log、examples/login_bug_watch/fixture/logs/server.log
 !examples/*/fixture/logs/*.log
+
+trade_out_*/
