@@ -51,6 +51,7 @@ import os
 import re
 import shlex
 import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from multi_agent.frameworks.events.scout import EventScout
@@ -110,7 +111,7 @@ DETECTIVES: List[Dict[str, Any]] = [
 def _analyst_seat(spec: Dict[str, str]) -> Dict[str, Any]:
     """配置里的一条 → 一个分析师席位（capability 就是配置里的 id）。"""
     sector = spec.get("sector") or spec.get("name") or spec["id"]
-    return {"capability": spec["id"], "action": "brief",
+    return {"capability": spec["id"], "action": "brief", "kb": spec.get("kb") or "",
             "name": f"分析师·{spec.get('name') or spec['id']}",
             "profile": "detective_fast", "side": "ANALYST",
             "focus": f"{sector}行业分析师：景气、订单与库存、价格与产能、政策边际与估值位置；"
@@ -123,6 +124,32 @@ def _analyst_seat(spec: Dict[str, str]) -> Dict[str, Any]:
 
 #: 分析师席位按配置生成：analysts 有几条就有几个 Worker（插在辩手中间）
 DETECTIVES[2:2] = [_analyst_seat(spec) for spec in analyst_specs()]
+
+#: 经理（Supervisor）作为**辩手**出场：把研究员的观点汇总成一个可被质询的立场
+MANAGER: Dict[str, Any] = {
+    "capability": "supervisor", "action": "argue", "name": "经理（Supervisor）",
+    "profile": "judge_pro", "side": "BULL",
+    "focus": "把各研究员的观点汇总成一条可执行判断（方向/条件/证伪），并对质询当场回应",
+    "checklist": ["各研究员的观点哪些互相矛盾，你采信哪条、为什么",
+                  "这条判断的成立条件与失效阈值写清楚",
+                  "对质询方提出的反例，逐条接受或反驳（指名到证据）"],
+}
+
+#: Debate 的质询方（红队）：专挑经理判断里的漏洞，不给面子也不编证据
+CHALLENGER: Dict[str, Any] = {
+    "capability": "challenger", "action": "argue", "name": "Debate·质询方",
+    "profile": "detective_deep", "side": "BEAR",
+    "focus": "对经理汇总后的判断做红队质询：反例、被忽略的证据、失效条件",
+    "checklist": ["经理的判断里哪一步是“假设”而不是“证据”",
+                  "有没有反例/反向证据被漏掉",
+                  "如果判断错了，最早会在什么数据上暴露"],
+}
+
+#: 审计/风控：辩论后独立复核经理结论（像 error report：只挑毛病，不替经理拍板）
+AUDIT: Dict[str, Any] = {
+    "capability": "audit", "action": "review", "name": "审计/风控",
+    "profile": "judge_pro",
+}
 
 #: Supervisor（经理/终审）：每轮复核 + 最后收口；profile 仍叫 judge_pro（模型档位）
 JUDGE: Dict[str, Any] = {
@@ -276,6 +303,30 @@ def _ask_llm(profile: str, system: str, prompt: str) -> Dict[str, Any]:
 
 
 # ───────────────────────────────────────────── 3. 席位发言
+def _kb_excerpt(person: Dict[str, Any], limit: int = 1800) -> str:
+    """读该角色配置的知识库目录（*.md/*.txt），拼成一段节选塞进提示词。
+
+    真正的检索（向量/混合）在外部程序里做；这里只保证“有自己的目录、能塞进去”。
+    """
+    raw = str(person.get("kb") or "").strip()
+    if not raw:
+        return ""
+    base = Path(raw)
+    if not base.is_absolute():
+        base = Path(__file__).resolve().parents[2] / raw
+    if not base.exists():
+        return ""
+    files = sorted(x for x in base.rglob("*")
+                   if x.is_file() and x.suffix.lower() in {".md", ".markdown", ".txt"})[:5]
+    chunks: List[str] = []
+    for f in files:
+        try:
+            chunks.append(f"【{f.name}】{f.read_text(encoding='utf-8', errors='replace')[:600]}")
+        except OSError:
+            continue
+    return "\n".join(chunks)[:limit]
+
+
 def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     topic = str(params.get("topic") or "（未给议题）")
     ev = evidence_text(params.get("evidence"))
@@ -317,6 +368,14 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     ]
     if note:
         parts += ["", f"证据说明：{note}"]
+    assigned = params.get("assigned_events") or []
+    if assigned:
+        parts += ["", f"Coordinator 分给你的事件（{len(assigned)} 条；先判断是否落到你的范围）："]
+        parts += [f"  - {str(it.get('title') or '')}（{it.get('published') or ''}）"
+                  for it in assigned[:8]]
+    kb = _kb_excerpt(person)
+    if kb:
+        parts += ["", "你的知识库（本地 RAG 目录节选；完整检索由外部程序负责）：", kb]
     parts += ["", f"本轮第 {rnd} 轮。你的必查项：", checklist]
     feedback = str(params.get("supervisor_feedback") or "").strip()
     if feedback:
@@ -425,6 +484,37 @@ def verdict(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dic
             "converged": False,          # 收敛交给引擎的 stop_on_consensus 判
             "profile": _profile_for(JUDGE, params),
             "model": res.get("model") or ""}
+
+
+def _audit_prompt(params: Dict[str, Any]) -> str:
+    topic = str(params.get("topic") or "（未给议题）")
+    ev = evidence_text(params.get("evidence"))
+    transcript = str(params.get("transcript") or "")
+    return "\n".join([
+        f"议题：{topic}",
+        "",
+        "证据：", ev,
+        "",
+        "经理与质询方的辩论（压缩稿）：", transcript[-4000:] or "（无）",
+        "",
+        "你是**审计/风控**，不是经理：只做独立复核，不替他改方向。四行，不要客套：",
+        "审计结论：通过 / 有条件通过 / 驳回（三选一）",
+        "风险点：（≤3 条，指名哪条证据没被用上、哪条假设没被验证）",
+        "必须补的条件：（1-3 个可观测条件，补不上就不该执行）",
+        "对仓位/节奏的要求：（不超过两句）",
+    ])
+
+
+def audit_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    res = _ask_llm(str(params.get("profile") or AUDIT["profile"]),
+                   "你是独立审计/风控，只挑毛病，不替经理做决定。",
+                   _audit_prompt(params))
+    text = str(res.get("text") or "")
+    if res.get("degraded") or not text.strip():
+        return {"degraded": True, "text": "", "name": AUDIT["name"],
+                "reason": res.get("reason") or "", "profile": AUDIT["profile"]}
+    return {"degraded": False, "text": text, "name": AUDIT["name"],
+            "model": res.get("model") or "", "profile": AUDIT["profile"]}
 
 
 # ───────────────────────────────────────────── 5. 检索（框架内）
@@ -719,13 +809,24 @@ class DetectivePanelReporter(MarkdownReporter):
             ev_lines.append(f"- 送审件：{brief_chars} 字（handoff/pack）")
         digest = str(evidence.get("events_digest") or "").strip()
 
+        views = panel.get("views") or []
+        duel = panel.get("debate") or {}
+        if views:
+            speaker_sec: Any = (f"研究员观点（{len(views)} 位，各出各的）",
+                                [f"- **{v.get('speaker')}**（"
+                                 f"{STANCE_TO_READABLE.get(str(v.get('stance') or ''), '不表态')}）："
+                                 f"{str(v.get('text') or '').replace(chr(10), ' ')[:160]}"
+                                 for v in views])
+        else:
+            speaker_sec = ("各席发言（每席首轮）", speakers)
+
         sections: List[Any] = [
             ("议题", [f"- {topic}",
                       f"- 出席：{'、'.join(panel.get('participants') or []) or '—'}",
                       f"- 轮次：{panel.get('rounds')} 轮 / {panel.get('speeches')} 条发言",
                       f"- 运行口径：{mode}"
                       + ("（**含模拟发言，结论不作数**）" if simulated else "（模型实跑）")]),
-            ("各席发言（每席首轮）", speakers),
+            speaker_sec,
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
                       f"（引擎口径 `{decision}`）",
                       f"- Supervisor：{judge.get('name') or '—'}"
@@ -736,6 +837,31 @@ class DetectivePanelReporter(MarkdownReporter):
                       f"- 估算 token：{panel.get('tokens_used')}",
                       f"- 停止原因：{panel.get('stopped_reason') or '—'}"]),
         ]
+        routing = panel.get("routing") or {}
+        if routing:
+            lines = [f"- 命中：{routing.get('matched') or {}}",
+                     f"- 未命中（直接给经理）：{len(routing.get('unmatched') or [])} 条"
+                     + (f"：{'、'.join(routing.get('unmatched')[:5])}"
+                        if routing.get("unmatched") else "")]
+            at = next((i for i, sec in enumerate(sections)
+                       if str(sec[0]).startswith(("研究员观点", "各席发言"))), len(sections))
+            sections.insert(at, ("事件分发（Coordinator → 研究员）", lines))
+
+        audit = panel.get("audit") or {}
+        if audit:
+            alines = [f"- {line}" for line in str(audit.get("text") or "").splitlines()
+                      if line.strip()][:8] or ["- （审计未给出内容）"]
+            at = next((i for i, sec in enumerate(sections)
+                       if str(sec[0]).startswith("裁决")), len(sections))
+            sections.insert(at, ("审计/风控意见", alines))
+
+        if duel.get("transcript"):
+            dlines = [f"- R{t.get('round')} **{t.get('speaker')}**："
+                      f"{str(t.get('text') or '').replace(chr(10), ' ')[:140]}"
+                      for t in duel["transcript"][:24]]
+            at = next((i for i, sec in enumerate(sections)
+                       if str(sec[0]).startswith(("研究员观点", "各席发言"))), len(sections))
+            sections.insert(at, (f"经理 × Debate 辩论（{duel.get('rounds')} 轮）", dlines))
         if ev_lines:
             sections.insert(1, ("证据与日历", ev_lines))
         if digest:
@@ -759,7 +885,8 @@ class DetectivePanelReporter(MarkdownReporter):
             if not kept:
                 lines.append("- 没有过线的新闻：本轮评议只用行情与日历，不硬凑新闻")
             sections.insert(next((i for i, sec in enumerate(sections)
-                                  if str(sec[0]).startswith("各席发言")), len(sections)),
+                                  if str(sec[0]).startswith(("研究员观点", "各席发言"))),
+                                 len(sections)),
                             ("新闻评估（重要性过滤）", lines))
 
         # 多场 debate：每场一行结论，再交给经理汇总
@@ -831,8 +958,14 @@ class DetectivePanelProject(Project):
                RoleSpec("handoff", ["pack", "ledger"],
                         "Handoff：送审件打包（截断/限额）+ 送审台账",
                         instances=1),
-               RoleSpec(JUDGE["capability"], [JUDGE["action"]],
-                        "Supervisor：经理终审，每轮复核 + 最后签发", instances=1),
+               RoleSpec(JUDGE["capability"], [JUDGE["action"], "argue"],
+                        "Supervisor：经理——汇总研究员观点、与 Debate 质询方辩论、最后签发",
+                        instances=1),
+               RoleSpec("challenger", ["argue"],
+                        "Debate 质询方（红队）：对经理的判断提反例与失效条件", instances=1),
+               RoleSpec(AUDIT["capability"], [AUDIT["action"]],
+                        "审计/风控：辩论后独立复核经理结论（通过/有条件通过/驳回）",
+                        instances=1),
                RoleSpec(REPORT_CAP, [REPORT_ACTION],
                         "报告官：把发言与裁决拼成 Markdown", instances=1),
                RoleSpec("debate", ["run"],
@@ -849,7 +982,10 @@ class DetectivePanelProject(Project):
                 "pack": lambda p, c: supervisor_pack(p or {}, c),
                 "ledger": lambda p, c: supervisor_ledger(p or {}, c),
             },
-            JUDGE["capability"]: {JUDGE["action"]: verdict},
+            JUDGE["capability"]: {JUDGE["action"]: verdict,
+                                  "argue": lambda p, c: speak(MANAGER, p, c)},
+            "challenger": {"argue": lambda p, c: speak(CHALLENGER, p, c)},
+            AUDIT["capability"]: {AUDIT["action"]: audit_review},
             REPORT_CAP: {REPORT_ACTION: self._build},
         }
         for person in DETECTIVES:
@@ -899,7 +1035,8 @@ class DetectivePanelProject(Project):
             '只输出 JSON 数组，不要解释：'
             '[{"i": 1, "score": 8, "impact": "bull|bear|neutral", "why": "..."}]',
         ])
-        res = _ask_llm("detective_fast", "你是新闻研究员，负责把噪音挡在评议之外。", prompt)
+        profile = str(params.get("profile") or "detective_fast")
+        res = _ask_llm(profile, "你是新闻研究员，负责把噪音挡在评议之外。", prompt)
         text = str(res.get("text") or "")
         if res.get("degraded") or not text.strip():
             return _rank_fallback(str(res.get("reason") or "模型未配置，按上游分值兜底"))

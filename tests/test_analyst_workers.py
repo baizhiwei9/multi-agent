@@ -240,3 +240,80 @@ def test_flow_has_news_triage_lane():
     assert any(a[0] == "news" for a in trace.actors)
     assert any(m.dst == "news" and "评估" in m.label for m in trace.messages)
     assert any(m.src == "news" and "重要新闻" in m.label for m in trace.messages)
+
+
+def test_news_batches_by_minutes():
+    """新闻按 5 分钟窗口分批，空窗口不产批，未标时间的单独一批。"""
+    evs = [{"title": "a", "published": "2026-11-27 20:40:10"},
+           {"title": "b", "published": "2026-11-27 20:44:00"},
+           {"title": "c", "published": "2026-11-27 21:02:00"},
+           {"title": "d"}]
+    batches = T._news_batches(evs, 5)
+    assert [len(b) for b in batches] == [2, 1, 1]
+
+
+def test_flow_views_then_debate_shape():
+    from multi_agent.observability.flow import FlowTrace
+
+    deb = {"flow_mode": "views_then_debate", "rounds": 3, "decision": "NEUTRAL",
+           "views": [{"speaker": "分析师·宏观", "text": "x" * 20, "stance": "NEUTRAL"}],
+           "debate": {"rounds": 3, "speeches": 6, "transcript": []},
+           "manager_summary": {"text": "裁决：NEUTRAL"}, "judge": {"text": "裁决：NEUTRAL"}}
+    trace = FlowTrace.from_bundle({"date": "2026-11-27", "meta": {}}, {}, deb, topic="t")
+    ids = [a[0] for a in trace.actors]
+    assert "supervisor" in ids and "challenger" in ids and "debate" in ids
+    assert any(m.dst == "supervisor" and "汇总" in m.label for m in trace.messages)
+    assert any(m.src == "challenger" for m in trace.messages)
+    assert any(m.src == "report" for m in trace.messages)
+
+
+def test_triage_disabled_config():
+    from examples.detective_panel.panel_config import triage_cfg, flow_mode
+
+    cfg = {"flow": "analyst_debate", "triage": {"enabled": False, "batch_minutes": 10}}
+    assert triage_cfg(cfg)["enabled"] is False
+    assert triage_cfg(cfg)["batch_minutes"] == 10
+    assert flow_mode(cfg) == "analyst_debate"
+
+
+def test_route_events_by_keywords():
+    """Coordinator 按每人 keywords 分发；一条可命中多人，没命中给经理。"""
+    from examples.detective_panel.panel_config import route_events
+
+    specs = [{"id": "a_macro", "keywords": ["国常会", "降准"]},
+             {"id": "a_ai", "keywords": ["算力", "大模型"]}]
+    events = [{"title": "国常会部署资本市场"}, {"title": "算力订单回暖"},
+              {"title": "足球比赛结果"}]
+    routed, unmatched = route_events(events, specs)
+    assert len(routed["a_macro"]) == 1 and len(routed["a_ai"]) == 1
+    assert [e["title"] for e in unmatched] == ["足球比赛结果"]
+
+    events2 = [{"title": "国常会提到算力与大模型"}]
+    routed2, unmatched2 = route_events(events2, specs)
+    assert len(routed2["a_macro"]) == 1 and len(routed2["a_ai"]) == 1 and not unmatched2
+
+
+def test_kb_excerpt_reads_role_dir(tmp_path):
+    """每个角色的知识库目录：加文件即生效，目录不存在就跳过。"""
+    seat = {"capability": "x", "name": "分析师·宏观", "kb": str(tmp_path)}
+    (tmp_path / "policy.md").write_text("国常会每年 11 月部署资本市场", encoding="utf-8")
+    (tmp_path / "ignore.bin").write_bytes(b"\x00\x01")
+    text = P._kb_excerpt(seat)
+    assert "policy.md" in text and "国常会" in text and "ignore.bin" not in text
+    assert P._kb_excerpt({"name": "x", "kb": str(tmp_path / "nope")}) == ""
+
+
+def test_flow_views_has_audit_and_routing():
+    from multi_agent.observability.flow import FlowTrace
+
+    deb = {"flow_mode": "views_then_debate", "rounds": 2, "decision": "MODIFY",
+           "views": [{"speaker": "分析师·宏观", "text": "x", "capability": "analyst_macro"}],
+           "routing": {"matched": {"analyst_macro": 2}, "unmatched": ["别的"]},
+           "debate": {"rounds": 2, "speeches": 4, "transcript": []},
+           "audit": {"text": "审计结论：有条件通过"},
+           "manager_summary": {"text": "裁决：MODIFY"}, "judge": {"text": "裁决：MODIFY"}}
+    trace = FlowTrace.from_bundle({"date": "2026-11-27", "meta": {}}, {}, deb, topic="t")
+    ids = [a[0] for a in trace.actors]
+    assert "audit" in ids
+    assert any(m.src == "audit" for m in trace.messages)
+    assert any("分发事件" in m.label for m in trace.messages)

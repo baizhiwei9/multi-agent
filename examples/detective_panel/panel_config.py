@@ -47,7 +47,10 @@ def analyst_specs(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
         out.append({"id": rid,
                     "name": str(row.get("name") or rid),
                     "sector": str(row.get("sector") or row.get("name") or rid),
-                    "etf": str(row.get("etf") or "").strip()})
+                    "etf": str(row.get("etf") or "").strip(),
+                    "kb": str(row.get("kb") or "").strip(),
+                    "keywords": [str(k).strip() for k in (row.get("keywords") or [])
+                                 if str(k).strip()]})
     return out or list(DEFAULT_ANALYSTS)
 
 
@@ -86,3 +89,52 @@ def sector_etfs(cfg: Optional[Dict[str, Any]] = None,
     """(行业名, ETF 代码)：按本次上场的研究员取，空的算 missing。"""
     rows = specs if specs is not None else analyst_specs(cfg)
     return [(s["sector"], s["etf"]) for s in rows if s["etf"]]
+
+
+def flow_mode(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """views_then_debate（默认）| analyst_debate（旧口径）。"""
+    cfg = load_config() if cfg is None else cfg
+    mode = str(cfg.get("flow") or "views_then_debate").strip().lower()
+    return mode if mode in ("views_then_debate", "analyst_debate") else "views_then_debate"
+
+
+def triage_cfg(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """新闻评估配置：enabled / profile / batch_minutes / min_score / limit。"""
+    cfg = load_config() if cfg is None else cfg
+    raw = cfg.get("triage") or {}
+    return {"enabled": bool(raw.get("enabled", True)),
+            "profile": str(raw.get("profile") or "detective_fast"),
+            "batch_minutes": max(1, int(raw.get("batch_minutes") or 5)),
+            "min_score": float(raw.get("min_score", 6)),
+            "limit": max(1, int(raw.get("limit") or 12))}
+
+
+def audit_cfg(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """辩论后的审计/风控复核：enabled / capability / action / name。"""
+    cfg = load_config() if cfg is None else cfg
+    raw = cfg.get("audit") or {}
+    return {"enabled": bool(raw.get("enabled", True)),
+            "capability": str(raw.get("capability") or "audit"),
+            "action": str(raw.get("action") or "review"),
+            "name": str(raw.get("name") or "审计/风控")}
+
+
+def route_events(events, specs, topic=""):
+    """Coordinator 按每位研究员的 keywords 分发事件。
+
+    返回 {analyst_id: [events]}, unmatched=[events]；一条事件可命中多人（群发）。
+    """
+    out = {s["id"]: [] for s in specs}
+    unmatched = []
+    for ev in events or []:
+        blob = f"{ev.get('title') or ''} {ev.get('summary') or ''} {ev.get('event') or ''}"
+        hits = []
+        for s in specs:
+            kws = [str(k) for k in (s.get("keywords") or []) if str(k).strip()]
+            if any(k in blob for k in kws):
+                hits.append(s["id"])
+        if not hits:
+            unmatched.append(ev)
+        for hid in hits:
+            out.setdefault(hid, []).append(ev)
+    return out, unmatched

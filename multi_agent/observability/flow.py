@@ -134,12 +134,177 @@ class FlowTrace:
     notes: List[str] = field(default_factory=list)
     meta: Dict[str, Any] = field(default_factory=dict)
 
+    # ---------- 构建（views 模式：研究员观点 → 经理汇总 → 经理×质询方辩论 → 报告） ----------
+    @classmethod
+    def _views_trace(cls, scan: Dict[str, Any], market: Dict[str, Any],
+                     debate: Dict[str, Any], report_chars: int, topic: str,
+                     brief_chars: int, brief_truncated: bool) -> "FlowTrace":
+        meta = scan.get("meta") or {}
+        src = meta.get("sources") or {}
+        date = scan.get("date") or meta.get("date") or ""
+        keywords = meta.get("keywords") or []
+        n_events = len(scan.get("events") or [])
+        n_sched = len(scan.get("scheduled") or [])
+        n_cal = len(scan.get("calendar") or [])
+        triage = scan.get("triage") or {}
+        views = debate.get("views") or []
+        duel = debate.get("debate") or {}
+        rounds = int(duel.get("rounds") or debate.get("rounds") or 1)
+        decision = debate.get("decision")
+        judge = str((debate.get("judge") or {}).get("text") or "")
+        summary = str((debate.get("manager_summary") or {}).get("text") or "")
+        spot = market.get("spot") or {}
+        spot_txt = "、".join(f"{k}{v.get('chg_pct', 0):+.2f}%" for k, v in list(spot.items())[:4]) or "—"
+        src_txt = " / ".join(f"{k} {v}" for k, v in src.items() if v) or "—"
+
+        seat_lanes = []
+        for i, v in enumerate(views):
+            full = str(v.get("speaker") or f"研究员{i + 1}")
+            short, role = _seat_parts(full)
+            seat_lanes.append((f"seat{i + 1}", short, f"{short}\n({role})", full))
+
+        actors = [
+            ("trade", "Trade Agent\n/ Coordinator"),
+            ("hub", "Hub\n(8787)"),
+            ("events", "EventScout\n(事件官)"),
+            *([("news", "News\n(新闻评估)")] if triage else []),
+            ("sources", "数据源\n(6 源)"),
+            ("handoff", "Handoff\n(送审/台账)"),
+            *[(k, lab) for k, _, lab, _ in seat_lanes],
+            ("supervisor", "Supervisor\n(经理)"),
+            ("debate", "Debate\n(评议器)"),
+            ("challenger", "Debate\n(质询方)"),
+            ("audit", "审计/风控"),
+            ("report", "Reporter\n(报告)"),
+        ]
+
+        msgs: List[Msg] = []
+        if scan.get("date") or n_events:
+            msgs += [
+                Msg("trade", "hub", "submit events/scan",
+                    f"date={date}；keywords={len(keywords)}；horizon=5", "request"),
+                Msg("hub", "events", "派发 task", "capability=events / action=scan", "request"),
+                Msg("events", "sources", "crawl(keyword, date)", "6 源并行；只收当天", "request"),
+                Msg("sources", "events", "原始新闻",
+                    f"{src_txt}；合计 {sum(src.values()) if src else '—'} 条", "return"),
+                Msg("events", "events", "EventOfficer", "规则 + 事实 → 未来日历", "self"),
+                Msg("events", "hub", "scan result",
+                    f"events={n_events}；scheduled={n_sched}；calendar={n_cal}", "return"),
+                Msg("hub", "trade", "events result", "digest + calendar + meta.sources", "return"),
+            ]
+        if triage:
+            msgs += [
+                Msg("trade", "hub", "submit news/triage",
+                    f"{triage.get('scanned') or n_events} 条 → {triage.get('batches') or 1} 批"
+                    f"（{triage.get('batch_minutes') or 5} 分钟/批）", "request"),
+                Msg("hub", "news", "重要性评估",
+                    f"打分 0-10；阈值 {triage.get('min_score')}；最多留 {triage.get('limit')} 条",
+                    "request"),
+                Msg("news", "hub", "重要新闻清单",
+                    f"保留 {len(triage.get('kept') or [])} / 丢弃 {triage.get('dropped')}"
+                    + ("（模型不可用，按上游分值兜底）" if triage.get("degraded") else ""),
+                    "return"),
+                Msg("hub", "trade", "triage result", "kept + why + impact", "return"),
+            ]
+        if brief_chars:
+            msgs += [
+                Msg("trade", "handoff", "handoff/pack", "events_digest + 行情 → 送审件", "request"),
+                Msg("handoff", "trade", "brief", f"{brief_chars} 字；truncated={brief_truncated}",
+                    "return"),
+            ]
+
+        routing = debate.get("routing") or {}
+        matched = routing.get("matched") or {}
+        for i, (lane, short, _, full) in enumerate(seat_lanes, 1):
+            item = next((v for v in views if str(v.get("speaker")) == full), {})
+            text = str(item.get("text") or "")
+            cap = str(item.get("capability") or "")
+            n_assigned = int(matched.get(cap) or 0)
+            msgs += [
+                Msg("trade", "hub", f"分发事件 → {short}",
+                    f"按关键词命中 {n_assigned} 条（Coordinator 也知道每人关注什么）",
+                    "request"),
+                Msg("hub", lane, "brief",
+                    f"assigned_events={n_assigned}；只读同一份 evidence", "request"),
+                Msg(lane, "hub", "观点", f"{len(text)} 字；立场 {item.get('stance') or '—'}",
+                    "return"),
+                Msg("hub", "trade", "观点回传", "text", "return"),
+            ]
+
+        msgs += [
+            Msg("trade", "hub", "未命中事件 → 经理",
+                f"{len(routing.get('unmatched') or [])} 条没有对应研究员，直接给经理",
+                "request"),
+            Msg("trade", "hub", "提交经理汇总", f"{len(views)} 份研究员观点 + 未命中事件",
+                "request"),
+            Msg("hub", "supervisor", "汇总（经理）", "把观点并成一条可被质询的立场", "request"),
+            Msg("supervisor", "trade", "经理立场",
+                (summary.splitlines()[0][:40] if summary else "（无）"), "return"),
+            Msg("trade", "hub", "提交 Debate", "经理立场 + 同一份证据", "request"),
+            Msg("hub", "debate", "派发 panel", f"经理 × 质询方；{rounds} 轮", "request"),
+        ]
+        loop_caps: Dict[str, str] = {}
+        for r in range(1, rounds + 1):
+            tag = f"R{r}"
+            loop_caps[tag] = f"第 {r} 轮｜经理 × 质询方"
+            msgs += [
+                Msg("debate", "supervisor", f"陈述 {tag}", "守住立场，给出条件与证伪", "request",
+                    loop=tag),
+                Msg("supervisor", "debate", f"立场 {tag}", "方向/条件/失效值", "return", loop=tag),
+                Msg("debate", "challenger", f"质询 {tag}", "反例、被忽略的证据、假设", "request",
+                    loop=tag),
+                Msg("challenger", "debate", f"反例 {tag}", "要求回应", "return", loop=tag),
+            ]
+        msgs += [
+            Msg("debate", "hub", "debate result", f"{duel.get('speeches') or 0} 条发言",
+                "return"),
+            Msg("hub", "trade", "辩论结果", "transcript", "return"),
+            Msg("supervisor", "audit", "提交审计/风控",
+                "经理立场 + 辩论全文", "request"),
+            Msg("audit", "supervisor", "审计结论",
+                (str((debate.get("audit") or {}).get("text") or "").splitlines() or ["（无）"])[0][:40],
+                "return"),
+            Msg("trade", "hub", "提交终裁", "观点 + 辩论 + 审计", "request"),
+            Msg("hub", "supervisor", "终裁", "汇总后签发", "request"),
+            Msg("supervisor", "trade", "经理终裁", f"decision={decision}", "return"),
+            Msg("trade", "hub", "submit report/build",
+                f"topic + panel + flow trace（{len(msgs) + 4} 条消息）", "request"),
+            Msg("hub", "report", "派发 report/build", "panel + flow trace", "request"),
+            Msg("report", "trade", "Markdown 报告",
+                (f"{report_chars:,} 字（含消息流程图）" if report_chars
+                 else "含消息流程图（本节由 Reporter 生成）"), "return"),
+            Msg("trade", "trade", "落盘 + 渲染",
+                "trade_report.md / trade_result.json / flow.jpg", "self"),
+        ]
+        for i, m in enumerate(msgs, start=1):
+            m.seq = i
+        used = {m.src for m in msgs} | {m.dst for m in msgs}
+        actors = [a for a in actors if a[0] in used]
+        return cls(title=topic or "多智能体消息传递图",
+                   subtitle=f"{date}｜观点模式：{len(views)} 位研究员 → 经理 × 质询方 "
+                            f"{rounds} 轮｜裁决 {decision}｜行情 {spot_txt}",
+                   actors=actors, messages=msgs,
+                   notes=[
+                       "每个角色一种颜色：研究员与 Debate 的往返用该席位自己的颜色。",
+                       "顺序是硬的：研究员各出观点 → 经理汇总立场 → 经理×质询方多轮 → 经理终裁 → 报告。",
+                       "所有 Agent 不点对点直连：注册 / 取任务 / 回结果都走 Hub。",
+                   ],
+                   meta={"date": date, "sources": src, "events": n_events,
+                         "scheduled": n_sched, "calendar": n_cal, "rounds": rounds,
+                         "speeches": len(views) + int(duel.get("speeches") or 0),
+                         "decision": decision, "participants": len(views),
+                         "seats": len(seat_lanes), "flow_mode": "views_then_debate",
+                         "loop_caps": loop_caps, "report_chars": report_chars})
+
     # ---------- 构建 ----------
     @classmethod
     def from_bundle(cls, scan: Dict[str, Any], market: Dict[str, Any],
                     debate: Dict[str, Any], report_chars: int = 0,
                     topic: str = "", brief_chars: int = 0,
                     brief_truncated: bool = False) -> "FlowTrace":
+        if str(debate.get("flow_mode") or "") == "views_then_debate":
+            return cls._views_trace(scan, market, debate, report_chars, topic,
+                                    brief_chars, brief_truncated)
         meta = scan.get("meta") or {}
         src = meta.get("sources") or {}
         n_events = len(scan.get("events") or [])
