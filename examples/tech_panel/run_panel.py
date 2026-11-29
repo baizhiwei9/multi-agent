@@ -50,11 +50,49 @@ def run_seat(role: str, seat: dict, today: str) -> dict:
     }
 
 
+def report(rows: list, today: str) -> str:
+    """三席结论 → Markdown。风控结论单独成段：报告里没有风控，结论就不算数。"""
+    def data(row: dict) -> dict:
+        return ((row.get("results") or [{}])[0].get("data") or {})
+
+    lines = ["# 技术面板 · 三席结论（%s）" % today, "",
+             "- 数据：techAnly 探针（不出图，只回 JSON）；不调大模型，0 token", ""]
+    lines += ["| 席位 | 状态 | 观点 | 动作 | 风险 |", "|---|---|---|---|---|"]
+    for row in rows:
+        d = data(row)
+        risks = "、".join(d.get("risk") or []) or "-"
+        lines.append("| %s | %s | %s | %s | %s |" % (
+            row.get("role"), "ok" if row.get("ok") else "degraded",
+            d.get("view") or "-", d.get("action") or "-", risks))
+
+    lines += ["", "## 风控结论（优先看）", ""]
+    risk = next((r for r in rows if r.get("role") == "risk_manager"), None)
+    if risk is None:
+        lines.append("- **没有派风控席**：报告缺风控结论，不得据此下单")
+    elif not risk.get("ok"):
+        reason = ((risk.get("results") or [{}])[0].get("reason") or "未知原因")
+        lines.append("- **未取得风控结论**：%s" % reason)
+    else:
+        d = data(risk)
+        lines += ["- **动作**：%s" % (d.get("action") or "未给出"),
+                  "- **触发规则**：%s" % ("、".join(d.get("risk") or []) or "无（未触发）"),
+                  "- **观点**：%s；评分 %s" % (d.get("view") or "未给出", d.get("score")),
+                  "- **理由**：%s" % ("；".join(d.get("why") or []) or "未给出"),
+                  "- **数据日**：%s" % (d.get("asof") or "未知")]
+
+    lines += ["", "## 各席明细", ""]
+    for row in rows:
+        lines += ["### %s（%s）" % (row.get("name") or row.get("role"), row.get("role")), "",
+                  "```json", json.dumps(data(row), ensure_ascii=False)[:800], "```", ""]
+    return "\n".join(lines)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="技术分析面板：只跑技能，不调 LLM")
     ap.add_argument("--config", default=str(CONFIG))
     ap.add_argument("--seat", action="append", default=[], help="只跑某些角色（可多次）")
     ap.add_argument("--json", default="", help="把完整结果写入这个文件")
+    ap.add_argument("--report", default="", help="把三席结论写成 Markdown（含风控结论段）")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
 
@@ -90,6 +128,15 @@ def main(argv=None) -> int:
     if a.json:
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
         print("结果写入 %s" % a.json)
+    if a.report:
+        Path(a.report).write_text(report(out, today), encoding="utf-8")
+        print("报告写入 %s" % a.report)
+    risk = next((r for r in out if r.get("role") == "risk_manager"), None)
+    if risk is not None:
+        d = ((risk.get("results") or [{}])[0].get("data") or {})
+        print("风控：%s | 动作 %s | 风险 %s" % (
+            "ok" if risk.get("ok") else "degraded",
+            d.get("action") or "-", "、".join(d.get("risk") or []) or "-"))
     print("\n%d/%d 角色跑通%s" % (len(out) - len(bad), len(out),
                              ("；degraded：%s" % ", ".join(bad)) if bad else ""))
     return 0 if not bad else 1

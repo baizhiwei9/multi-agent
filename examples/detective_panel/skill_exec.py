@@ -37,6 +37,30 @@ ENV_ALLOW = ("PATH", "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "LANG", "LC
 
 
 
+def techanly_root() -> Optional[Path]:
+    """techAnly-summary 的根目录（技能子进程要跑它的探针）。
+
+    解析顺序：`TECHANLY_ROOT` → 从本仓库向上找 `techAnly-summary` 或
+    `projects/AnchorStructor/techAnly-summary`（最多 6 层）。
+    为什么不在配置里写死相对路径：仓库布局有「并排」和「AnchorStructor 子项目」两种，
+    写死一种，另一种就必然 degraded。
+    """
+    raw = os.environ.get("TECHANLY_ROOT")
+    if raw:
+        path = Path(raw).expanduser()
+        return path if path.is_dir() else None
+    node = REPO_ROOT
+    for _ in range(6):
+        for cand in (node / "techAnly-summary",
+                     node / "projects" / "AnchorStructor" / "techAnly-summary"):
+            if cand.is_dir():
+                return cand
+        if node.parent == node:
+            break
+        node = node.parent
+    return None
+
+
 def data_roots() -> Dict[str, str]:
     """主进程的真实数据根（只读），显式传给技能子进程。
 
@@ -150,7 +174,13 @@ def run(role: str, name: str, spec: Dict[str, Any],
         return out
     ctx = role_ctx(role)
     out["ctx"] = str(ctx)
+    tech = techanly_root()
+    if "{techanly}" in cmd and tech is None:
+        out["reason"] = "找不到 techAnly-summary：设 TECHANLY_ROOT，或让它与本仓并排 / 落在 projects/AnchorStructor 下"
+        return out
     touched = {"repo": str(REPO_ROOT), "ctx": str(ctx), "role": str(role), "date": str(date)}
+    if tech is not None:
+        touched["techanly"] = str(tech)
     for key, value in touched.items():
         cmd = cmd.replace("{" + key + "}", value)
     timeout = float(exec_spec.get("timeout_s") or 60)
