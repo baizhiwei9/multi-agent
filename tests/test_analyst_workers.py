@@ -293,27 +293,31 @@ def test_route_events_by_keywords():
     assert len(routed2["a_macro"]) == 1 and len(routed2["a_ai"]) == 1 and not unmatched2
 
 
-def test_kb_retrieve_reads_role_dir_and_ranks(tmp_path):
+def test_kb_retrieve_reads_role_dir_and_ranks(tmp_path, monkeypatch):
     """每个角色的知识库：按议题检索，只取相关块；坏文件/不存在目录不报错。"""
+    monkeypatch.setenv("KB_ROOTS", str(tmp_path))
     seat = {"capability": "analyst_macro", "name": "分析师·宏观", "kb": str(tmp_path)}
     (tmp_path / "policy.md").write_text("国常会部署资本市场，降准释放流动性", encoding="utf-8")
     (tmp_path / "irrelevant.md").write_text("足球比赛结果与转会消息", encoding="utf-8")
     (tmp_path / "ignore.bin").write_bytes(b"\x00\x01")
     text = P._kb_retrieve(seat, {"topic": "国常会后 A 股是否构筑底部"})
     assert "policy.md" in text and "国常会" in text and "ignore.bin" not in text
-    assert P._kb_retrieve({"capability": "x", "kb": str(tmp_path / "nope")}, {}) == ""
+    missing = P._kb_retrieve({"capability": "x", "kb": str(tmp_path / "nope")}, {})
+    assert "未注入" in missing and "不存在" in missing
 
 
-def test_kb_small_dir_used_even_without_hit(tmp_path):
+def test_kb_small_dir_used_even_without_hit(tmp_path, monkeypatch):
     """岗位纪律类小目录即使没命中关键词也要注入，避免「配了从不生效」。"""
+    monkeypatch.setenv("KB_ROOTS", str(tmp_path))
     seat = {"capability": "audit", "name": "审计", "kb": str(tmp_path)}
     (tmp_path / "rules.md").write_text("没有失效条件的结论一律驳回", encoding="utf-8")
     text = P._kb_retrieve(seat, {"topic": "半导体订单"})
     assert "rules.md" in text and "无关键词命中" in text
 
 
-def test_kb_external_rag_cmd_contract(tmp_path):
+def test_kb_external_rag_cmd_contract(tmp_path, monkeypatch):
     """外部 RAG：stdin 收 JSON、stdout 回 chunks；命令坏了退回本地并标 degraded。"""
+    monkeypatch.setenv("KB_ROOTS", str(tmp_path))
     import json as _json
     import sys as _sys
     import pathlib as _p
@@ -504,3 +508,61 @@ def test_same_agent_multi_role_keeps_own_kb(monkeypatch):
     assert managers and all("kb/经理" in p for p in managers)
     audits = [p for _, p in captured if "你是**审计/风控**，不是经理" in p]
     assert audits and all("kb/审计" in p for p in audits)
+
+
+def test_kb_guard_blocks_dir_escape(tmp_path, monkeypatch):
+    """知识库目录越界（../、绝对路径出根）一律不注入，也不许把内容带进提示词。"""
+    from examples.detective_panel import kb_guard
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("SECRET-CONTENT", encoding="utf-8")
+    monkeypatch.setenv("KB_ROOTS", str(kb_guard.REPO_ROOT / "kb"))
+
+    text = P._kb_retrieve({"capability": "x", "kb": str(outside)}, {"topic": "t"})
+    assert "SECRET-CONTENT" not in text
+    assert "未注入" in text and "越界" in text
+
+    rel = P._kb_retrieve({"capability": "x", "kb": "../../etc"}, {"topic": "t"})
+    assert "未注入" in rel and "passwd" not in rel
+
+
+def test_kb_guard_symlink_escape_blocked(tmp_path, monkeypatch):
+    """符号链接也先 resolve 再判：指向允许根之外的链接不能读。"""
+    from examples.detective_panel import kb_guard
+
+    root = tmp_path / "kbroot"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("SECRET2", encoding="utf-8")
+    link = root / "sneaky"
+    link.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setenv("KB_ROOTS", str(root))
+
+    text = P._kb_retrieve({"capability": "x", "kb": str(link)}, {"topic": "t"})
+    assert "SECRET2" not in text and "未注入" in text
+
+
+def test_kb_role_lock_per_role_and_concurrent_safe():
+    """同一角色一把锁、不同角色不共用；并发读同一目录不炸、内容完整。"""
+    import threading
+    from examples.detective_panel import kb_guard
+
+    assert kb_guard.role_lock("analyst_macro") is kb_guard.role_lock("analyst_macro")
+    assert kb_guard.role_lock("analyst_macro") is not kb_guard.role_lock("analyst_ai")
+
+    seat = {"capability": "analyst_macro", "kb": "kb/宏观"}
+    out, lock = [], threading.Lock()
+
+    def run():
+        for _ in range(5):
+            got = P._kb_retrieve(seat, {"topic": "国常会 降准"})
+            with lock:
+                out.append(got)
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(out) == 20
+    assert all("kb/宏观" in t and "政策传导笔记" in t for t in out)
