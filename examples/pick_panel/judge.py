@@ -86,6 +86,46 @@ def _sample(ev: dict) -> tuple:
     return True, "覆盖 %d 家" % int(n)
 
 
+FIN_INDUSTRIES = ("银行", "保险", "证券", "多元金融")
+MIN_ROE_ANN = 8.0          # 年化 ROE 下限（%）
+MIN_OCF_TO_NP = 0.5        # 经营现金流 / 净利润 下限
+MAX_DEBT_RATIO = 70.0      # 资产负债率上限（非金融）
+
+
+def _fundamental(ev: dict) -> tuple:
+    """财报质量：盈利是否变现、资本回报、杠杆。数据来自 fundamental_probe。"""
+    f = ev.get("fund") if isinstance(ev.get("fund"), dict) else None
+    if not f:
+        return None, "未取到财报"
+    period = str(f.get("report_period") or "")
+    months = int(period[4:6]) if len(period) == 8 and period[4:6].isdigit() else 12
+    roe = _num(f.get("roe"))
+    roe_ann = roe * 12.0 / months if (roe is not None and months) else None
+    ocf_np = _num(f.get("ocf_to_np_annual"))   # 只用年报口径，Q3 累计季节性太强
+    debt = _num(f.get("debt_ratio"))
+    rev, npg = _num(f.get("rev_yoy")), _num(f.get("np_yoy"))
+    industry = str(ev.get("industry") or "")
+
+    # 营收下滑但净利增长 → 可能靠非经常损益/降本，不下结论只要求核
+    if rev is not None and rev < -10 and npg is not None and npg > 0:
+        return None, "营收 %+.0f%% 下滑而净利 %+.0f%% 增长，需核非经常损益" % (rev, npg)
+
+    fails = []
+    if ocf_np is not None and ocf_np < MIN_OCF_TO_NP:
+        fails.append("年报经营现金流/净利润 %.2f（<%.1f）" % (ocf_np, MIN_OCF_TO_NP))
+    if roe_ann is not None and roe_ann < MIN_ROE_ANN:
+        fails.append("年化 ROE %.1f%%（<%.0f%%）" % (roe_ann, MIN_ROE_ANN))
+    if (debt is not None and debt > MAX_DEBT_RATIO
+            and not any(k in industry for k in FIN_INDUSTRIES)):
+        fails.append("资产负债率 %.0f%%（>%.0f%%）" % (debt, MAX_DEBT_RATIO))
+    if fails:
+        return False, "；".join(fails)
+    return True, "ROE年化 %.1f%%、年报OCF/净利 %.2f、负债率 %.0f%%（%s）" % (
+        roe_ann if roe_ann is not None else float("nan"),
+        ocf_np if ocf_np is not None else float("nan"),
+        debt if debt is not None else float("nan"), period)
+
+
 def _valuation(ev: dict) -> tuple:
     pe_ttm = _num(ev.get("pe_ttm"))
     fwd = _num(ev.get("forward_pe")) or _num(ev.get("pe27E"))
@@ -109,6 +149,7 @@ def judge_pick(pick: dict, seat_asof: str, baseline: str, stance: str) -> dict:
     checks["structure"] = _structure(ev)
     checks["sample"] = _sample(ev)
     checks["valuation"] = _valuation(ev)
+    checks["fundamental"] = _fundamental(ev)
 
     stale = bool(seat_asof and baseline and seat_asof != baseline)
     # 数据日不一致 = **判据不齐**（等确认），不是「这票不能买」——那是两个不同结论

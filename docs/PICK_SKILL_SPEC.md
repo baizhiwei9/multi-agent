@@ -79,18 +79,20 @@ python3 examples/pick_panel/run_pick.py            # 全席
 
 ## 七、能力边界（必须写进报告，不许含糊）
 
-这套面板**没有财报基本面分析**，目前只有三类字段：
+这套面板的字段分四类（2026-11-30 起接入财报，仍**没有**行业景气与竞争格局）：
 
 | 类别 | 来源 | 能回答 | 不能回答 |
 |---|---|---|---|
 | 技术结构 | 各席自算（缠论/SMC/均线/VWAP） | 买点是否成立、中枢位置 | 公司值多少钱 |
 | 卖方预期 | TuShare `report_rc` / 东财 F10 一致预期 | 别人在怎么改盈利预测、覆盖几家 | 财报是否真实、盈利质量 |
 | 估值 | PE(TTM) / 前瞻 PE / PEG | 相对自身预期贵不贵 | 行业景气、订单、竞争格局 |
+| 财报质量 | **AKShare `stock_financial_abstract`**（`fundamental_probe.py`） | ROE、毛利率、净利率、营收/净利同比、年报 OCF/净利、资产负债率、商誉占比 | 行业景气、订单、市占率、管理层 |
 
-- DataHub 的 `data_hub/api/stocks.py` 只提供行情类接口（daily / spot / index /
-  components / sector_flow / northbound / margin）+ 一致预期，**没有三表接口**
-  （`fina_indicator` / `income` / `balancesheet` / `cashflow` 全仓零命中）。
-- 因此报告里禁止出现「基本面良好」「盈利质量高」这类断言；要写只能说
-  「卖方预期在上修、覆盖 N 家、PE/PEG 处于某水平」。
-- 要补真基本面，需先接财报数据源，再单开一席（输入三表、输出盈利质量与估值分位），
-  并给 `judge.py` 增加一维 `fundamental`；接之前不许在叙述里假装已有。
+- DataHub 的 `data_hub/api/stocks.py` 只提供行情类接口 + 一致预期，**没有三表接口**
+  （`fina_indicator` / `income` / `balancesheet` / `cashflow` 全仓零命中）；
+  财报走 AKShare，是外部源，不是 DataHub。
+- 财报口径三条硬规矩：①盈利质量只用**年报** `OCF/净利`（Q3 累计现金流季节性太强，
+  实测会把移远、欧科亿这类误杀/误放）；②ROE 按报告期月数年化（Q3×4/3）后再比阈值；
+  ③财报 `report_period` **不写进 `as_of`**，它跟行情日不同源，写进去会被数据日校验误判。
+- 报告里禁止出现「基本面良好」「盈利质量高」这类无口径断言；要写就写
+  「年报 OCF/净利 1.38、年化 ROE 15.4%、负债率 51%」这种可核对的话。
