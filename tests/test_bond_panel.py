@@ -75,3 +75,26 @@ def test_report_has_risk_gate_and_ma():
     out = build_report("债券到顶还是底", st, gate, views, mgr, risk,
                        {"scanned": 3, "kept": [], "dropped": 3}, True)
     assert "风控闸门：正常" in out and "MA40" in out and "结论不作数" in out
+
+def test_yield_block_formats_and_flags_gap():
+    """收益率块：值/日期/来源/分位/利差都要出来；取不到时明说，不许编。"""
+    y = {"values": {"cn10y": {"value": 1.5972, "date": "2026-11-26",
+                              "source": "datahub:RATE.CN.10Y"},
+                    "us10y": {"value": 4.85, "date": "2026-11-25",
+                              "source": "datahub:RATE.US.10Y"}},
+         "percentile": {"cn10y": 2, "us10y": 93},
+         "spread": {"value": 3.2528, "date": "2026-11-26"}}
+    text = B._yield_block(y)
+    assert "1.5972" in text and "4.8500" in text
+    assert "分位 2%" in text and "分位 93%" in text
+    assert "3.25" in text
+    assert "没取到" in B._yield_block({"values": {}})
+
+
+def test_fetch_yields_never_raises(monkeypatch):
+    """三条腿全挂时返回 ok=False + missing，不抛异常、不编数字。"""
+    monkeypatch.setattr(B, "_edb_series", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no edb")))
+    monkeypatch.setattr(B, "_fred_series", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no fred")))
+    monkeypatch.setattr(B, "_ak_cn_curve", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no ak")))
+    out = B.fetch_yields()
+    assert out["ok"] is False and out["values"] == {} and out["missing"]
