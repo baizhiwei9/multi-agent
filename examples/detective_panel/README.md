@@ -34,6 +34,28 @@ python examples/detective_panel/run_topic.py "国常会后A股是否开始构筑
 
 贴进 DSH 的完整话术见工作区 `DSH-一句话跑一局.md`。
 
+## 零·A、一条命令：自动起 MCP server，多个 sub agent 自动交流
+
+```bash
+python examples/detective_panel/run_autopilot.py "国常会后A股是否开始构筑底部"
+```
+
+它自己完成：切关键词 → 取新闻 → 起 Hub + worker → 按发言顺序给每个角色起一个
+`mcp-server --coordinator`（stdio 子进程）→ 各 sub agent `panel__claim` 领角色 →
+每轮先 `panel__read` 拿前文再 `panel__speak` → 出报告 `out/<时间>-<议题>.md`。
+
+- 角色池：默认取项目里「会说人话」的席位（有 brief/argue），顺序＝分析师 → 辩手 → 经理 → 质询；`--roles` 可指定
+- 轮次：`--turns 2` 让每席说两轮（第二轮能看到第一轮的全部发言）
+- 不取数：`--no-fetch`；直接给正文：`--news "..."`
+- 无 `LLM_TOKEN` 时发言是「模拟·未配模型」，但**角色分配、发言顺序、互相可见都是真的**
+- 跑完会打印一段可直接贴进 DSH 的提示词（同一流程的外部版）
+
+关键点：**谁扮谁由协调者分配并记录**（共享 `PANEL_CLAIM_DB`），不能抢占；
+发言仍由 Hub 上的 worker 执行，协调者不持 Key、不生成观点。
+
+实跑（无 token，验证链路）：10 席自动领到 10 个角色，按顺序发言 #1–#10，
+报告落盘；把 `LLM_TOKEN` 配上就是真模型在讨论。
+
 ## 零·附：日历从哪来（别指望新闻官）
 
 实测（2026-11-28，新浪 7x24 + 央视，72 小时 520 条）：`季度评审` / `季度调整` / `调仓` / `被动资金`

@@ -114,7 +114,14 @@ class RoleBroker:
                 for action in role.get("actions") or []:
                     if action != "*" and action not in item["actions"]:
                         item["actions"].append(action)
-        return [out[k] for k in sorted(out)]
+        items = [out[k] for k in out]
+        if self.allow:
+            # 池给了顺序就按池顺序：协调者分配时「先分析师、再辩手、经理最后」
+            order = {role: i for i, role in enumerate(self.allow)}
+            items.sort(key=lambda r: order.get(r["capability"], len(order)))
+        else:
+            items.sort(key=lambda r: r["capability"])
+        return items
 
     def roster(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         claims = self._claims()
