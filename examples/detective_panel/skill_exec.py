@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -102,6 +103,41 @@ def _env_for(role: str, ctx: Path, extra: Optional[Dict[str, str]]) -> Dict[str,
     return env
 
 
+
+# ───────────────────────────────────────────── 缓存（按角色、按日）
+def _cache_key(role: str, name: str, cmd: str, date: str, extra: Dict[str, str]) -> str:
+    """缓存键：角色 + 技能 + 命令 + 日期 + 显式 env 一起哈希。
+
+    **角色必须进键**：同一个技能被两个角色绑定时结果不能互相复用，否则隔离就漏了；
+    **日期必须进键**：日频数据按日变，跨日复用等于拿昨天的数字当今天。
+    """
+    raw = "|".join([str(role), str(name), str(cmd), str(date),
+                    json.dumps(extra or {}, sort_keys=True, ensure_ascii=False)])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def cache_path(role: str, key: str) -> Path:
+    return role_ctx(role) / "cache" / f"{key}.json"
+
+
+def _cache_read(path: Path, ttl: float) -> Optional[Dict[str, Any]]:
+    if ttl <= 0:
+        return None
+    try:
+        if (time.time() - path.stat().st_mtime) > ttl:
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_write(path: Path, payload: Dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass                                # 写缓存失败不影响这次结果
+
 def run(role: str, name: str, spec: Dict[str, Any],
         date: str = "") -> Dict[str, Any]:
     """跑一个技能命令；返回 `{ok, text, data, reason, sec, cmd, ctx}`，绝不抛给调用方。"""
@@ -122,6 +158,18 @@ def run(role: str, name: str, spec: Dict[str, Any],
     env = _env_for(role, ctx, exec_spec.get("env") if isinstance(exec_spec.get("env"), dict) else {})
     env["SKILL_NAME"] = str(name)
     env["SKILL_DATE"] = str(date)
+
+    ttl = float(exec_spec.get("cache_ttl_s") or 86400)   # 默认按日：键里已带日期
+    key = _cache_key(role, name, cmd, date,
+                     exec_spec.get("env") if isinstance(exec_spec.get("env"), dict) else {})
+    path = cache_path(role, key)
+    hit = _cache_read(path, ttl)
+    if isinstance(hit, dict) and hit.get("ok"):
+        hit = dict(hit)
+        hit["cached"] = True
+        hit["skill"] = str(name)
+        hit["role"] = str(role)
+        return hit
 
     t0 = time.time()
     with kb_guard.locked(role):            # 同一角色串行：不并发抢同一个上下文目录
@@ -151,6 +199,7 @@ def run(role: str, name: str, spec: Dict[str, Any],
         return out
     out["text"] = stdout
     out["ok"] = True
+    _cache_write(path, out)                # 只缓存成功结果：失败下次还要重试
     try:
         parsed = json.loads(stdout)
         if isinstance(parsed, (dict, list)):
