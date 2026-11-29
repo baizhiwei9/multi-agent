@@ -42,6 +42,9 @@ def allowed_skill_roots() -> List[Path]:
     tech = _techanly_root()
     if tech is not None:
         roots.append(tech.resolve())
+    private = _skills_root()
+    if private.is_dir():
+        roots.append(private)
     return roots
 
 
@@ -54,12 +57,29 @@ def _techanly_root() -> Optional[Path]:
         return None
 
 
+def _skills_root() -> Path:
+    """**私有**技能目录：部署时指定，框架不拥有技能。
+
+    解析顺序：`DUMATE_SKILLS` → `SKILL_ROOTS` 第一项 → 仓库旁的 `skills/user`（工作区私有技能目录，
+    没有再退 `skills/`）。私有技能不进公开仓——框架只负责「按名字找得到」，放哪由部署决定。
+    """
+    for raw in (os.environ.get("DUMATE_SKILLS"),
+                (os.environ.get("SKILL_ROOTS") or "").split(os.pathsep)[0]):
+        if raw and str(raw).strip():
+            return Path(str(raw)).expanduser().resolve()
+    base = Path(REPO_ROOT).parent.parent / "skills"
+    user = base / "user"
+    return (user if user.is_dir() else base).resolve()
+
+
 def resolve_skill_file(raw: str) -> Path:
     """解析技能文件路径并校验边界；越界/不存在都抛 `kb_guard.GuardError`。
 
-    支持两个占位符，配置里写它们就不用写死主机路径：
+    占位符，配置里写它们就不用写死主机路径：
     - `{repo}`：本仓库根
-    - `{techanly}`：techAnly-summary 根（技能真身所在；本地符号链接、CI 直接 checkout 都指这里）
+    - `{techanly}`：techAnly-summary 根 —— **公开**技能（tech-summary / chan-ma-trend 本来就在那个公开仓）
+    - `{skills}`：**私有**技能目录 —— 部署时用 `DUMATE_SKILLS` 或 `SKILL_ROOTS` 指过去
+      （缺省仓库旁的 `skills/`）。私有技能不进公开仓，框架只按名字找。
     """
     text = str(raw or "").strip()
     if not text:
@@ -73,13 +93,25 @@ def resolve_skill_file(raw: str) -> Path:
                 "配了 {techanly} 但找不到 techAnly-summary（设 TECHANLY_ROOT，"
                 "或把它 checkout 到本仓库旁）")
         text = text.replace("{techanly}", str(tech))
+    if "{skills}" in text:
+        private = True
+        text = text.replace("{skills}", str(_skills_root()))
+    else:
+        private = False
     path = Path(text).expanduser()
     if not path.is_absolute():
         path = REPO_ROOT / path
     path = path.resolve()
     if not any(path == root or root in path.parents for root in allowed_skill_roots()):
+        if private:
+            raise kb_guard.GuardError(
+                f"私有技能未部署：{path}（把 DUMATE_SKILLS 指到私有技能目录；"
+                f"当前私有根 {_skills_root()}）")
         raise kb_guard.GuardError("技能路径越界（不在仓库根、SKILL_ROOTS 或 techAnly 仓内）")
     if not path.is_file():
+        if private:
+            raise kb_guard.GuardError(
+                f"私有技能未部署：{path} 不存在（把 DUMATE_SKILLS 指到私有技能目录）")
         raise kb_guard.GuardError("技能文件不存在")
     return path
 

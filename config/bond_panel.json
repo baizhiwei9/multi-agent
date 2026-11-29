@@ -52,13 +52,13 @@
       "skills": [
         {
           "name": "债券分析",
-          "path": "{techanly}/skills/债券分析/SKILL.md",
+          "path": "{skills}/债券分析/SKILL.md",
           "sections": [
             "预测与 Slope 入口",
             "利差预测怎么做"
           ],
           "max_chars": 1800,
-          "_doc": "只摘这两节：Slope 阈值（0.08/0.92、DR007 方向过滤）与利差口径表；不摘「归因五步」「输出格式」——那是分析席的活，给风控只会稀释判断",
+          "_doc": "只摘这两节：Slope 阈值（0.08/0.92、DR007 方向过滤）与利差口径表；不摘「归因五步」「输出格式」——那是分析席的活，给风控只会稀释判断。技能是私有的，不进公开仓：部署时用 DUMATE_SKILLS 或 SKILL_ROOTS 指向私有技能目录（缺省仓库旁的 skills/），这里只写逻辑路径 {skills}/<名>/SKILL.md。",
           "exec": {
             "cmd": "python {repo}/examples/detective_panel/bond_probe.py --json",
             "timeout_s": 120,

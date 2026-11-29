@@ -133,25 +133,36 @@ def test_bond_risk_seat_binds_bond_skill():
     assert got.strip(), "配置要求的节一段都没摘到"
 
 
-def test_configured_skill_paths_point_into_techanly_repo():
-    """配置里的技能路径必须是 `{techanly}/skills/...`，且解析出的文件落在 techAnly 仓内。
+def test_configured_skills_split_public_and_private():
+    """公开技能走 `{techanly}`（在 techAnly 仓内）；私有技能走 `{skills}`（部署时指向私有目录）。
 
-    这条钉住本轮的改动：技能真身只有一份（在 techAnly 仓），本地用符号链接指过去；
-    不再写 `../../skills/user/...` 这种「只有本机工作区才有」的路径——那正是 CI 读不到、
-    只能 skip 的根源。
+    原则：技能归部署方所有，框架不拥有技能，更不能把私有技能塞进公开仓。
+    - tech-summary / chan-ma-trend：本来就在 techAnly（公开仓）→ `{techanly}`
+    - 债券分析：私有 → `{skills}`，由 `DUMATE_SKILLS` / `SKILL_ROOTS` 指向私有目录
+
+    这条同时钉住「不再写 `../../skills/user/...` 这种只有本机工作区才有的硬路径」。
     """
     tech = skill_bind._techanly_root()
     assert tech is not None, "找不到 techAnly-summary：设 TECHANLY_ROOT，或把它 checkout 到仓库旁"
     cfg = json.loads((REPO / "config" / "tech_panel.json").read_text(encoding="utf-8"))
-    raw_paths = [s["path"] for seat in cfg["seats"].values()
-                 for s in (seat.get("skills") or [])]
-    raw_paths.append(_bond_risk_spec()["path"])
-    assert raw_paths, "配置里一个技能都没绑"
-    for raw in raw_paths:
-        assert "{techanly}" in raw, f"配置里还在写外部路径：{raw}"
+    public_paths = [s["path"] for seat in cfg["seats"].values()
+                    for s in (seat.get("skills") or [])]
+    assert public_paths, "配置里一个技能都没绑"
+    for raw in public_paths:
+        assert "{techanly}" in raw, f"公开技能还在写硬路径：{raw}"
         got = skill_bind.resolve_skill_file(raw)
-        assert tech.resolve() in got.parents, f"解析出的技能不在 techAnly 仓内：{got}"
+        assert tech.resolve() in got.parents, f"公开技能不在 techAnly 仓内：{got}"
         assert got.is_file()
+
+    bond_raw = _bond_risk_spec()["path"]
+    assert "{skills}" in bond_raw, f"私有技能必须走 {{skills}}，实际：{bond_raw}"
+    try:
+        got = skill_bind.resolve_skill_file(bond_raw)
+    except kb_guard.GuardError as exc:
+        # 没部署私有技能时：必须报「私有技能未部署」这种明确缺件，不能报越界、不能崩
+        assert "未部署" in str(exc), f"私有技能缺件原因不清楚：{exc}"
+    else:
+        assert skill_bind._skills_root() in got.parents, f"私有技能跑到别处：{got}"
 
 
 def test_kb_accepts_multiple_dirs(tmp_path, monkeypatch):
