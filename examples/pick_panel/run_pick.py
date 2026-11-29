@@ -133,6 +133,22 @@ def attach_fund(codes: list) -> dict:
             for p in (data.get("picks") or []) if p.get("code")}
 
 
+def attach_val(codes: list) -> dict:
+    """跑 valuation_pct_probe，返回 code → val dict（只作提示）。"""
+    if not codes:
+        return {}
+    probe = Path(__file__).resolve().parent / "valuation_pct_probe.py"
+    cmd = [sys.executable, str(probe), "--codes", ",".join(codes), "--top", str(len(codes))]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        data = json.loads((proc.stdout or "").strip() or "{}")
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return {}
+    return {p["code"]: (p.get("evidence") or {}).get("val") or {}
+            for p in (data.get("picks") or []) if p.get("code")}
+
+
 def as_of_check(rows: list) -> dict:
     """数据日校验：取各席 as_of 的最小值当基准日，晚于基准日的席位标出来。
 
@@ -250,6 +266,8 @@ def report(rows: list, pool_rows: list, gate_rows: list, asof: dict, today: str,
         for v in verdicts:
             seats = "、".join(s.split("_")[-1] for s in (v.get("seats") or []))
             why = v.get("why") or ""
+            if v.get("note"):
+                why += "；" + v["note"]
             if v.get("gate"):
                 why += "；" + v["gate"]
             lines.append("| %s %s | %s | **%s** | %s |" % (v.get("code"), v.get("name") or "",
@@ -282,6 +300,8 @@ def main(argv=None) -> int:
                     help="契约型席位的 case 目录，形如 algo=路径（可多次）")
     ap.add_argument("--allow-degraded", action="store_true",
                     help="有席位 degraded 也返回 0（组名单时用；验收不要加这个）")
+    ap.add_argument("--val", action="store_true",
+                    help="对候选池跑 PE/PB 近五年分位（只作提示，不进否决链）")
     ap.add_argument("--fund", action="store_true",
                     help="对候选池跑一次财报摘要（AKShare），把基本面维度并入判定")
     ap.add_argument("--json", default="", help="完整结果落盘")
@@ -324,6 +344,13 @@ def main(argv=None) -> int:
                 # 否则会被数据日校验当成「晚 N 天」而误判成等确认
                 rec.setdefault("evidence", []).append(
                     {"fund": f, "tags": ["财报"], "report_period": f.get("report_period") or ""})
+
+    if a.val and pool_rows:
+        val_map = attach_val([r["code"] for r in pool_rows])
+        for rec in pool_rows:
+            v = val_map.get(rec["code"])
+            if v:
+                rec.setdefault("evidence", []).append({"val": v, "tags": ["估值分位"]})
 
     gate_rows = gates(rows)
     stance = str((gate_rows[0] if gate_rows else {}).get("stance") or "")
