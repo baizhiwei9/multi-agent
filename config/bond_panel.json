@@ -1,0 +1,20 @@
+{
+  "_doc": "债券交易员配置：两个决策席（宏观 / 技术）+ 一个风控闸门。技术席只看 MA40/MA160 交叉；风控按 MA40 死叉 MA160 或 MA160 向下 触发。改这里不改代码。",
+  "symbols": {
+    "10y": "sh511260",
+    "30y": "sh511090"
+  },
+  "default_symbol": "sh511260",
+  "keywords": ["美联储", "加息", "降息", "国债", "收益率", "国债期货", "降准", "MLF", "流动性", "CPI", "PMI", "资金面"],
+  "ma": {"fast": 40, "slow": 160, "slope_days": 10},
+  "risk": {"death_cross": "清仓", "ma160_down": "减仓", "both": "清仓"},
+  "triage": {"enabled": true, "min_score": 6, "limit": 12},
+  "seats": {
+    "bond_macro": {"name": "债券·宏观交易员", "kb": "kb/债券宏观",
+                   "focus": "美联储路径、中美利差、国内资金面与政策（降准降息/MLF/LPR）、供需与机构行为"},
+    "bond_technical": {"name": "债券·技术交易员", "kb": "kb/债券技术",
+                       "focus": "只看 MA40 与 MA160 的交叉与位置，不看其他指标"},
+    "risk_manager": {"name": "风控（Risk Manager）", "kb": "kb/债券风控",
+                     "focus": "MA40 死叉 MA160，或 MA160 向下 → 降仓/清仓"}
+  }
+}
