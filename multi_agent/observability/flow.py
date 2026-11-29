@@ -139,7 +139,6 @@ class FlowTrace:
             ("sources", "数据源\n(6 源)"),
             ("handoff", "Handoff\n(送审/台账)"),
             ("debate", "Debate\n(评议器)"),
-            ("analysts", "Analysts\n(行业)"),
             ("supervisor", "Supervisor\n(经理/终审)"),
             ("report", "Reporter\n(报告)"),
         ]
@@ -150,6 +149,16 @@ class FlowTrace:
                             for t in (debate.get("transcript") or [])}) or 4
         names = [str(n) for n in (debate.get("participants") or [])]
         analysts = [n for n in names if "分析师" in n]
+        # 每位分析师单独一条泳道：他们是独立的 Worker（与 Supervisor 同一 agent），
+        # 不能合并成一个 “Analysts” 泳道——那样看不出谁跟 Debate 说了什么。
+        analyst_lanes = []
+        for i, full in enumerate(analysts):
+            short = full.split("·")[-1] if "·" in full else full
+            analyst_lanes.append((f"analyst{i + 1}", short,
+                                  f"分析师·{short}\nWorker(同 agent)"))
+        if analyst_lanes:
+            at = [a[0] for a in actors].index("debate") + 1
+            actors[at:at] = [(k, lab) for k, _, lab in analyst_lanes]
         has_scan = bool(scan.get("date") or n_events or n_sched or keywords)
         has_brief = bool(brief_chars)
 
@@ -183,10 +192,11 @@ class FlowTrace:
                 f"{n_people} 席 × {rounds} 轮；calendar={n_cal}", "request"),
             Msg("hub", "debate", "派发 panel",
                 "participants / judge / context.evidence", "request"),
-            *([Msg("debate", "analysts", "派行业问题",
-                   f"{len(analysts)} 位：" + "、".join(analysts), "request"),
-               Msg("analysts", "debate", "行业证据 + 倾向",
-                   "sectors.* / 景气与政策边际", "return")] if analysts else []),
+            *[m for k, short, _ in analyst_lanes for m in (
+                Msg("debate", k, "派行业问题",
+                    f"{short}：景气 / 订单 / 政策边际", "request"),
+                Msg(k, "debate", "行业证据 + 倾向",
+                    "sectors.* / 成立条件与证伪", "return"))],
             Msg("debate", "debate", "speak(round, transcript)",
                 f"每轮每席一次；共 {speeches} 次", "self"),
             Msg("debate", "supervisor", "review(round r)",
@@ -346,7 +356,7 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     img = Image.new("RGB", (W, H), C_BG)
     d = ImageDraw.Draw(img)
     f_title, f_sub = _font(42), _font(21)
-    f_actor, f_msg = _font(19), _font(15)
+    f_actor, f_msg = _font(19 if len(trace.actors) <= 9 else 16), _font(15)
     f_small, f_tiny = _font(14), _font(13)
 
     # 标题
@@ -359,9 +369,11 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     actors = trace.actors
     n = len(actors)
     x0, x1 = 135, 1505
-    xs = [x0 + (x1 - x0) * i / (n - 1) for i in range(n)]
+    xs = [x0 + (x1 - x0) * i / max(1, n - 1) for i in range(n)]
     x_of = {aid: xs[i] for i, (aid, _) in enumerate(actors)}
-    actor_w, actor_h = 168, 58
+    gap = (x1 - x0) / max(1, n - 1)
+    actor_w = min(168, max(96, gap - 14))   # 泳道多时收窄，别互相压住
+    actor_h = 58
     y_actor, y_line0, y_line1 = 170, 228, 1170
 
     # 生命线
@@ -402,7 +414,7 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
             label = f"{m.seq}. {m.label}"
             lines = _wrap(d, label, f_msg, 210)
             for i, ln in enumerate(lines[:2]):
-                d.text((sx + loop + 8, y - 16 + i * 17), ln, font=f_msg, fill=color)
+                d.text((sx + loop + 8, y + 2 + i * 16), ln, font=f_msg, fill=color)
         else:
             _arrow(d, sx, y, tx, y, color, 2)
             # 序号圆点
@@ -424,7 +436,8 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     d.text((tx0 + 18, ty0 + 14), "消息清单（传递内容）", font=_font(20), fill=C_TITLE)
     d.text((tx0 + 18, ty0 + 46), "seq  从 → 到 / 载荷摘要", font=f_tiny, fill=C_SUB)
     y = ty0 + 76
-    row_h = 45
+    n_msg = len(trace.messages)
+    row_h = min(45, max(28, (ty1 - 10 - y) // max(1, n_msg)))
     for m in trace.messages:
         if y + row_h > ty1 - 10:
             break
@@ -438,8 +451,10 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
                f"{short.get(m.src, m.src)} → {short.get(m.dst, m.dst)}",
                font=f_tiny, fill=C_TITLE)
         lines = _wrap(d, m.payload or m.label, f_tiny, tx1 - tx0 - 70)
-        for i, ln in enumerate(lines[:2]):
-            d.text((tx0 + 48, y + 24 + i * 15), ln, font=f_tiny, fill=C_SUB)
+        keep = 2 if row_h >= 40 else 1
+        base = y + (23 if row_h >= 40 else 18)
+        for i, ln in enumerate(lines[:keep]):
+            d.text((tx0 + 48, base + i * 15), ln, font=f_tiny, fill=C_SUB)
         y += row_h
 
     # 底部子图 A：Agent 间通讯
