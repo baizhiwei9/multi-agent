@@ -58,7 +58,17 @@
             "利差预测怎么做"
           ],
           "max_chars": 1800,
-          "_doc": "只摘这两节：Slope 阈值（0.08/0.92、DR007 方向过滤）与利差口径表；不摘「归因五步」「输出格式」——那是分析席的活，给风控只会稀释判断"
+          "_doc": "只摘这两节：Slope 阈值（0.08/0.92、DR007 方向过滤）与利差口径表；不摘「归因五步」「输出格式」——那是分析席的活，给风控只会稀释判断",
+          "exec": {
+            "cmd": "python {repo}/examples/detective_panel/bond_probe.py --json",
+            "timeout_s": 120,
+            "max_output_chars": 1200,
+            "env": {
+              "PYTHONPATH": "{repo}",
+              "PYTHONIOENCODING": "utf-8"
+            },
+            "_doc": "命令写死在配置里、模型不能改；子进程 cwd 是角色自己的上下文目录，env 只给白名单（不含 LLM_TOKEN）"
+          }
         }
       ]
     }

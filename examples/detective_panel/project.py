@@ -462,7 +462,8 @@ def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
 
     hits.sort(key=lambda h: -float(h.get("score") or 0))
     hits = hits[:top_k]
-    skill_text = skill_bind.skill_block(specs)
+    today = str(params.get("date") or "")[:10]
+    skill_text = skill_bind.skill_block(specs, role=role, date=today)
     if not hits and not skill_text:
         if degraded:
             return f"你的知识库：未注入（{'；'.join(degraded)}）；不要假装读过它。"
