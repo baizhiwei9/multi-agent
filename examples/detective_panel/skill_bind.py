@@ -105,33 +105,30 @@ def pick_sections(text: str, names: List[str], max_chars: int = 1200) -> str:
     return "\n\n".join(out)
 
 
-def skill_block(specs: List[Dict[str, Any]], max_total: int = 2400) -> str:
-    """把角色绑的若干技能拼成注入块；任何一个失败都写原因，不静默丢。"""
+def skill_block(specs: List[Dict[str, Any]]) -> str:
+    """把角色绑定的若干技能拼成注入块。**技能之间互相独立**：
+
+    - 各自按自己的 `max_chars` 截断，**不共享预算**——前一个不许吃掉后一个的额度；
+    - 各自 try/except，一个读不到只写它自己那句「未注入」，不影响别的技能；
+    - 各自成一个 `【技能：名】` 块，内容归谁一目了然，混不起来。
+    """
     rows = [s for s in (specs or []) if isinstance(s, dict)]
     if not rows:
         return ""
-    out: List[str] = []
-    left = max_total
+    blocks: List[str] = []
     for spec in rows:
         name = str(spec.get("name") or "技能")
         try:
             path = resolve_skill_file(str(spec.get("path") or ""))
             text = kb_guard.read_text(path)
         except kb_guard.GuardError as exc:
-            out.append(f"- 技能「{name}」未注入（{exc}）；不要假装读过它。")
+            blocks.append(f"【技能：{name}】未注入（{exc}）；不要假装读过它。")
             continue
         picked = pick_sections(text, [str(x) for x in (spec.get("sections") or [])],
-                                max_chars=int(spec.get("max_chars") or 1200))
+                               max_chars=int(spec.get("max_chars") or 1200))
         if not picked:
-            out.append(f"- 技能「{name}」里没找到指定小节"
-                       f"（{spec.get('sections') or '未指定'}），未注入。")
+            blocks.append(f"【技能：{name}】里没找到指定小节"
+                          f"（{spec.get('sections') or '未指定'}），未注入。")
             continue
-        if len(picked) > left:
-            picked = picked[:left]
-        left -= len(picked)
-        out.append(f"- 技能「{name}」（来源 {path.name}）：\n{picked}")
-        if left <= 0:
-            break
-    if not out:
-        return ""
-    return DISCLAIMER + "\n" + "\n".join(out)
+        blocks.append(f"【技能：{name}】（来源 {path.name}）\n{picked}")
+    return DISCLAIMER + "\n\n" + "\n\n".join(blocks)

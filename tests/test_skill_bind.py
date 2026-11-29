@@ -36,6 +36,7 @@ def test_skill_block_carries_disclaimer():
               "sections": ["预测与 Slope 入口"], "max_chars": 900}]
     block = skill_bind.skill_block(specs)
     assert block.startswith(skill_bind.DISCLAIMER[:8])
+    assert "【技能：债券分析】" in block
     assert "预测与 Slope 入口" in block
     assert "bond_strategies" in block   # 真的摘到了正文，不是空壳
 
@@ -98,3 +99,39 @@ def test_person_skills_reach_prompt(monkeypatch):
     assert captured["skills"], "配置里的 skills 没传到席位"
     assert "债券分析" in captured["prompt"]
     assert "Slope" in captured["prompt"]
+
+
+def _fake_skill(path, title, body_chars):
+    path.write_text(f"## {title}\n" + "字" * body_chars, encoding="utf-8")
+    return {"name": path.stem, "path": str(path), "sections": [title], "max_chars": 600}
+
+
+def test_skills_do_not_share_budget(tmp_path, monkeypatch):
+    """两个技能各自 600 字配额：前一个不许把后一个挤没。"""
+    monkeypatch.setenv("SKILL_ROOTS", str(tmp_path))
+    a = _fake_skill(tmp_path / "甲.md", "甲节", 500)
+    b = _fake_skill(tmp_path / "乙.md", "乙节", 500)
+    block = skill_bind.skill_block([a, b])
+    assert "甲节" in block and "乙节" in block
+    assert block.count("字") >= 400 * 2      # 两边正文都在，不是只剩一个
+
+
+def test_bad_skill_does_not_block_good(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILL_ROOTS", str(tmp_path))
+    good = _fake_skill(tmp_path / "好.md", "好节", 200)
+    bad = {"name": "坏", "path": str(tmp_path / "不存在.md"), "sections": ["坏节"]}
+    block = skill_bind.skill_block([bad, good])
+    assert "【技能：坏】未注入" in block
+    assert "【技能：好】" in block and "好节" in block
+
+
+def test_two_roles_do_not_see_each_other_skills(tmp_path, monkeypatch):
+    """角色绑定：绑在角色上，同一 Agent 换角色不串。"""
+    monkeypatch.setenv("SKILL_ROOTS", str(tmp_path))
+    monkeypatch.setenv("KB_ROOTS", str(tmp_path))
+    role_a = _fake_skill(tmp_path / "甲技能.md", "甲节", 60)
+    role_b = _fake_skill(tmp_path / "乙技能.md", "乙节", 60)
+    txt_a = P._kb_retrieve({"capability": "role_a", "skills": [role_a]}, {"topic": "x"})
+    txt_b = P._kb_retrieve({"capability": "role_b", "skills": [role_b]}, {"topic": "x"})
+    assert "甲节" in txt_a and "乙节" not in txt_a
+    assert "乙节" in txt_b and "甲节" not in txt_b
