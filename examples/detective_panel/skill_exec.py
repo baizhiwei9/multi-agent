@@ -163,8 +163,13 @@ def _cache_write(path: Path, payload: Dict[str, Any]) -> None:
         pass                                # 写缓存失败不影响这次结果
 
 def run(role: str, name: str, spec: Dict[str, Any],
-        date: str = "") -> Dict[str, Any]:
-    """跑一个技能命令；返回 `{ok, text, data, reason, sec, cmd, ctx}`，绝不抛给调用方。"""
+        date: str = "", params: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """跑一个技能命令；返回 `{ok, text, data, reason, sec, cmd, ctx}`，绝不抛给调用方。
+
+    `params` 是调用方给的额外占位符（如 `{"code": "000300.SH"}`），用来让**同一个技能、
+    同一份配置**按不同标的执行——标的必须由调用方统一指定，不能写死在每个角色里，
+    否则风控验的标的和分析席看的标的可能不是同一个，风控结论就套不上。
+    """
     exec_spec = spec.get("exec") if isinstance(spec.get("exec"), dict) else spec
     cmd = str(exec_spec.get("cmd") or "").strip()
     out: Dict[str, Any] = {"skill": str(name), "role": str(role), "cmd": cmd,
@@ -181,8 +186,16 @@ def run(role: str, name: str, spec: Dict[str, Any],
     touched = {"repo": str(REPO_ROOT), "ctx": str(ctx), "role": str(role), "date": str(date)}
     if tech is not None:
         touched["techanly"] = str(tech)
+    for key, value in (params or {}).items():
+        if re.fullmatch(r"\w+", str(key or "")):
+            touched[str(key)] = str(value)
     for key, value in touched.items():
         cmd = cmd.replace("{" + key + "}", value)
+    leftover = re.search(r"\{(\w+)\}", cmd)
+    if leftover:
+        # 占位符没人给值：宁可这次 degraded 并说清楚缺什么，也不把 `{code}` 当参数喂给脚本
+        out["reason"] = "命令里还有未解析的占位符 {%s}：调用方没给值" % leftover.group(1)
+        return out
     timeout = float(exec_spec.get("timeout_s") or 60)
     max_out = int(exec_spec.get("max_output_chars") or 4000)
     env = _env_for(role, ctx, exec_spec.get("env") if isinstance(exec_spec.get("env"), dict) else {})
