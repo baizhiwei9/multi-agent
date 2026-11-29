@@ -47,10 +47,10 @@ def _kb(person: Dict[str, Any], news: List[Dict[str, Any]], topic: str) -> str:
 
 
 def speak_macro(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict[str, Any],
-                topic: str) -> Dict[str, Any]:
+                topic: str, yields: Dict[str, Any] | None = None) -> Dict[str, Any]:
     person = {"capability": "bond_macro", "name": "债券·宏观交易员",
               "kb": (cfg.get("seats") or {}).get("bond_macro", {}).get("kb", "")}
-    prompt = B.macro_prompt(state, news, cfg.get("calendar"))
+    prompt = B.macro_prompt(state, news, cfg.get("calendar"), yields)
     kb = _kb(person, news, topic)
     if kb:
         prompt = f"{prompt}\n\n{kb}"
@@ -128,7 +128,7 @@ def triage(items: List[Dict[str, Any]], cfg: Dict[str, Any], topic: str) -> Dict
 def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
                  views: List[Dict[str, Any]], mgr: Dict[str, Any],
                  risk: Dict[str, Any], triage_res: Dict[str, Any],
-                 simulated: bool) -> str:
+                 simulated: bool, yields: Dict[str, Any] | None = None) -> str:
     def line(v: Dict[str, Any]) -> str:
         body = str(v.get("text") or "").replace("\n", " ").strip()
         return f"- **{v.get('speaker')}**（{v.get('stance') or '—'}）：{body[:600]}"
@@ -148,6 +148,7 @@ def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
         f"- 口径：{B.DATA_TAG}；MA{state['fast']}/MA{state['slow']}；风控规则见下",
         f"- 运行：{'含模拟发言（结论不作数）' if simulated else '模型实跑'}", "",
         "## 均线状态", B._ma_block(state), "",
+        "## 收益率与利差", B._yield_block(yields), "",
         "## 新闻评估",
         f"- 扫描 {triage_res.get('scanned')} 条 → 重要 {len(triage_res.get('kept') or [])} 条"
         f" / 丢弃 {triage_res.get('dropped')} 条",
@@ -189,24 +190,30 @@ def main(argv: List[str] | None = None) -> int:
     state = B.ma_state(rows, **(cfg.get("ma") or {}))
     state["symbol"] = symbol
     gate = B.risk_gate(state, cfg)
+    try:
+        yields = B.fetch_yields()
+    except Exception as exc:  # noqa: BLE001 - 收益率取不到不打断整局
+        yields = {"ok": False, "values": {}, "missing": {"all": f"{type(exc).__name__}: {exc}"}}
 
     news_pack = collect_news(cfg, args)
     items = news_pack.get("events") or []
     tri = triage(items, cfg, args.topic)
     kept = tri.get("kept") or []
 
-    views = [speak_macro(state, kept, cfg, args.topic),
+    views = [speak_macro(state, kept, cfg, args.topic, yields),
              speak_technical(state, kept, cfg, args.topic)]
     mgr = manager(state, views, kept)
     risk = risk_review(state, gate, str(mgr.get("text") or ""), cfg)
     simulated = any(v.get("simulated") for v in views) or mgr.get("simulated") or risk.get("simulated")
 
-    md = build_report(args.topic, state, gate, views, mgr, risk, tri, bool(simulated))
+    md = build_report(args.topic, state, gate, views, mgr, risk, tri, bool(simulated),
+                      yields)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "bond_report.md").write_text(md, encoding="utf-8")
     (out / "bond_state.json").write_text(json.dumps(
-        {"topic": args.topic, "state": state, "gate": gate, "views": views,
+        {"topic": args.topic, "state": state, "gate": gate, "yields": yields,
+         "views": views,
          "manager": mgr, "risk": risk, "triage": tri, "news": items[:20],
          "simulated": bool(simulated)}, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -215,6 +222,13 @@ def main(argv: List[str] | None = None) -> int:
           f"（{state['spread_pct']:+.2f}%）｜MA{state['slow']}{'向上' if state['ma_slow_up'] else '向下'}")
     print(f"新闻：扫描 {tri.get('scanned')} → 重要 {len(kept)}；"
           f"风控闸门：{gate['gate']}（{'；'.join(gate['reasons'])}）")
+    vals = yields.get("values") or {}
+    if vals:
+        print("收益率：" + "；".join(
+            f"{k} {v['value']:.4f}%（{v['date']}）" for k, v in vals.items())
+            + (f"；中美利差 {yields['spread']['value']:+.2f}pp" if yields.get("spread") else ""))
+    else:
+        print(f"收益率：未取到（{yields.get('missing')}）")
     print(f"报告：{out / 'bond_report.md'}")
     return 0
 

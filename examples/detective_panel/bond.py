@@ -118,6 +118,131 @@ def risk_gate(state: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Di
     return {"gate": gate, "reasons": reasons, "death_cross": death, "ma_slow_down": slow_down}
 
 
+# ───────────────────────────────────────────── 收益率与利差
+def _edb_series(code: str, n: int = 900) -> List[Tuple[str, float]]:
+    """DataHub EDB 单序列：用 `get_series`（`get_series_result` 在 2026-11 有
+    `truth value of a DataFrame is ambiguous` 的 bug，别走那条）。"""
+    from data_hub import edb          # 延迟导入：框架不强依赖 DataHub
+    df = edb.get_series(code)
+    df = df.dropna().sort_values("date")
+    rows = [(str(d)[:10], float(v)) for d, v in zip(df["date"], df["value"])]
+    if not rows:
+        raise ValueError(f"{code} 无数据")
+    return rows[-n:]
+
+
+def _fred_series(series_id: str, n: int = 900) -> List[Tuple[str, float]]:
+    """FRED CSV 兜底（官方，不需要 key）：DGS10 / DGS2。"""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    req = urllib.request.Request(url, headers=_UA)
+    with urllib.request.urlopen(req, timeout=25) as r:
+        text = r.read().decode("utf-8", errors="replace")
+    rows: List[Tuple[str, float]] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        try:
+            rows.append((parts[0], float(parts[1])))
+        except ValueError:
+            continue          # FRED 用 "." 表示缺值
+    if not rows:
+        raise ValueError(f"FRED {series_id} 无数据")
+    return rows[-n:]
+
+
+def _ak_cn_curve(days: int = 420) -> Dict[str, Any]:
+    """中债国债曲线兜底（akshare）：取最近一日的 10Y/30Y。"""
+    import akshare as ak
+    from datetime import date, timedelta
+    end = date.today()
+    start = end - timedelta(days=days)
+    df = ak.bond_china_yield(start_date=start.strftime("%Y%m%d"),
+                             end_date=end.strftime("%Y%m%d"))
+    sub = df[df["曲线名称"] == "中债国债收益率曲线"].sort_values("日期")
+    if sub.empty:
+        raise ValueError("中债国债曲线为空")
+    row = sub.iloc[-1]
+    return {"date": str(row["日期"])[:10], "cn10y": float(row["10年"]),
+            "cn30y": float(row["30年"]) if str(row["30年"]) not in ("", "nan") else None}
+
+
+def _pct(rows: List[Tuple[str, float]], value: float) -> Optional[float]:
+    vals = [v for _, v in rows]
+    if not vals:
+        return None
+    return sum(1 for v in vals if v <= value) / len(vals) * 100
+
+
+def fetch_yields() -> Dict[str, Any]:
+    """三条腿取收益率：DataHub（CN10Y/CN30Y/US10Y/US2Y）→ 中债/FRED 兜底。
+
+    每条腿各自记 `date/source`；取不到就进 `missing`，不拿旧值冒充最新。
+    """
+    out: Dict[str, Any] = {"values": {}, "missing": {}, "percentile": {}}
+
+    def put(key: str, rows: List[Tuple[str, float]], source: str) -> None:
+        d, v = rows[-1]
+        out["values"][key] = {"value": v, "date": d, "source": source}
+        out["percentile"][key] = _pct(rows, v)
+
+    for key, code, fred in (("us10y", "RATE.US.10Y", "DGS10"),
+                            ("us2y", "RATE.US.2Y", "DGS2")):
+        try:
+            put(key, _edb_series(code), f"datahub:{code}")
+        except Exception:
+            try:
+                put(key, _fred_series(fred), f"fred:{fred}")
+            except Exception as exc:  # noqa: BLE001
+                out["missing"][key] = f"{type(exc).__name__}: {exc}"
+
+    for key, code in (("cn10y", "RATE.CN.10Y"), ("cn30y", "RATE.CN.30Y")):
+        try:
+            put(key, _edb_series(code), f"datahub:{code}")
+        except Exception:
+            try:
+                cur = _ak_cn_curve()
+                val = cur.get(key)
+                if val is None:
+                    raise ValueError("中债曲线无该期限")
+                out["values"][key] = {"value": val, "date": cur["date"],
+                                      "source": "akshare:中债国债曲线"}
+                out["percentile"][key] = None
+            except Exception as exc:  # noqa: BLE001
+                out["missing"][key] = f"{type(exc).__name__}: {exc}"
+
+    cn = (out["values"].get("cn10y") or {}).get("value")
+    us = (out["values"].get("us10y") or {}).get("value")
+    if cn is not None and us is not None:
+        out["spread"] = {"value": us - cn,
+                         "date": max((out["values"]["cn10y"]["date"],
+                                      out["values"]["us10y"]["date"])),
+                         "unit": "pct"}
+    out["ok"] = bool(out["values"])
+    return out
+
+
+def _yield_block(yields: Optional[Dict[str, Any]]) -> str:
+    if not yields or not yields.get("values"):
+        return "（收益率数据本轮没取到：只能用价格与均线判断，不许编收益率）"
+    lines = []
+    for key, label in (("cn10y", "中国 10Y"), ("cn30y", "中国 30Y"),
+                       ("us10y", "美国 10Y"), ("us2y", "美国 2Y")):
+        item = (yields.get("values") or {}).get(key)
+        if not item:
+            continue
+        pct = (yields.get("percentile") or {}).get(key)
+        lines.append(f"- {label}：{item['value']:.4f}%（{item['date']}，{item['source']}）"
+                     + (f"，近 3 年分位 {pct:.0f}%" if isinstance(pct, (int, float)) else ""))
+    spread = yields.get("spread")
+    if spread:
+        lines.append(f"- 中美 10Y 利差（美−中）：{spread['value']:+.2f} 个百分点"
+                     f"（{spread['date']}）")
+    for key, why in (yields.get("missing") or {}).items():
+        lines.append(f"- 缺 {key}：{why}")
+    return "\n".join(lines)
+
+
 # ───────────────────────────────────────────── 提示词
 BOND_SYSTEM = ("你是债券交易团队的一员，只使用提示词里给出的证据（价格/均线/新闻/日历），"
                "不许自己找数、不许编数字；证据缺什么就写缺什么。结论必须能被证伪。")
@@ -170,9 +295,11 @@ def technical_prompt(state: Dict[str, Any], news: List[Dict[str, Any]]) -> str:
 
 
 def macro_prompt(state: Dict[str, Any], news: List[Dict[str, Any]],
-                 calendar: List[Dict[str, Any]] | None = None) -> str:
-    lines = ["【债券·宏观交易员】", _ma_block(state), "", "本轮过线新闻（按交易重要性）：",
-             _news_block(news)]
+                 calendar: List[Dict[str, Any]] | None = None,
+                 yields: Optional[Dict[str, Any]] = None) -> str:
+    lines = ["【债券·宏观交易员】", _ma_block(state), "",
+             "收益率与利差（官方序列）：", _yield_block(yields), "",
+             "本轮过线新闻（按交易重要性）：", _news_block(news)]
     if calendar:
         lines += ["", "日历："] + [f"- {c.get('date')} {c.get('event')}" for c in calendar[:6]]
     lines += [
