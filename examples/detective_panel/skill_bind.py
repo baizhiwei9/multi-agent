@@ -105,12 +105,15 @@ def pick_sections(text: str, names: List[str], max_chars: int = 1200) -> str:
     return "\n\n".join(out)
 
 
-def skill_block(specs: List[Dict[str, Any]]) -> str:
+def skill_block(specs: List[Dict[str, Any]], role: str = "",
+                date: str = "") -> str:
     """把角色绑定的若干技能拼成注入块。**技能之间互相独立**：
 
     - 各自按自己的 `max_chars` 截断，**不共享预算**——前一个不许吃掉后一个的额度；
     - 各自 try/except，一个读不到只写它自己那句「未注入」，不影响别的技能；
-    - 各自成一个 `【技能：名】` 块，内容归谁一目了然，混不起来。
+    - 各自成一个 `【技能：名】` 块，内容归谁一目了然，混不起来；
+    - 绑了 `exec.cmd` 的技能**各自在角色的独立上下文里跑**（独立子进程/cwd/env），
+      结果附在自己那个块后面，一个跑挂了不替别的技能背锅。
     """
     rows = [s for s in (specs or []) if isinstance(s, dict)]
     if not rows:
@@ -130,5 +133,11 @@ def skill_block(specs: List[Dict[str, Any]]) -> str:
             blocks.append(f"【技能：{name}】里没找到指定小节"
                           f"（{spec.get('sections') or '未指定'}），未注入。")
             continue
-        blocks.append(f"【技能：{name}】（来源 {path.name}）\n{picked}")
+        block = f"【技能：{name}】（来源 {path.name}）\n{picked}"
+        if isinstance(spec.get("exec"), dict) and spec["exec"].get("cmd"):
+            from . import skill_exec           # 延迟导入：不绑 exec 的角色不碰子进程
+            result = skill_exec.run(role, name, spec, date=date)
+            block += "\n" + skill_exec.render(
+                result, max_chars=int(spec["exec"].get("max_output_chars") or 800))
+        blocks.append(block)
     return DISCLAIMER + "\n\n" + "\n\n".join(blocks)
