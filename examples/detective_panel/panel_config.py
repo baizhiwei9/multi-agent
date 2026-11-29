@@ -49,6 +49,14 @@ def analyst_specs(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
                     "sector": str(row.get("sector") or row.get("name") or rid),
                     "etf": str(row.get("etf") or "").strip(),
                     "kb": str(row.get("kb") or "").strip(),
+                    "profile": str(row.get("profile") or "").strip(),
+                    "focus": str(row.get("focus") or "").strip(),
+                    "checklist": [str(c).strip() for c in (row.get("checklist") or [])
+                                  if str(c).strip()],
+                    # 研究员可绑技能（选股/择时探针）；缺省空，行为与以前一致
+                    "skills": [s for s in (row.get("skills") or [])
+                               if isinstance(s, dict)
+                               and str(s.get("name") or s.get("path") or "")],
                     "keywords": [str(k).strip() for k in (row.get("keywords") or [])
                                  if str(k).strip()]})
     return out or list(DEFAULT_ANALYSTS)

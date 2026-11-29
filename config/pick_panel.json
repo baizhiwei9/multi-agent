@@ -1,0 +1,63 @@
+{
+  "_doc": "选股面板：每个席位绑一个选股/择时技能，各自出名单，再由 merge 规则（不是模型）合并。三个要点：①技能绑在角色上（seats.<role>.skills[]），换席各读各的；②exec.cmd 只用 {repo}/{ctx}/{role}/{date}/{code} 占位符，私有数据路径由运行方经 env 注入（MAD_WS / AC1_SCRIPT），配置里不留绝对路径；③stdout 必须是 JSON——探针失败也回 {\"ok\": false, \"reason\": ...}，不编名单。",
+  "universe": {
+    "_doc": "同一局里所有席位必须同一交易日、同一股票池；探针各自回归自己的 as_of，run_pick 检查是否一致。",
+    "adjust": "qfq",
+    "note": "MAD 吃全 A 面板；AC1-VMD 只对 510300 给择时，不选股"
+  },
+  "merge": {
+    "_doc": "合并规则写死在代码里：并集去重 → consensus（出现席位数）→ 共识度降序、平均 rank 升序；只在一席出现的标「单席」；只给 stance 的择时席不参与排序，作为闸门提示。",
+    "min_consensus": 1,
+    "top": 5
+  },
+  "seats": {
+    "researcher_mad": {
+      "name": "研究员·MAD 周选股",
+      "focus": "只回答「这周买哪几只」：读 MAD 探针的名单，按 PEG 与缠论/SMC 命中给出 5 只以内，并指出最不放心的一只。不判断指数方向。",
+      "skills": [
+        {
+          "name": "MAD 周选股",
+          "path": "{repo}/examples/pick_panel/skills/mad/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1200,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/mad_probe.py --top 5",
+            "timeout_s": 180,
+            "max_output_chars": 3000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_ac1vmd": {
+      "name": "研究员·AC1-VMD 择时",
+      "focus": "只回答「今天能不能开仓」：读 AC1 状态、VMD 方向、MA40 三项，给出 hold/flat 与缺失条件。它不选股，不许替 MAD 挑票。",
+      "skills": [
+        {
+          "name": "AC1-VMD 趋势跟踪",
+          "path": "{skills}/ac1-vmd-trend/SKILL.md",
+          "sections": [
+            "适用场景",
+            "策略架构"
+          ],
+          "max_chars": 1400,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/ac1vmd_probe.py",
+            "timeout_s": 180,
+            "max_output_chars": 2000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
