@@ -1,5 +1,5 @@
 {
-  "_doc": "选股算法名册：两个业务仓 case/ 下的个股选股算法 → 技能 → 探针 → 产物契约。status 四态：ready=探针可跑且产物是机器可读；contract=已按 pick_pool 契约落盘、但要先跑一次算法才有文件；needs_adapter=产物是 md/csv/自有 json，探针还没适配；out_of_scope=不是个股选股（选行业/择时/监控）。规范见 docs/PICK_SKILL_SPEC.md。",
+  "_doc": "选股算法名册：两个业务仓 case/ 下的个股选股算法 → 技能 → 探针 → 产物契约。status：ready=专用探针；contract=走 pick_pool 契约（先跑一次算法才有文件）；probe=已装自有产物探针；out_of_scope=不是个股选股（宽基因子/选行业/择时/监控）。规范见 docs/PICK_SKILL_SPEC.md。",
   "contract": {
     "file": "out/picks.json",
     "fallback": "<WS>/.cache/picks/<algorithm>.json",
@@ -14,7 +14,9 @@
       "case": "case/mad_weekly",
       "cadence": "weekly",
       "probe": "examples/pick_panel/mad_probe.py --ws <MAD 工作区> --top 5",
-      "artifact": ["weekly_out/report_data.json"],
+      "artifact": [
+        "weekly_out/report_data.json"
+      ],
       "skill": "examples/pick_panel/skills/mad/SKILL.md",
       "seat": "researcher_mad",
       "status": "ready"
@@ -26,7 +28,9 @@
       "case": "case/general_growth",
       "cadence": "weekly",
       "probe": "examples/pick_panel/general_growth_probe.py --ws <工作区> --top 5",
-      "artifact": ["config.json（candidates / directions / selection_final）"],
+      "artifact": [
+        "config.json（candidates / directions / selection_final）"
+      ],
       "skill": "examples/pick_panel/skills/general_growth/SKILL.md",
       "seat": "researcher_general_growth",
       "status": "ready"
@@ -38,7 +42,11 @@
       "case": "case/consensus_gap",
       "cadence": "daily",
       "probe": "examples/pick_panel/consensus_gap_probe.py --dir <case/consensus_gap> --top 5",
-      "artifact": ["out/stock_top.csv", "out/industry_top.csv", "out/summary.json"],
+      "artifact": [
+        "out/stock_top.csv",
+        "out/industry_top.csv",
+        "out/summary.json"
+      ],
       "skill": "examples/pick_panel/skills/consensus_gap/SKILL.md",
       "seat": "researcher_consensus_gap",
       "status": "ready"
@@ -50,7 +58,10 @@
       "case": "case/concept_scan",
       "cadence": "daily",
       "probe": "examples/pick_panel/picks_contract_probe.py --algo concept_scan --root <case/concept_scan>",
-      "artifact": ["<WS>/memory/concept_reports/<date>_concept.json", "fallback .cache/picks/concept_scan.json"],
+      "artifact": [
+        "<WS>/memory/concept_reports/<date>_concept.json",
+        "fallback .cache/picks/concept_scan.json"
+      ],
       "skill": "examples/pick_panel/skills/concept_scan/SKILL.md",
       "seat": "researcher_concept_scan",
       "status": "contract"
@@ -62,7 +73,10 @@
       "case": "case/longxia",
       "cadence": "daily",
       "probe": "examples/pick_panel/picks_contract_probe.py --algo longxia --root <case/longxia>",
-      "artifact": ["fallback .cache/picks/longxia.json", "cards/longxia.json（飞书卡片）"],
+      "artifact": [
+        "fallback .cache/picks/longxia.json",
+        "cards/longxia.json（飞书卡片）"
+      ],
       "skill": "examples/pick_panel/skills/longxia/SKILL.md",
       "seat": "researcher_longxia",
       "status": "contract"
@@ -74,7 +88,10 @@
       "case": "case/wyckoff",
       "cadence": "daily",
       "probe": "examples/pick_panel/picks_contract_probe.py --algo wyckoff --root <case/wyckoff>",
-      "artifact": ["--json 落盘（picks/industries 结构）", "fallback .cache/picks/wyckoff.json"],
+      "artifact": [
+        "--json 落盘（picks/industries 结构）",
+        "fallback .cache/picks/wyckoff.json"
+      ],
       "skill": "examples/pick_panel/skills/wyckoff/SKILL.md",
       "seat": "researcher_wyckoff",
       "status": "contract"
@@ -86,7 +103,11 @@
       "case": "case/stock_pool",
       "cadence": "daily",
       "probe": "examples/pick_panel/picks_contract_probe.py --algo stock_pool --root <case/stock_pool>",
-      "artifact": ["out/picks.json", "fallback .cache/picks/stock_pool.json", ".cache/stock_pool/pool_<stamp>.json（全量）"],
+      "artifact": [
+        "out/picks.json",
+        "fallback .cache/picks/stock_pool.json",
+        ".cache/stock_pool/pool_<stamp>.json（全量）"
+      ],
       "skill": "examples/pick_panel/skills/stock_pool/SKILL.md",
       "seat": "researcher_stock_pool",
       "status": "contract"
@@ -97,11 +118,15 @@
       "repo": "precious-task",
       "case": "case/tda_60",
       "cadence": "daily",
-      "probe": "（待适配：产物是 md 报告 + data/ths_momentum_panel.csv）",
-      "artifact": ["out/tda_60_daily_<date>.md", "out/report.md", "data/ths_momentum_panel.csv"],
+      "probe": "examples/pick_panel/tda_60_probe.py --dir <case/tda_60> --top 5",
+      "artifact": [
+        "out/tda_60_daily_<date>.md",
+        "out/report.md",
+        "data/ths_momentum_panel.csv"
+      ],
       "skill": "",
       "seat": "",
-      "status": "needs_adapter"
+      "status": "probe"
     },
     {
       "algo": "unified_screener",
@@ -109,11 +134,14 @@
       "repo": "stock-dashboard",
       "case": "case/unified_screener",
       "cadence": "daily",
-      "probe": "（待适配：产物是 md + csv）",
-      "artifact": ["outputs/股票筛选/<date>_多头排列Top20.md", "outputs/<date>_成长股筛选结果.csv"],
+      "probe": "examples/pick_panel/unified_screener_probe.py --dir <case/unified_screener> --top 5",
+      "artifact": [
+        "outputs/股票筛选/<date>_多头排列Top20.md",
+        "outputs/<date>_成长股筛选结果.csv"
+      ],
       "skill": "",
       "seat": "",
-      "status": "needs_adapter"
+      "status": "probe"
     },
     {
       "algo": "limit_up",
@@ -121,11 +149,14 @@
       "repo": "stock-dashboard",
       "case": "case/limit_up_morning, case/limit_up_noon（代码在 case/_shared/limit_up_predictor）",
       "cadence": "daily",
-      "probe": "（待适配：out/ 只有框架 status，候选池在 _shared/limit_up_predictor/output/）",
-      "artifact": ["_shared/limit_up_predictor/output/（模型产物）", "out/status.json（框架）"],
+      "probe": "examples/pick_panel/limit_up_probe.py --dir <_shared/limit_up_predictor/output> --top 5",
+      "artifact": [
+        "_shared/limit_up_predictor/output/（模型产物）",
+        "out/status.json（框架）"
+      ],
       "skill": "",
       "seat": "",
-      "status": "needs_adapter"
+      "status": "probe"
     },
     {
       "algo": "factor_daily",
@@ -133,11 +164,14 @@
       "repo": "stock-dashboard",
       "case": "case/factor_daily",
       "cadence": "daily",
-      "probe": "（待适配：产物 out/factor_*.json）",
-      "artifact": ["out/factor_<date>.json"],
+      "probe": "",
+      "artifact": [
+        "out/factor_<date>.json"
+      ],
       "skill": "",
       "seat": "",
-      "status": "needs_adapter"
+      "status": "out_of_scope",
+      "note": "产物 factor_<date>.json 是宽基指数级三项因子，不是个股名单"
     },
     {
       "algo": "top200_concept",
@@ -145,11 +179,13 @@
       "repo": "stock-dashboard",
       "case": "case/top200_concept",
       "cadence": "daily",
-      "probe": "（待适配：产物 <date>_top200_data.json）",
-      "artifact": ["<date>_top200_data.json"],
+      "probe": "examples/pick_panel/top200_probe.py --dir <case/top200_concept> --top 5",
+      "artifact": [
+        "<date>_top200_data.json"
+      ],
       "skill": "",
       "seat": "",
-      "status": "needs_adapter"
+      "status": "probe"
     },
     {
       "algo": "five_system_concept",

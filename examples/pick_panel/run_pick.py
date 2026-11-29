@@ -35,6 +35,9 @@ sys.path.insert(0, str(REPO))
 
 from examples.detective_panel import skill_bind, skill_exec   # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import judge as judge_mod                                   # noqa: E402
+
 CONFIG = REPO / "config" / "pick_panel.json"
 
 #: 吃 pick_pool 契约定（out/picks.json 或 .cache/picks/<algo>.json）的席位
@@ -102,6 +105,14 @@ def run_seat(role: str, seat: dict, today: str, env_by_role: dict) -> dict:
             "results": results}
 
 
+def norm_date(d: str) -> str:
+    """各席 as_of 写法不一（20261127 / 2026-11-27），比较前先归一。"""
+    d = str(d or "").strip()
+    if len(d) == 8 and d.isdigit():
+        return "%s-%s-%s" % (d[:4], d[4:6], d[6:8])
+    return d
+
+
 def as_of_check(rows: list) -> dict:
     """数据日校验：取各席 as_of 的最小值当基准日，晚于基准日的席位标出来。
 
@@ -110,7 +121,7 @@ def as_of_check(rows: list) -> dict:
     """
     dated = []
     for row in rows:
-        d = str((row.get("data") or {}).get("as_of") or "")
+        d = norm_date((row.get("data") or {}).get("as_of"))
         if len(d) == 10 and d[4] == "-":
             dated.append((row, d))
     if not dated:
@@ -138,7 +149,7 @@ def pool(rows: list, top: int) -> list:
     by_code: dict = {}
     for row in rows:
         data = row.get("data") or {}
-        asof = str(data.get("as_of") or "")
+        asof = norm_date(data.get("as_of"))
         for pick in data.get("picks") or []:
             code = str(pick.get("code") or "")
             if not code:
@@ -153,9 +164,9 @@ def pool(rows: list, top: int) -> list:
                 rec["reasons"].append("%s：%s" % (row.get("name") or row["role"], pick["reason"]))
             d = str((pick.get("evidence") or {}).get("direction") or "long")
             rec["directions"].add(d)
-            rec["evidence"].append({"seat": row["role"], "as_of": asof,
-                                    "tags": (pick.get("evidence") or {}).get("tags") or [],
-                                    "score": pick.get("score")})
+            ev_full = dict(pick.get("evidence") or {})
+            ev_full.update({"seat": row["role"], "as_of": asof, "score": pick.get("score")})
+            rec["evidence"].append(ev_full)
     out = []
     for rec in by_code.values():
         rec["seats_n"] = len(rec["seats"])
@@ -181,7 +192,8 @@ def gates(rows: list) -> list:
     return out
 
 
-def report(rows: list, pool_rows: list, gate_rows: list, asof: dict, today: str) -> str:
+def report(rows: list, pool_rows: list, gate_rows: list, asof: dict, today: str,
+           verdicts: list | None = None) -> str:
     lines = ["# 选股面板 · 候选池（%s）" % today, "",
              "- 数据：各席探针（stdout JSON）；本入口不调大模型，0 token",
              "- 各席入口不同，名单不重合是**正常现象**；下表是并集候选池，不是共识名单", ""]
@@ -210,7 +222,19 @@ def report(rows: list, pool_rows: list, gate_rows: list, asof: dict, today: str)
             i, m["code"], m["name"], d, m["seats_n"], m["avg_rank"]))
         for r in m["reasons"][:2]:
             lines.append("   - %s" % r[:160])
-    lines += ["", "## 四、各席状态", ""]
+    lines += ["", "## 四、逐票「能不能买」（规则判，不是模型判）", ""]
+    if not verdicts:
+        lines.append("- 没有候选票，无从判")
+    else:
+        lines += ["| 标的 | 来源席 | 结论 | 依据 |", "|---|---|---|---|"]
+        for v in verdicts:
+            seats = "、".join(s.split("_")[-1] for s in (v.get("seats") or []))
+            why = v.get("why") or ""
+            if v.get("gate"):
+                why += "；" + v["gate"]
+            lines.append("| %s %s | %s | **%s** | %s |" % (v.get("code"), v.get("name") or "",
+                                                          seats, v.get("verdict"), why))
+    lines += ["", "## 五、各席状态", ""]
     lines += ["| 席位 | 数据日 | 名单 | 状态 |", "|---|---|---|---|"]
     for row in rows:
         data = row.get("data") or {}
@@ -270,7 +294,9 @@ def main(argv=None) -> int:
     asof = as_of_check(rows)
     pool_rows = pool(rows, int(merge_cfg.get("top") or 5))
     gate_rows = gates(rows)
-    text = report(rows, pool_rows, gate_rows, asof, today or "未给日期")
+    stance = str((gate_rows[0] if gate_rows else {}).get("stance") or "")
+    verdicts = judge_mod.judge_pool(pool_rows, {}, asof.get("baseline") or "", stance)
+    text = report(rows, pool_rows, gate_rows, asof, today or "未给日期", verdicts)
 
     out = {"as_of_baseline": asof.get("baseline"),
            "as_of_mismatch": asof.get("mismatch") or [],
@@ -281,7 +307,7 @@ def main(argv=None) -> int:
                       "reason": (r.get("data") or {}).get("reason")
                       or (r["results"][0].get("reason") if r["results"] else ""),
                       "bind_chars": r["bind_chars"]} for r in rows],
-           "gates": gate_rows, "pool": pool_rows}
+           "gates": gate_rows, "pool": pool_rows, "verdicts": verdicts}
     if a.json:
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     if a.report:
