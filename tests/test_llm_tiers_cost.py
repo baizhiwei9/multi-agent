@@ -13,14 +13,23 @@ from examples.detective_panel import bond_agent
 from examples.detective_panel.project import NewsSearcher
 
 
-def test_three_tiers_point_to_expected_models():
+def test_three_tiers_point_to_expected_models(monkeypatch):
+    monkeypatch.setenv("LLM_URL", "https://api.siliconflow.cn/v1")
     fast = L.profile_config("detective_fast")
     deep = L.profile_config("detective_deep")
     judge = L.profile_config("judge_pro")
-    assert fast["url"].startswith("https://api.siliconflow.cn")
+    assert fast["url"].startswith("https://api.siliconflow.cn")   # 端点由 env 给，不写仓库
     assert fast["model"] == "THUDM/GLM-4-9B-0414"          # 免费档：只做判别/归并
     assert deep["model"] == "deepseek-ai/DeepSeek-V4.1-Flash"   # 判断/论证
     assert judge["model"] == "deepseek-ai/DeepSeek-V4.1-Flash"  # 裁决，不降档
+
+
+def test_endpoint_not_hardcoded_in_repo():
+    """端点写进仓库默认值会让「未配置」路径失效（CI 里变 401 Token invalid）。"""
+    raw = Path("config/llm.json").read_text(encoding="utf-8")
+    assert "api.siliconflow.cn" not in raw
+    cfg = L.load_config()
+    assert not (cfg.get("default") or {}).get("url")
 
 
 def test_higher_tiers_never_silently_fall_back_to_cheap():

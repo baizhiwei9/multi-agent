@@ -161,9 +161,10 @@ def profile_config(name: str = "chat") -> Dict[str, Any]:
             if os.environ.get(var):
                 token, token_source = os.environ[var], f"env:{var}"
                 break
+    url = _deref(merged.get("url")) or os.environ.get("LLM_URL") or os.environ.get("AUDIT_LLM_URL") or ""
     out = {
         "backend": str(_deref(merged.get("backend")) or "http").lower(),
-        "url": _deref(merged.get("url")),
+        "url": url,                      # 配置留空时由 env 提供：status 与实际调用必须一致
         "model": _deref(merged.get("model")),
         "token": token,
         "token_source": token_source,
