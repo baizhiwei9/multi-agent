@@ -566,3 +566,81 @@ def test_kb_role_lock_per_role_and_concurrent_safe():
     [t.join() for t in threads]
     assert len(out) == 20
     assert all("kb/宏观" in t and "政策传导笔记" in t for t in out)
+
+
+def test_panel_prompts_share_byte_identical_prefix():
+    """前缀缓存的前提：所有角色提示词的前缀逐字节一致，角色内容都排在后半段。"""
+    ev = {"market": {"上证指数": {"close": 3606.49, "chg_pct": 0.62}},
+          "calendar": [{"date": "2026-11-30", "event": "MSCI 调仓"}]}
+    macro = next(s for s in P.DETECTIVES if s["capability"] == "analyst_macro")
+    ai = next(s for s in P.DETECTIVES if s["capability"] == "analyst_ai")
+    params = {"topic": "国常会后 A 股是否开始构筑底部", "evidence": ev, "round": 1}
+    p_macro = P._prompt_for(macro, params)
+    p_ai = P._prompt_for(ai, params)
+    judge = P._judge_prompt(params)
+    audit = P._audit_prompt(params)
+
+    def common(a: str, b: str) -> int:
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return n
+
+    shared = "\n".join(P._shared_prefix(
+        params["topic"], P.evidence_text(ev)))
+    # 三个角色的公共前缀至少覆盖整段共享块
+    assert common(p_macro, p_ai) >= len(shared)
+    assert common(p_macro, judge) >= len(shared)
+    assert common(p_macro, audit) >= len(shared)
+    # 角色身份必须出现在共享块之后，不能混进前缀
+    assert p_macro.index("你的身份") > len(shared)
+    assert p_ai.index("你的身份") > len(shared)
+
+
+def test_panel_system_is_shared(monkeypatch):
+    """system 必须全员一致，否则服务端前缀缓存命中不了。"""
+    seen = []
+
+    def fake_ask(profile, system, prompt):
+        seen.append((system, prompt))
+        return {"text": "立场：NEUTRAL\n依据：x\n证伪条件：y"}
+
+    monkeypatch.setattr(P, "_ask_llm", fake_ask)
+    ev = {"market": {"上证指数": {"close": 3606.49}}}
+    for cap in ("analyst_macro", "analyst_ai"):
+        seat = next(s for s in P.DETECTIVES if s["capability"] == cap)
+        P.speak(seat, {"topic": "t", "evidence": ev, "round": 1})
+    P.verdict({"topic": "t", "evidence": ev, "transcript": "x"})
+    systems = {s for s, _ in seen}
+    assert systems == {P.PANEL_SYSTEM}
+
+
+def test_usage_normalized_from_provider_fields():
+    """usage 字段三种口径都认：DeepSeek 缓存命中、OpenAI cached_tokens、缺失。"""
+    from multi_agent.integrations.llm import _usage_of
+
+    deepseek = _usage_of({"usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                                    "prompt_cache_hit_tokens": 80,
+                                    "prompt_cache_miss_tokens": 20}})
+    assert deepseek["cached_tokens"] == 80 and deepseek["cache_miss_tokens"] == 20
+    openai = _usage_of({"usage": {"prompt_tokens": 50,
+                                  "prompt_tokens_details": {"cached_tokens": 30}}})
+    assert openai["cached_tokens"] == 30
+    assert _usage_of({}) == {}
+
+
+def test_report_shows_cache_hit_rate():
+    """报告要能看到前缀缓存命中率，端点没回 usage 时如实说无法核对。"""
+    proj = P.DetectivePanelProject()
+    panel = {"mode": "panel", "decision": "MODIFY", "transcript": [], "judge": {},
+             "chars_used": 1, "tokens_used": 2, "stopped_reason": "views_then_debate"}
+    md = proj._build({"topic": "t", "panel": panel,
+                      "usage": {"prompt_tokens": 1000, "cached_tokens": 800,
+                                "completion_tokens": 50}}, {})["markdown"]
+    assert "缓存与用量（前缀缓存）" in md
+    assert "缓存命中 800" in md and "命中率 80%" in md
+
+    md2 = proj._build({"topic": "t", "panel": panel, "usage": {}}, {})["markdown"]
+    assert "缓存与用量（前缀缓存）" not in md2

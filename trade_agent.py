@@ -387,12 +387,26 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
                        unmatched: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """研究员各出观点 → 经理汇总 → 经理与 Debate 质询方多轮 → 经理终裁。"""
     views: List[Dict[str, Any]] = []
+    usage_total: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0,
+                                   "cached_tokens": 0}
+
+    def _use(res: Any) -> None:
+        """累加各层的 usage，用来核对前缀缓存是否真的命中。"""
+        usage = (res or {}).get("usage") if isinstance(res, dict) else None
+        if not isinstance(usage, dict):
+            return
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+            try:
+                usage_total[key] += int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
     for i, seat in enumerate(seats, 1):
         print(f"④.a 研究员观点[{i}/{len(seats)}]：{seat['name']}…", flush=True)
         v = m.tool(f"{seat['capability']}__{seat['action']}",
                    {"topic": args.topic, "evidence": evidence, "round": 1,
                     "assigned_events": (routed or {}).get(seat["capability"], [])},
                    timeout=300)
+        _use(v)
         text = str(v.get("text") or "")
         views.append({"speaker": seat["name"], "round": 1, "text": text,
                       "stance": v.get("stance"), "capability": seat["capability"]})
@@ -403,6 +417,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "topic": args.topic, "round": 0,
         "participants": [s["name"] for s in seats],
         "transcript": _summary_text(views), "evidence": evidence}, timeout=300)
+    _use(summary)
     head = str(summary.get("text") or "").splitlines()
     print(f"   经理立场：{head[0][:60] if head else '（空）'}", flush=True)
 
@@ -416,6 +431,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "judge": None, "judge_every_round": False, "stop_on_consensus": False,
         "context": {"evidence": evidence, "prior": str(summary.get("text") or "")},
         "timeout_s": 600, "_timeout_s": 2400}, timeout=2500)
+    _use(debate)
     if isinstance(debate, dict) and debate.get("ok") is False:
         raise RuntimeError(f"debate/run 失败：{debate.get('error') or '未知错误'}")
     dt = debate.get("transcript") or []
@@ -429,6 +445,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
     audit = m.tool("audit__review", {"topic": args.topic, "evidence": evidence,
                                      "transcript": _summary_text(views + debate_t),
                                      "profile": "judge_pro"}, timeout=300)
+    _use(audit)
     head_a = str(audit.get("text") or "").splitlines()
     print(f"   审计：{head_a[0][:60] if head_a else '（空）'}", flush=True)
 
@@ -437,6 +454,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "topic": args.topic, "round": 0,
         "participants": [s["name"] for s in seats],
         "transcript": _summary_text(views + debate_t), "evidence": evidence}, timeout=300)
+    _use(final)
 
     return {
         "mode": "panel", "flow_mode": "views_then_debate", "rounds": rounds,
@@ -444,7 +462,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "transcript": views + debate_t, "views": views,
         "debate": {"rounds": debate.get("rounds"), "speeches": len(debate_t),
                    "transcript": debate_t, "decision": debate.get("decision")},
-        "manager_summary": summary, "audit": audit,
+        "manager_summary": summary, "audit": audit, "usage": usage_total,
         "routing": {"matched": {k: len(v) for k, v in (routed or {}).items() if v},
                     "unmatched": [str(it.get("title") or "") for it in (unmatched or [])]},
         "decision": final.get("decision") or "MODIFY", "judge": final,
@@ -755,7 +773,8 @@ def run(args: argparse.Namespace) -> int:
         print("⑤ report__build…", flush=True)
         rep = m.tool("report__build", {"topic": args.topic, "panel": result,
                                        "evidence": evidence, "triage": triage,
-                                       "flow": flow_payload}, timeout=180)
+                                       "flow": flow_payload,
+                                       "usage": result.get("usage") or {}}, timeout=180)
         md = rep.get("markdown") or ""
 
         out = Path(args.out_dir)

@@ -169,6 +169,12 @@ REPORT_CAP, REPORT_ACTION = "report", "build"
 
 SIM_TAG = "【模拟·未配模型】"
 
+#: 所有角色共用的 system：必须完全一致，否则服务端前缀缓存命中不了。
+#: 角色身份与任务写在用户提示词的“共享前缀之后”，不要写回这里。
+PANEL_SYSTEM = ("你是多席评议团的一员，只使用提示词里给出的证据，不许自己找数、不许编数字；"
+                "证据缺什么就写缺什么。结论必须能被证伪：写清成立条件与失效阈值。"
+                "不寒暄、不复述证据全文。")
+
 STANCE_TO_ENGINE = {"BULL": "看多", "BEAR": "看空"}
 VERDICT_TO_ENGINE = {"BULL": "APPROVE", "BEAR": "REJECT", "NEUTRAL": "MODIFY"}
 DECISION_TO_READABLE = {"APPROVE": "BULL（看多）", "REJECT": "BEAR（看空）",
@@ -446,7 +452,36 @@ def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _shared_prefix(topic: str, ev: str, note: str = "") -> List[str]:
+    """所有角色共用的提示词前缀（服务端前缀缓存靠它命中，必须逐字节一致）。
+
+    任何角色专属内容都不许放进来——一放进来前缀就不一致，缓存直接失效。
+    改这段要连同 `_judge_prompt` / `_audit_prompt` 一起改，它们共用同一段前缀。
+    """
+    parts = [
+        f"议题：{topic}",
+        "",
+        "证据包是全局面，不都是你的：",
+        "  · crawl 新闻是全市场抓的、量很大，已由新闻研究员按“对交易的重要性”筛过一轮；",
+        "  · 行情是宽基指数，行业只给你自己那一行（sectors 里对应你负责的行业）；",
+        "  · 日历是全市场事件。",
+        "用法：从全局里挑跟你负责范围有关的用（政策、供需、订单、估值），"
+        "跟你无关的别人行情/别行业事件不用硬拉进来；挑不出来就写「我的范围没有证据」，"
+        "不许拿全局数据冒充本行业数据，也不许编。",
+        "",
+        "唯一可信证据（只能引用这里的字段，不许引入外部数字或记忆）：",
+        ev,
+    ]
+    if note:
+        parts += ["", f"证据说明：{note}"]
+    return parts
+
+
 def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
+    """席位提示词：共享前缀（议题 + 证据）在前，角色专属内容在后。
+
+    顺序就是缓存策略：同一局里 11 次调用共用这段前缀，服务端命中一次后就都按缓存价算。
+    """
     topic = str(params.get("topic") or "（未给议题）")
     ev = evidence_text(params.get("evidence"))
     note = str(params.get("evidence_note") or "").strip()
@@ -469,24 +504,13 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
                        "不许编证据，也不替多空双方站台。")
         seat_line = "倾向可以有，但要写清条件；没有行业数据就直说缺"
     focus = str(person.get("focus") or "").strip()
-    parts = [
-        f"议题：{topic}",
+
+    parts = _shared_prefix(topic, ev, note)
+    parts += [
+        "",
         f"你的身份：{person['name']} —— {focus or '本席位研究员'}。{stance_hint}",
         f"你的席位：{person['name']}（{side}）。",
-        "",
-        "证据包是全局面，不都是你的：",
-        "  · crawl 新闻是全市场抓的、量很大，已由新闻研究员按“对交易的重要性”筛过一轮；",
-        "  · 行情是宽基指数，行业只给你自己那一行（sectors 里对应你负责的行业）；",
-        "  · 日历是全市场事件。",
-        "用法：从全局里挑跟你负责范围有关的用（政策、供需、订单、估值），"
-        "跟你无关的别人行情/别行业事件不用硬拉进来；挑不出来就写「我的范围没有证据」，"
-        "不许拿全局数据冒充本行业数据，也不许编。",
-        "",
-        "唯一可信证据（只能引用这里的字段，不许引入外部数字或记忆）：",
-        ev,
     ]
-    if note:
-        parts += ["", f"证据说明：{note}"]
     assigned = params.get("assigned_events") or []
     if assigned:
         parts += ["", f"Coordinator 分给你的事件（{len(assigned)} 条；先判断是否落到你的范围）："]
@@ -494,8 +518,7 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
                   for it in assigned[:8]]
     kb = _kb_retrieve(person, params)
     if kb:
-        # kb 自带“你的知识库（目录，检索方式，命中块数）”表头，这里不再加一层，
-        # 否则同一份提示词里会出现两个知识库表头（白烧 token，也容易看错）。
+        # kb 自带“你的知识库（目录，检索方式，命中块数）”表头，这里不再加一层。
         parts += ["", kb]
     parts += ["", f"本轮第 {rnd} 轮。你的必查项：", checklist]
     feedback = str(params.get("supervisor_feedback") or "").strip()
@@ -536,8 +559,7 @@ def speak(person: Dict[str, Any], params: Dict[str, Any],
 
     返回 dict：`text` 给引擎取正文，`stance` 给引擎判收敛（只有明确看多/看空才填）。
     """
-    system = (f"你是{person['name']}，只负责一个维度：{person['focus']}。"
-              "你只能使用给定证据，证据缺失就说缺失，不许补数字。")
+    system = PANEL_SYSTEM
     profile = _profile_for(person, params)
     res = _ask_llm(profile, system, _prompt_for(person, params))
     if res.get("degraded") or not str(res.get("text") or "").strip():
@@ -568,13 +590,14 @@ def speak(person: Dict[str, Any], params: Dict[str, Any],
 def _judge_prompt(params: Dict[str, Any]) -> str:
     topic = str(params.get("topic") or "（未给议题）")
     ev = evidence_text(params.get("evidence"))
+    note = str(params.get("evidence_note") or "").strip()
     transcript = str(params.get("transcript") or "")
     kb = _kb_retrieve(JUDGE, params)
-    return "\n".join([
-        f"议题：{topic}",
+    parts = _shared_prefix(topic, ev, note)
+    if kb:
+        parts += ["", kb]
+    parts += [
         "",
-        "证据：", ev,
-        *([kb, ""] if kb else []),
         "各席发言（压缩稿）：", transcript[-5000:] or "（无）",
         "",
         "你是 Supervisor（经理/终审）。四行，不写客套话：",
@@ -582,14 +605,13 @@ def _judge_prompt(params: Dict[str, Any]) -> str:
         "置信度：0-1 之间的小数",
         "关键依据：（≤3 条，指名哪一席的哪条证据站得住）",
         "证伪触发：（1-3 个可观测阈值，触发即推翻本次裁决）",
-    ])
+    ]
+    return "\n".join(parts)
 
 
 def verdict(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Supervisor：把模型的 BULL/BEAR/NEUTRAL 翻成引擎的 decision，只翻词不改结论。"""
-    system = ("你是 Supervisor（经理/终审），只做收口：不接受无证据的观点，"
-              "不接受各方都说服彼此。"
-              "证据不足时给 NEUTRAL 并说明缺什么。")
+    system = PANEL_SYSTEM
     res = _ask_llm(_profile_for(JUDGE, params), system, _judge_prompt(params))
     if res.get("degraded") or not str(res.get("text") or "").strip():
         return {"text": f"{SIM_TAG} 裁决：NEUTRAL（未配 judge_pro 端点，不构成裁决）",
@@ -611,13 +633,14 @@ def verdict(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dic
 def _audit_prompt(params: Dict[str, Any]) -> str:
     topic = str(params.get("topic") or "（未给议题）")
     ev = evidence_text(params.get("evidence"))
+    note = str(params.get("evidence_note") or "").strip()
     transcript = str(params.get("transcript") or "")
     kb = _kb_retrieve(AUDIT, params)
-    return "\n".join([
-        f"议题：{topic}",
+    parts = _shared_prefix(topic, ev, note)
+    if kb:
+        parts += ["", kb]
+    parts += [
         "",
-        "证据：", ev,
-        *([kb, ""] if kb else []),
         "经理与质询方的辩论（压缩稿）：", transcript[-4000:] or "（无）",
         "",
         "你是**审计/风控**，不是经理：只做独立复核，不替他改方向。四行，不要客套：",
@@ -625,12 +648,13 @@ def _audit_prompt(params: Dict[str, Any]) -> str:
         "风险点：（≤3 条，指名哪条证据没被用上、哪条假设没被验证）",
         "必须补的条件：（1-3 个可观测条件，补不上就不该执行）",
         "对仓位/节奏的要求：（不超过两句）",
-    ])
+    ]
+    return "\n".join(parts)
 
 
 def audit_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     res = _ask_llm(str(params.get("profile") or AUDIT["profile"]),
-                   "你是独立审计/风控，只挑毛病，不替经理做决定。",
+                   PANEL_SYSTEM,
                    _audit_prompt(params))
     text = str(res.get("text") or "")
     if res.get("degraded") or not text.strip():
@@ -1033,6 +1057,22 @@ class DetectivePanelReporter(MarkdownReporter):
                       f"- 停止原因：{panel.get('stopped_reason') or '—'}"]),
         ]
 
+        usage = context.get("usage") or panel.get("usage") or {}
+        if usage:
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            cached = int(usage.get("cached_tokens") or 0)
+            miss = int(usage.get("cache_miss_tokens") or max(prompt_tokens - cached, 0))
+            done = int(usage.get("completion_tokens") or 0)
+            rate = f"{cached / prompt_tokens:.0%}" if prompt_tokens else "—"
+            lines = [f"- 输入 token：{prompt_tokens}（缓存命中 {cached} / 未命中 {miss}，"
+                     f"命中率 {rate}）",
+                     f"- 输出 token：{done}",
+                     "- 口径：前缀缓存由服务端做（DeepSeek 自动、Anthropic 需 cache_control）；"
+                     "这里只统计回包 usage 里带命中字段的调用"]
+            if not prompt_tokens:
+                lines = ["- 端点没回 usage（或回包里没有 token 字段），无法核对缓存命中率"]
+            sections.append(("缓存与用量（前缀缓存）", lines))
+
         # 多场 debate：每场一行结论，再交给经理汇总
         debates = panel.get("debates") or []
         if len(debates) > 1:
@@ -1255,6 +1295,8 @@ class DetectivePanelProject(Project):
             # 消息传递图（谁把什么交给了谁）随面板一起交给 Reporter，
             # 报告里必须有一节，而不是只在 JPG 里
             "flow": params.get("flow") or {},
+            # 缓存用量：trade_agent 汇总后传进来，Reporter 用它算命中率
+            "usage": params.get("usage") or (params.get("panel") or {}).get("usage") or {},
         })
         return {"markdown": md, "chars": len(md)}
 
