@@ -49,3 +49,13 @@ def test_scanner_catches_webhook(tmp_path):
     proc = _run(["--root", str(tmp_path), "--all"])
     assert proc.returncode == 1
     assert "飞书 webhook" in proc.stdout
+
+
+def test_scan_all_skips_gitignored_local_key(tmp_path):
+    """--all 打包/发版前用，不能把 gitignore 掉的本地 Key 文件当成泄漏。"""
+    subprocess.run(["git", "init", "-q"], cwd=str(tmp_path), check=True)
+    (tmp_path / ".gitignore").write_text("secret.json\n", encoding="utf-8")
+    planted = "sk-" + "a1b2c3d4e5f6" * 3
+    (tmp_path / "secret.json").write_text('{"token": "%s"}' % planted, encoding="utf-8")
+    proc = _run(["--root", str(tmp_path), "--all"])
+    assert proc.returncode == 0, proc.stdout + proc.stderr

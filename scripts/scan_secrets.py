@@ -56,12 +56,24 @@ def _iter_tracked(root: Path) -> Iterable[Path]:
             yield root / raw.decode("utf-8", "replace")
 
 
+def _ignored_paths(root: Path) -> set:
+    """被 gitignore 的文件（例如本地 Key 文件）：`--all` 时跳过，避免误报自己人。"""
+    out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--others",
+                          "--ignored", "--exclude-standard"],
+                         capture_output=True)
+    if out.returncode != 0:
+        return set()
+    return {str(root / p.decode("utf-8", "replace"))
+            for p in out.stdout.split(b"\0") if p}
+
+
 def _iter_all(root: Path) -> Iterable[Path]:
+    ignored = _ignored_paths(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
         for name in filenames:
             p = Path(dirpath) / name
-            if p.suffix.lower() in _SKIP_EXT:
+            if p.suffix.lower() in _SKIP_EXT or str(p) in ignored:
                 continue
             yield p
 
