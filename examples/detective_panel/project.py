@@ -66,6 +66,7 @@ from examples.detective_panel.panel_config import (analyst_specs, kb_cfg, kb_dir
                                                    kb_dirs_for, load_config,
                                                    skill_specs_for)
 from examples.detective_panel import kb_guard
+from examples.detective_panel import evidence
 from examples.detective_panel import skill_bind
 
 # ───────────────────────────────────────────── 1. 四个席位（两正两反）
@@ -147,7 +148,8 @@ CHALLENGER: Dict[str, Any] = {
     "focus": "对经理汇总后的判断做红队质询：反例、被忽略的证据、失效条件",
     "checklist": ["经理的判断里哪一步是“假设”而不是“证据”",
                   "有没有反例/反向证据被漏掉",
-                  "如果判断错了，最早会在什么数据上暴露"],
+                  "如果判断错了，最早会在什么数据上暴露",
+                  "每条质疑必须指名到可核对的事实（字段=数值+日期）；只表态不举证的质疑视为无效"],
 }
 
 #: 审计/风控：辩论后独立复核经理结论（像 error report：只挑毛病，不替经理拍板）
@@ -534,8 +536,11 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
                        "但不许编证据。")
         seat_line = f"你是{side}席，改主意也要说清依据"
     elif side == "BEAR":
-        stance_hint = ("你这一席负责**反对**（BEAR）：专挑站不住的地方，给出证伪阈值，"
-                       "但不许为了反对而反对。")
+        stance_hint = ("你这一席负责**反对**（BEAR）：专挑站不住的地方，给出证伪阈值。"
+                       "**每条质疑都必须写成**「结论：推翻/降档/维持 + 证据：<字段>=<数值><单位>（<日期>）」。"
+                       "例如要反驳“加息不影响”，就得拿出「证据：MA40=135.542 > MA160=135.426（2026-11-27），"
+                       "均线未下穿」。拿不出可核对的事实，只能写「证据不足：维持对方结论」，"
+                       "不许只凭立场反驳。")
         seat_line = f"你是{side}席，改主意也要说清依据"
     else:
         stance_hint = ("你是**行业分析师**（不预设立场）：只就行业景气、价格/订单、"
@@ -617,9 +622,20 @@ def speak(person: Dict[str, Any], params: Dict[str, Any],
             hint = str(packed.get("stance") or packed.get("position") or "").upper()
             if hint in STANCE_TO_ENGINE:
                 text = f"立场：{hint}\n{text}"
+    verdict = evidence.check(text)
+    if (not verdict["ok"]) and person.get("side") == "BEAR" and bool(params.get("evidence_retry", True)):
+        retry = _ask_llm(profile, system, _prompt_for(person, params) + evidence.retry_hint(verdict["missing"]))
+        retry_text = str(retry.get("text") or "")
+        if retry_text.strip() and not retry.get("degraded"):
+            text = retry_text
+            res = retry
+            verdict = evidence.check(text)
     label = _pick_stance(text)
     out: Dict[str, Any] = {"text": text, "stance_raw": label,
                            "profile": profile, "model": res.get("model") or ""}
+    evidence.attach(out, text)
+    if not verdict["ok"]:
+        out["evidence_note"] = ("未达标：" + "；".join(verdict["missing"]))
     if label in STANCE_TO_ENGINE:
         out["stance"] = STANCE_TO_ENGINE[label]
     return out
@@ -641,8 +657,9 @@ def _judge_prompt(params: Dict[str, Any]) -> str:
         "",
         "你是 Supervisor（经理/终审）。四行，不写客套话：",
         "裁决：BULL / BEAR / NEUTRAL（三选一）",
-        "置信度：0-1 之间的小数",
-        "关键依据：（≤3 条，指名哪一席的哪条证据站得住）",
+        "置信度：0-1 之间的小数（关键依据里若有一条来自“无证据”的席位，置信度不得高于 0.5）",
+        "关键依据：（≤3 条，指名哪一席、并写出那条证据的字段与数值；"
+        "某席只表态没给证据就写明“该席无证据”，其意见不得作为主要依据）",
         "证伪触发：（1-3 个可观测阈值，触发即推翻本次裁决）",
     ]
     return "\n".join(parts)

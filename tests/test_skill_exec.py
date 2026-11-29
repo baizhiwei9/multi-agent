@@ -92,3 +92,29 @@ def test_shared_skill_file_two_roles_two_contexts():
     b = skill_bind.skill_block([spec], role="bond_macro", date="2026-11-27")
     assert a == b                                    # 共用同一份只读技能
     assert skill_exec.role_ctx("risk_manager") != skill_exec.role_ctx("bond_macro")
+
+
+def test_cache_hits_same_role_and_misses_across_roles_and_days():
+    """缓存必须按角色、按日：跨角色复用就是隔离漏了；跨日复用就是拿昨天当今天。"""
+    import shutil
+    role = "cache_test_role"
+    shutil.rmtree(skill_exec.role_ctx(role) / "cache", ignore_errors=True)
+    spec = {"exec": {"cmd": "echo {\"n\": 1}", "timeout_s": 20}}
+    first = skill_exec.run(role, "示例", spec, date="2026-11-27")
+    second = skill_exec.run(role, "示例", spec, date="2026-11-27")
+    other_day = skill_exec.run(role, "示例", spec, date="2026-11-28")
+    other_role = skill_exec.run("cache_test_role_b", "示例", spec, date="2026-11-27")
+    assert not first.get("cached")
+    assert second.get("cached") is True
+    assert not other_day.get("cached")
+    assert not other_role.get("cached")
+
+
+def test_cache_can_be_disabled_and_failures_are_not_cached():
+    role = "cache_off_role"
+    spec = {"exec": {"cmd": "echo ok", "timeout_s": 20, "cache_ttl_s": 0}}
+    assert not skill_exec.run(role, "示例", spec, date="2026-11-27").get("cached")
+    bad = {"exec": {"cmd": f"{sys.executable} -c \"import sys; sys.exit(2)\"", "timeout_s": 20}}
+    r1 = skill_exec.run(role, "坏", bad, date="2026-11-27")
+    r2 = skill_exec.run(role, "坏", bad, date="2026-11-27")
+    assert r1["ok"] is False and r2["ok"] is False and not r2.get("cached")
