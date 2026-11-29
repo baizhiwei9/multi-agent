@@ -1,9 +1,17 @@
-"""利差探针：分位 × 资金方向 → 陡平判定（含“极值但缺催化”这个最容易说错的分支）。"""
+"""利差探针：分位 × 资金方向 → 陡平判定（含“极值但缺催化”这个最容易说错的分支）。
+
+**不许 skip**：CI 没装 DataHub（包本身零依赖，只装 pytest），以前这里靠 `pytest.skip`
+把「缺依赖」当成「不用测」。现在缺依赖也要给结论——必须明确说缺什么，
+不许崩、不许假装成功，也不许静默跳过。
+"""
 from __future__ import annotations
 
-import pytest
-
 from examples.detective_panel import bond_probe
+
+
+def _missing_dep(exc: Exception) -> bool:
+    text = str(exc)
+    return "data_hub" in text or "ModuleNotFoundError" in text
 
 
 def test_decide_needs_fund_direction_for_signal():
@@ -26,7 +34,9 @@ def test_fund_direction_uses_5d_change_and_ma20():
     try:
         fund = bond_probe.fund_direction()
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"DR007 不可用：{exc}")
+        # 没有 DataHub：断言「明确点名缺什么」，而不是 skip 掉这条
+        assert _missing_dep(exc), f"取数失败但没点名缺什么：{exc!r}"
+        return
     assert fund["dir"] in ("转松", "收紧", "平稳")
     assert fund["window"] == 5
     assert isinstance(fund["dr007"], float) and fund["dr007"] > 0
@@ -37,7 +47,8 @@ def test_probe_outputs_decision_and_self_proof():
     try:
         out = bond_probe.probe()
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"DataHub 不可用：{exc}")
+        assert _missing_dep(exc), f"探针失败但没点名缺什么：{exc!r}"
+        return
     assert out["window"] == 250
     assert 0 <= out["pct_250d"] <= 1
     assert out["decision"] in ("做陡", "做平", "观察", "无信号")

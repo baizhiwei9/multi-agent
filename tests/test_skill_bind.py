@@ -2,6 +2,11 @@
 
 为什么要有：绑技能最容易出三种静默错误——整份塞进去（贵且污染）、
 写了路径但越界被吞（以为绑了其实没绑）、`kb` 写列表被 str() 成假目录。
+
+**不许用 skip 掩盖**：以前「工作区技能不在」就 skip，结果是 CI 从来不验证
+「配置里债券风控席绑的技能能摘到小节」。CI 只 checkout 本仓库，永远拿不到工作区技能，
+那条断言等于不存在。现在仓库内放了夹具（`tests/fixtures/skills/bond_demo/`），
+CI 与本地都真跑；本地有真技能时再额外核一遍真文件，并校验夹具没和真技能漂移。
 """
 from __future__ import annotations
 
@@ -13,14 +18,23 @@ import pytest
 from examples.detective_panel import kb_guard, skill_bind
 from examples.detective_panel import project as P
 
-SKILL_MD = (Path(__file__).resolve().parents[1].parent.parent
-            / "skills" / "user" / "债券分析" / "SKILL.md")
+REPO = Path(__file__).resolve().parents[1]
+
+#: 真实技能（本地工作区才有；CI 只 checkout 本仓库，必然没有）
+SKILL_MD = REPO.parent.parent / "skills" / "user" / "债券分析" / "SKILL.md"
+
+#: 仓库内夹具（CI 与本地都有）——只保证「这一节能被摘出来」，不是技能本体
+FIXTURE_SKILL = REPO / "tests" / "fixtures" / "skills" / "bond_demo" / "SKILL.md"
 
 
-def _need_skill():
-    if not SKILL_MD.is_file():
-        import pytest
-        pytest.skip("工作区技能不在（CI 只 checkout 本仓库）")
+def _titles(text: str) -> list:
+    body = skill_bind.strip_frontmatter(text)
+    return [s["title"] for s in skill_bind.split_sections(body) if s["title"] != "_preamble"]
+
+
+def _bond_risk_spec() -> dict:
+    cfg = json.loads((REPO / "config" / "bond_panel.json").read_text(encoding="utf-8"))
+    return cfg["seats"]["risk_manager"]["skills"][0]
 
 
 def _tmp_skill(tmp_path, monkeypatch, name="债券分析"):
@@ -69,14 +83,46 @@ def test_skill_block_reports_missing_file():
     assert "未注入" in block and "不要假装读过它" in block
 
 
+def test_fixture_covers_configured_sections():
+    """夹具必须覆盖配置要求的每一节——否则「夹具真跑」也是假验证。"""
+    spec = _bond_risk_spec()
+    assert spec["name"] == "债券分析"
+    assert spec["sections"], "配置里写了技能却没写 sections"
+    fixture_titles = _titles(FIXTURE_SKILL.read_text(encoding="utf-8"))
+    for title in spec["sections"]:
+        assert any(title in t for t in fixture_titles), \
+            f"夹具缺配置要求的节「{title}」，实际标题：{fixture_titles}"
+    got = skill_bind.pick_sections(FIXTURE_SKILL.read_text(encoding="utf-8"),
+                                  spec["sections"], spec.get("max_chars") or 1800)
+    assert got.strip(), "配置里的 sections 在夹具里一段都摘不到"
+
+
+def test_fixture_does_not_drift_from_real_skill():
+    """本地有真技能时核一遍：真技能改了小节标题，这里要失败提醒更新夹具。
+
+    CI 上没有真技能 → 这条前面那句 `assert not SKILL_MD.is_file() or ...` 恒真，
+    仍然是一条真断言（不是 skip）：夹具漂移只在能发现它的地方失败。
+    """
+    if not SKILL_MD.is_file():
+        # CI：只断言夹具自身可用（上面那条已覆盖），不做「与真技能比对」的假装
+        assert FIXTURE_SKILL.is_file()
+        return
+    real_titles = _titles(SKILL_MD.read_text(encoding="utf-8"))
+    for title in _titles(FIXTURE_SKILL.read_text(encoding="utf-8")):
+        assert any(title in t for t in real_titles), \
+            f"夹具标题「{title}」在真技能里不存在——真技能改了标题，请同步 tests/fixtures"
+
+
 def test_bond_risk_seat_binds_bond_skill():
-    cfg = json.loads(Path("config/bond_panel.json").read_text(encoding="utf-8"))
-    specs = cfg["seats"]["risk_manager"]["skills"]
-    assert specs and specs[0]["name"] == "债券分析"
-    assert specs[0]["sections"]                      # 配了就要求真绑到节
-    _need_skill()
-    assert skill_bind.pick_sections(SKILL_MD.read_text(encoding="utf-8"),
-                                   specs[0]["sections"], 1800)
+    """配置里风控席绑的技能，必须真能摘出小节——CI 也真跑（用仓库内夹具）。"""
+    spec = _bond_risk_spec()
+    got = skill_bind.pick_sections(FIXTURE_SKILL.read_text(encoding="utf-8"),
+                                  spec["sections"], spec.get("max_chars") or 1800)
+    assert got.strip()
+    if SKILL_MD.is_file():      # 本地有真技能：再核一次真文件
+        real = skill_bind.pick_sections(SKILL_MD.read_text(encoding="utf-8"),
+                                       spec["sections"], spec.get("max_chars") or 1800)
+        assert real.strip(), "真技能里摘不到配置要求的节"
 
 
 def test_kb_accepts_multiple_dirs(tmp_path, monkeypatch):

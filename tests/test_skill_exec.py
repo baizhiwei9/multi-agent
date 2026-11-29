@@ -77,28 +77,34 @@ def test_plain_text_output_is_kept():
 
 
 def test_data_roots_passed_so_probe_reads_same_db():
-    """关键回归：隔离 HOME 后仍读同一份库——250 个交易日，不是 32 个。"""
+    """关键回归：隔离 HOME 后仍读同一份库——250 个交易日，不是 32 个。
+
+    CI 没装 DataHub。以前这里 `pytest.skip`，等于 CI 从不验证这条。
+    现在两种环境都要给结论：有 DataHub 就核 window/分位；没有就必须**明确 degraded
+    并点名 data_hub**——缺依赖不许崩、也不许假装成功。
+    """
     _fresh("risk_manager")
     res = skill_exec.run("risk_manager", "债券分析",
                          {"exec": {"cmd": f"{sys.executable} {REPO}/examples/detective_panel/bond_probe.py --json",
-                                   # CI 里没有 DataHub 时探针会失败，这里由下面的 skip 处理
                                    "timeout_s": 180, "max_output_chars": 1200,
                                    "env": {"PYTHONPATH": str(REPO)}}},
                          date="2026-11-27")
-    if not res["ok"]:
-        import pytest
-        pytest.skip(f"DataHub 不可用：{res['reason']}")
-    data = res["data"]
-    assert data["window"] == 250, f"读到另一份库（window={data['window']}）"
-    assert 0 <= data["pct_250d"] <= 1
-    assert data.get("data_home")
+    if res["ok"]:
+        data = res["data"]
+        assert data["window"] == 250, f"读到另一份库（window={data['window']}）"
+        assert 0 <= data["pct_250d"] <= 1
+        assert data.get("data_home")
+
+    else:
+        reason = str(res.get("reason") or "")
+        assert "data_hub" in reason or "ModuleNotFoundError" in reason, \
+            f"DataHub 缺失时必须点名缺什么，实际：{reason}"
 
 
 def test_shared_skill_file_two_roles_two_contexts():
-    skill = REPO.parent.parent / "skills" / "user" / "债券分析" / "SKILL.md"
-    if not skill.is_file():
-        import pytest
-        pytest.skip("技能文件不在预期位置")
+    # 仓库内夹具，不依赖工作区技能：CI 只 checkout 本仓库，依赖外部路径就等于 skip
+    skill = Path(__file__).resolve().parent / "fixtures" / "skills" / "bond_demo" / "SKILL.md"
+    assert skill.is_file(), "夹具缺失：tests/fixtures/skills/bond_demo/SKILL.md"
     spec = {"name": "债券分析", "path": str(skill), "sections": ["预测与 Slope 入口"],
             "max_chars": 400}
     from examples.detective_panel import skill_bind

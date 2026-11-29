@@ -42,4 +42,18 @@ jobs:
           python -m pip install pytest
 
       - name: 跑测试
-        run: python -m pytest tests -q -p no:warnings --durations=10
+        # -rs：把 skip 的原因打出来（以前加 -q 不带 -rs，skip 在日志里看不见，容易被当成绿）
+        run: |
+          set -o pipefail
+          python -m pytest tests -q -p no:warnings --durations=10 -rs | tee pytest.log
+
+      - name: 不许靠 skip 变绿
+        # 外部依赖不许用 skip 糊过去：该断言「缺依赖时明确 degraded」，不是「跳过这条」。
+        # 真需要平台相关跳过时，在这里加白名单并写清理由，不要偷偷 skip。
+        run: |
+          if grep -qE '^SKIPPED' pytest.log; then
+            echo "::error::出现 skip：CI 不再验证这些用例（见下方清单）"
+            grep -E '^SKIPPED' pytest.log
+            exit 1
+          fi
+          echo "0 skipped"
