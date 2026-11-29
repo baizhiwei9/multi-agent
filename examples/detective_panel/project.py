@@ -493,7 +493,9 @@ def _prompt_for(person: Dict[str, Any], params: Dict[str, Any]) -> str:
                   for it in assigned[:8]]
     kb = _kb_retrieve(person, params)
     if kb:
-        parts += ["", "你的知识库（本地 RAG 目录节选；完整检索由外部程序负责）：", kb]
+        # kb 自带“你的知识库（目录，检索方式，命中块数）”表头，这里不再加一层，
+        # 否则同一份提示词里会出现两个知识库表头（白烧 token，也容易看错）。
+        parts += ["", kb]
     parts += ["", f"本轮第 {rnd} 轮。你的必查项：", checklist]
     feedback = str(params.get("supervisor_feedback") or "").strip()
     if feedback:

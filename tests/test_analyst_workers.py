@@ -444,3 +444,63 @@ def test_triage_prompt_sees_body_and_time(monkeypatch):
     assert out["degraded"] is False
     assert "国常会部署资本市场" in seen["prompt"]
     assert "2026-11-27 20:44:00" in seen["prompt"]
+
+
+def test_prompt_has_single_kb_header():
+    """席位提示词只允许一个知识库表头（以前表头重复一次，白烧 token）。"""
+    seat = next(s for s in P.DETECTIVES if s["capability"] == "analyst_macro")
+    prompt = P._prompt_for(seat, {"topic": "国常会 降准"})
+    assert prompt.count("你的知识库（") == 1
+    assert "kb/宏观" in prompt
+
+
+def test_same_agent_multi_role_keeps_own_kb(monkeypatch):
+    """一个 Agent 绑多个角色：顺序 + 并发切换时，每个角色只拿自己的知识库。
+
+    这里走真实注册表 `install().handlers()`（不是直接调 speak），
+    因为“切换角色会不会串”最容易死在 handler 绑定上。
+    """
+    import threading
+
+    proj = P.install()
+    hs = proj.handlers()
+    captured = []
+    lock = threading.Lock()
+
+    def fake_ask(profile, system, prompt):
+        with lock:
+            captured.append((system, prompt))
+        return {"text": "立场：NEUTRAL\n依据：x\n证伪条件：y", "model": "fake"}
+
+    monkeypatch.setattr(P, "_ask_llm", fake_ask)
+    params = {"topic": "国常会后 A 股是否开始构筑底部", "round": 1,
+              "evidence": {"market": {"上证指数": {"close": 3606.49}}},
+              "assigned_events": [{"title": "国常会部署资本市场"}]}
+
+    for cap in ("analyst_macro", "analyst_ai", "supervisor", "challenger",
+                "audit"):
+        act = "review" if cap == "audit" else ("verdict" if cap == "supervisor"
+                                              else "brief" if cap.startswith("analyst")
+                                              else "argue")
+        hs[cap][act](params, {})
+
+    def worker(cap):
+        for _ in range(3):
+            hs[cap]["brief"](params, {})
+
+    threads = [threading.Thread(target=worker, args=(c,))
+               for c in ("analyst_macro", "analyst_ai")]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+
+    macro = [p for _, p in captured if "分析师·宏观" in p]
+    ai = [p for _, p in captured if "分析师·AI" in p]
+    assert len(macro) >= 4 and len(ai) >= 4
+    for prompt in macro:
+        assert "kb/宏观" in prompt and "kb/AI" not in prompt
+    for prompt in ai:
+        assert "kb/AI" in prompt and "kb/宏观" not in prompt
+    managers = [p for _, p in captured if "你是 Supervisor（经理/终审）" in p]
+    assert managers and all("kb/经理" in p for p in managers)
+    audits = [p for _, p in captured if "你是**审计/风控**，不是经理" in p]
+    assert audits and all("kb/审计" in p for p in audits)
