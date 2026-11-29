@@ -167,6 +167,50 @@ DSH 里通常不是一个 Agent 总控，而是若干 Agent 各扮一个角色�
   把圆桌上的前文带进去），`roundtable` 只负责存与读，**不生成观点**；
 - `serve_panel.py` 启动时会按角色逐个打印 MCP 配置，照抄即可，不用手写 `--role`。
 
+### 6.2 协调者模式：由 MCP server 分配角色（推荐）
+
+6.1 的角色是启动时写死的，外层编排器（Harness）没法「告诉」某个 sub agent 该扮谁。
+用 `--coordinator` 改成协调者模式：工具表固定 6 条 `panel__*`，sub agent 先领角色再发言。
+
+```json
+{
+  "mcpServers": {
+    "panel-coordinator": {
+      "command": "python",
+      "args": ["-m", "multi_agent.cli", "mcp-server",
+               "--hub", "http://127.0.0.1:8787", "--token", "dsktok",
+               "--coordinator", "--name", "agent-1",
+               "--role", "bull_policy", "--role", "bear_valuation", "--role", "supervisor"]
+    }
+  }
+}
+```
+
+- `--coordinator`：只暴露 `panel__*`，**不直接暴露角色工具**——绕过协调者直接调席位会被判未知工具；
+- `--role` 在这是**角色池**：这局只允许领这几个（不写就允许领 Hub 上全部角色，容易把 news/report 也领走）；
+- 多个 sub agent 共享 `PANEL_CLAIM_DB`（默认 `~/.cache/multi-agent/panel_coordinator.db`），
+  角色占用与发言都落这张 SQLite，所以**不会两个人抢同一个席位**。
+
+| tool | 作用 |
+|---|---|
+| `panel__roster` | 角色清单：每个角色的动作、谁被领了、还剩哪些 |
+| `panel__claim` | 领角色（`capability` 可省；省了由协调者按顺序分配空闲角色） |
+| `panel__speak` | 用领到的角色发言：`topic` 必填，其余参数透传给该角色（可带 `transcript`） |
+| `panel__read` | 读圆桌：`topic` + `since`（传上次的 `next_since`）/ `limit` |
+| `panel__state` | 当前谁说过、还差谁（`roles` 传角色清单） |
+| `panel__release` | 释放角色（`capability` 可省=释放自己全部） |
+
+一次讨论的流程：
+
+```
+sub agent 1 ─┐                    ┌─ roster/claim  → 各领一个角色
+sub agent 2 ─┼→ mcp-server(协调者) ┼─ speak         → 提交给 Hub 的该角色 worker 执行
+sub agent 3 ─┘                    └─ read/state    → 读别人说过什么、还差谁
+```
+
+要点：**协调者不持有模型 Key、不生成观点**——发言仍由 Hub 上的 worker 执行；
+协调者只负责「用谁的身份、发到哪张桌子」，以及拒绝抢占。
+
 ## 7. 配置项
 
 ### 7.1 `config/detective_panel.json`
