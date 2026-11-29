@@ -31,14 +31,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 技能真身在 techAnly-summary（public 仓）：checkout 到本仓库旁，{techanly} 就解析得到，
-      # CI 与本地读同一份 SKILL.md —— 不再靠「工作区没有就 skip」糊过去。
-      # 拉不到时测试仍要给结论（夹具兜底或显式「未注入」断言），不许 skip。
+      # 技能真身在 techAnly-summary（public 仓）：checkout 进 workspace 子目录，再用 TECHANLY_ROOT
+      # 指给 skill_exec / skill_bind，{techanly} 就解析得到 —— CI 与本地读同一份 SKILL.md。
+      # 注意 path 不能写 `../techAnly-summary`：actions/checkout 要求路径在 $GITHUB_WORKSPACE 下
+      # （写 ../ 会直接报 "Repository path ... is not under ..." 并让整个 job 5 秒内红）。
       - name: 拉技能库（public，技能真身在这里）
         uses: actions/checkout@v4
         with:
           repository: baizhiwei9/techAnly-summary
-          path: ../techAnly-summary
+          path: techAnly-summary
 
       - uses: actions/setup-python@v5
         with:
@@ -52,6 +53,8 @@ jobs:
 
       - name: 跑测试
         # -rs：把 skip 的原因打出来（以前加 -q 不带 -rs，skip 在日志里看不见，容易被当成绿）
+        env:
+          TECHANLY_ROOT: ${{ github.workspace }}/techAnly-summary
         run: |
           set -o pipefail
           python -m pytest tests -q -p no:warnings --durations=10 -rs | tee pytest.log
