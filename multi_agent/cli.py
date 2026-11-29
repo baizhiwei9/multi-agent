@@ -185,6 +185,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--token", default=None)
     p.add_argument("--role", action="append", default=None,
                    help="只暴露这些角色（capability，可重复）：DSH 里一个 Agent 挂一个角色")
+    p.add_argument("--coordinator", action="store_true",
+                   help="协调者模式：挂 panel__* 工具，由调用方自己领角色（panel__claim）")
+    p.add_argument("--coordinator-db", default=None,
+                   help="角色分配与发言的 SQLite；多个 MCP server 共享同一份")
 
     p = sub.add_parser("mcp-agent", help="把外部 MCP server 的工具挂到 Hub 上当能力")
     p.add_argument("--hub", required=True)
@@ -510,7 +514,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if a.cmd == "mcp-server":
         srv_mcp = MCPServer(hub_url=a.hub, token=_token(a), name=a.name,
-                            only_capabilities=a.role)
+                            only_capabilities=a.role,
+                            coordinator=bool(getattr(a, "coordinator", False)),
+                            coordinator_db=getattr(a, "coordinator_db", None))
         for line in sys.stdin:
             line = line.strip()
             if not line:

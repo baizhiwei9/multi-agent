@@ -23,6 +23,8 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .client import AgentRuntime, HubClient
+from .role_broker import RoleBroker
+from .role_broker import tool_specs as coordinator_tool_specs
 
 MCP_VERSION = "2024-11-05"
 
@@ -36,7 +38,9 @@ class MCPServer:
 
     def __init__(self, hub=None, hub_url: Optional[str] = None,
                  token: Optional[str] = None, name: str = "multi-agent-hub",
-                 only_capabilities: Optional[Sequence[str]] = None):
+                 only_capabilities: Optional[Sequence[str]] = None,
+                 coordinator: bool = False, coordinator_db: Optional[str] = None,
+                 owner: Optional[str] = None):
         #: 角色白名单：DSH 里「一个 Agent 一个角色」靠它实现——每个 Agent 只挂
         #: 自己角色的 server，于是它只看得见自己的 tool，看不到别人的席位。
         self.only_capabilities = tuple(only_capabilities or ())
@@ -45,6 +49,12 @@ class MCPServer:
         if hub is None and not hub_url:
             raise ValueError("需要 hub 或 hub_url 之一")
         self.name = name
+        #: 协调者模式：挂一组 `panel__*`，sub agent 先领角色再发言；角色分配与
+        #: 发言落共享 SQLite，多个 MCP server 进程不会抢同一个席位。
+        self.broker = (RoleBroker(self._submit, self._agents, owner=owner or name,
+                                  db_path=coordinator_db,
+                                  allow=list(self.only_capabilities) or None)
+                       if coordinator else None)
 
     # ---------- MCP 主循环 ----------
     def handle(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -74,25 +84,52 @@ class MCPServer:
 
     def tools(self) -> List[Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
-        for agent in self._agents():
-            for role in agent.get("roles") or []:
-                cap = role.get("name")
-                if not self._visible(cap):
-                    continue
-                for action in role.get("actions") or []:
-                    if action == "*":
+        # 协调者模式只给 panel__*：sub agent 必须先领角色，不能绕过协调者直接调
+        # 某个席位——否则「先领角色再发言」就形同虚设。`--role` 此时只当角色池。
+        if self.broker is None:
+            for agent in self._agents():
+                for role in agent.get("roles") or []:
+                    cap = role.get("name")
+                    if not self._visible(cap):
                         continue
-                    name = _tool_name(cap, action)
-                    out.setdefault(name, {
-                        "name": name,
-                        "description": role.get("description") or f"{cap}/{action}",
-                        "inputSchema": {"type": "object", "additionalProperties": True},
-                    })
+                    for action in role.get("actions") or []:
+                        if action == "*":
+                            continue
+                        name = _tool_name(cap, action)
+                        out.setdefault(name, {
+                            "name": name,
+                            "description": role.get("description") or f"{cap}/{action}",
+                            "inputSchema": {"type": "object", "additionalProperties": True},
+                        })
+        if self.broker is not None:
+            # 调用方不再逐个挂角色，而是先 panel__claim 领角色，
+            # 之后统一用 panel__speak/read 说话；工具表因此是固定的 6 条。
+            for spec in coordinator_tool_specs():
+                out.setdefault(spec["name"], spec)
         return sorted(out.values(), key=lambda t: t["name"])
 
     def _call(self, mid: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        name = params.get("name")
+        name = str(params.get("name") or "")
         args = dict(params.get("arguments") or {})
+        if (self.broker is not None and not self.only_capabilities
+                and not name.startswith("panel__")):
+            return _err(mid, -32602,
+                        "协调者模式：先用 panel__claim 领角色，再用 panel__speak 发言")
+        if self.broker is not None and name.startswith("panel__"):
+            action = name[len("panel__"):]
+            try:
+                result = self.broker.call(action, args)
+            except Exception as exc:  # noqa: BLE001 - 协调者的错误要原样回给调用方
+                payload = {"state": "failed",
+                           "error": {"code": "broker_error",
+                                     "message": f"{type(exc).__name__}: {exc}"}}
+                return _ok(mid, {"content": [{"type": "text",
+                                              "text": json.dumps(payload, ensure_ascii=False)}],
+                                 "isError": True})
+            payload = {"state": "succeeded", "result": result}
+            return _ok(mid, {"content": [{"type": "text",
+                                          "text": json.dumps(payload, ensure_ascii=False)}],
+                             "isError": False})
         target = self._resolve(name)
         if not target:
             return _err(mid, -32602, f"未知工具：{name}")
