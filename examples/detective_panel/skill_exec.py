@@ -159,7 +159,7 @@ def run(role: str, name: str, spec: Dict[str, Any],
     env["SKILL_NAME"] = str(name)
     env["SKILL_DATE"] = str(date)
 
-    ttl = float(exec_spec.get("cache_ttl_s") or 86400)   # 默认按日：键里已带日期
+    ttl = float(86400 if exec_spec.get("cache_ttl_s") is None else exec_spec["cache_ttl_s"])   # 默认按日；显式 0 = 关闭（不能写成 `or 86400`，0 会被吞掉）
     key = _cache_key(role, name, cmd, date,
                      exec_spec.get("env") if isinstance(exec_spec.get("env"), dict) else {})
     path = cache_path(role, key)

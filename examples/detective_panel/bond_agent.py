@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from examples.detective_panel import bond as B            # noqa: E402
+from examples.detective_panel import evidence as E       # noqa: E402
 from examples.detective_panel import project as P        # noqa: E402
 from multi_agent.integrations import llm as llm_layer  # noqa: E402
 
@@ -57,9 +58,9 @@ def speak_macro(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict[str
         prompt = f"{prompt}\n\n{kb}"
     res = _ask("detective_deep", B.BOND_SYSTEM, prompt)
     text = str(res.get("text") or "") or f"{SIM_TAG} 未配模型，宏观席不出结论（{res.get('reason') or '端点未配置'}）"
-    return {"speaker": "债券·宏观交易员", "text": text, "stance": _label(text),
-            "simulated": bool(res.get("degraded")), "reason": res.get("reason") or "",
-            "profile": "detective_deep", "usage": res.get("usage") or {}}
+    return E.attach({"speaker": "债券·宏观交易员", "text": text, "stance": _label(text),
+                     "simulated": bool(res.get("degraded")), "reason": res.get("reason") or "",
+                     "profile": "detective_deep", "usage": res.get("usage") or {}}, text)
 
 
 def speak_technical(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict[str, Any],
@@ -72,18 +73,18 @@ def speak_technical(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict
         prompt = f"{prompt}\n\n{kb}"
     res = _ask("detective_deep", B.BOND_SYSTEM, prompt)
     text = str(res.get("text") or "") or f"{SIM_TAG} 未配模型，技术席不出结论（{res.get('reason') or '端点未配置'}）"
-    return {"speaker": "债券·技术交易员", "text": text, "stance": _label(text),
-            "simulated": bool(res.get("degraded")), "reason": res.get("reason") or "",
-            "profile": "detective_deep", "usage": res.get("usage") or {}}
+    return E.attach({"speaker": "债券·技术交易员", "text": text, "stance": _label(text),
+                     "simulated": bool(res.get("degraded")), "reason": res.get("reason") or "",
+                     "profile": "detective_deep", "usage": res.get("usage") or {}}, text)
 
 
 def manager(state: Dict[str, Any], views: List[Dict[str, Any]], news: List[Dict[str, Any]]) -> Dict[str, Any]:
     prompt = B.manager_prompt(state, views, news)
     res = _ask("judge_pro", B.BOND_SYSTEM, prompt)
     text = str(res.get("text") or "") or f"{SIM_TAG} 未配模型，经理不出结论（{res.get('reason') or '端点未配置'}）"
-    return {"speaker": "经理", "text": text, "stance": _label(text),
-            "simulated": bool(res.get("degraded")), "profile": "judge_pro",
-            "usage": res.get("usage") or {}}
+    return E.attach({"speaker": "经理", "text": text, "stance": _label(text),
+                     "simulated": bool(res.get("degraded")), "profile": "judge_pro",
+                     "usage": res.get("usage") or {}}, text)
 
 
 def risk_review(state: Dict[str, Any], gate: Dict[str, Any], manager_text: str,
@@ -96,12 +97,12 @@ def risk_review(state: Dict[str, Any], gate: Dict[str, Any], manager_text: str,
     if kb:
         prompt = f"{prompt}\n\n{kb}"
     res = _ask("judge_pro", B.BOND_SYSTEM, prompt)
-    return {"speaker": "风控（Risk Manager）",
-            "text": str(res.get("text") or "")
-            or f"{SIM_TAG} 模型未参与，规则闸门仍有效：{gate['gate']}（{'；'.join(gate['reasons'])}）",
-            "gate": gate["gate"], "reasons": gate["reasons"],
-            "simulated": bool(res.get("degraded")), "profile": "judge_pro",
-            "usage": res.get("usage") or {}}
+    risk_text = str(res.get("text") or "") \
+        or f"{SIM_TAG} 模型未参与，规则闸门仍有效：{gate['gate']}（{'；'.join(gate['reasons'])}）"
+    return E.attach({"speaker": "风控（Risk Manager）", "text": risk_text,
+                     "gate": gate["gate"], "reasons": gate["reasons"],
+                     "simulated": bool(res.get("degraded")), "profile": "judge_pro",
+                     "usage": res.get("usage") or {}}, risk_text)
 
 
 def collect_news(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
@@ -197,11 +198,39 @@ def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
     if triage_res.get("degraded"):
         news_lines.insert(0, f"- 注意：新闻评估未用模型（{triage_res.get('reason') or 'degraded'}），"
                             "下面是按上游分值兜底的顺序，不是模型打分")
+    def _ev_row(name: str, v: Dict[str, Any]) -> str:
+        facts = v.get("evidence_facts") or []
+        miss = "；".join(v.get("evidence_missing") or [])
+        verdict = "达标" if v.get("evidence_ok") else (f"未达标（缺 {miss}）" if miss else "未达标")
+        return f"| {name} | {v.get('stance') or '—'} | {len(facts)} 条 | {verdict} |"
+
+    mgr_line = str(mgr.get("text") or "").replace("\n", " ").strip()
+    seats = [("债券·宏观交易员", views[0]), ("债券·技术交易员", views[1]),
+             ("经理", mgr), ("风控", risk)]
+    ev_rows = [_ev_row(n, v) for n, v in seats]
+    real = [v for _, v in seats if not v.get("simulated")]
+    ok_n = sum(1 for v in real if v.get("evidence_ok"))
+    ev_summary = ("；".join([f"达标 {ok_n}/{len(real)} 席"]
+                            + [f"{n} {len(v.get('evidence_facts') or [])} 条" for n, v in seats]))
+
     parts = [
         f"# 债券交易员裁决：{topic}", "",
         f"- 数据：{state.get('symbol')}｜{state['date']}｜收 {state['close']:.3f}",
         f"- 口径：{B.DATA_TAG}；MA{state['fast']}/MA{state['slow']}；风控规则见下",
         f"- 运行：{'含模拟发言（结论不作数）' if simulated else '模型实跑'}", "",
+        "## 结论（先看这个）",
+        f"- 方向与仓位：{mgr_line[:240] or '（经理未给结论）'}",
+        f"- 风控：{gate['gate']}（{'；'.join(gate['reasons'])}）",
+        (f"- 技术面：MA{state['fast']} 在 MA{state['slow']} 上方，差值 {state['spread_pct']:+.2f}%；"
+         f"MA{state['slow']} {'向上' if state.get('ma_slow_up') else '向下'}；"
+         f"160 日区间位置 {state.get('position_pct'):.0f}%"
+         if state["ma_fast"] >= state["ma_slow"] else
+         f"- 技术面：MA{state['fast']} 低于 MA{state['slow']}；"
+         f"MA{state['slow']} {'向上' if state.get('ma_slow_up') else '向下'}；"
+         f"160 日区间位置 {state.get('position_pct'):.0f}%"),
+        f"- 证据充分性：{ev_summary}", "",
+        "## 证据充分性", "| 席位 | 结论 | 可核对事实 | 判定 |", "|---|---|---|---|",
+        *ev_rows, "",
         "## 均线状态", B._ma_block(state), "",
         "## 收益率与利差", B._yield_block(yields), "",
         "## 新闻评估",
@@ -216,16 +245,6 @@ def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
         f"## 风控闸门：{gate['gate']}",
         f"- 规则：{'；'.join(gate['reasons'])}",
         f"- 风控意见：{str(risk.get('text') or '').replace(chr(10), ' ')[:600]}", "",
-        "## 一句话",
-        f"- 技术面：MA{state['fast']} "
-        + (f"在 MA{state['slow']} 上方" if state["ma_fast"] >= state["ma_slow"]
-           else f"低于 MA{state['slow']}")
-        + "，"
-        + (f"差值 {state['spread_pct']:+.2f}%；" if state["ma_fast"] >= state["ma_slow"] else ""),
-        f"- MA{state['slow']} "
-        f"{'向上' if state.get('ma_slow_up') else '向下'}；"
-        f"160 日区间位置 {state.get('position_pct'):.0f}%。"
-        + (f"风控闸门：{gate['gate']}。" if gate['gate'] != "正常" else "风控未触发。"), "",
         "## 模型与花费（本局实测）",
         *(_cost_block(cost or {})),
     ]

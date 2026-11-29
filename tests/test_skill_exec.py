@@ -17,6 +17,13 @@ from examples.detective_panel import skill_exec
 REPO = Path(__file__).resolve().parents[1]
 
 
+def _fresh(role):
+    """用前把该角色的上下文整个清掉：缓存残留会让“首次未命中”这类断言假失败。"""
+    import shutil
+    shutil.rmtree(skill_exec.ctx_root() / role, ignore_errors=True)
+    return role
+
+
 def _run(role, cmd, **kw):
     spec = {"exec": {"cmd": cmd, "timeout_s": kw.pop("timeout_s", 30), **kw}}
     return skill_exec.run(role, "探针", spec, date="2026-11-27")
@@ -38,9 +45,14 @@ def test_secrets_never_reach_child(monkeypatch):
     assert "tok-should-not-leak" not in res["text"]
 
 
-def test_home_and_cwd_are_role_scoped():
-    code = "import os,json;print(json.dumps({'home':os.environ['HOME'],'cwd':os.getcwd(),'role':os.environ['ROLE_ID']}))"
-    res = _run("bond_technical", f"{sys.executable} -c \"{code}\"")
+def test_home_and_cwd_are_role_scoped(tmp_path):
+    # 用脚本文件而不是 python -c：内联引号经 shlex 拆分后容易产出非 JSON，测的就不是隔离了
+    script = tmp_path / "probe_env.py"
+    script.write_text("import os,json;print(json.dumps({'home':os.environ['HOME'],"
+                      "'cwd':os.getcwd(),'role':os.environ['ROLE_ID']}))", encoding="utf-8")
+    role = _fresh("bond_technical")
+    res = _run(role, f"{sys.executable} {script}")
+    assert res["ok"], res.get("reason")
     data = res["data"]
     assert data["role"] == "bond_technical"
     assert Path(data["cwd"]) == skill_exec.role_ctx("bond_technical")
@@ -66,8 +78,10 @@ def test_plain_text_output_is_kept():
 
 def test_data_roots_passed_so_probe_reads_same_db():
     """关键回归：隔离 HOME 后仍读同一份库——250 个交易日，不是 32 个。"""
+    _fresh("risk_manager")
     res = skill_exec.run("risk_manager", "债券分析",
                          {"exec": {"cmd": f"{sys.executable} {REPO}/examples/detective_panel/bond_probe.py --json",
+                                   # CI 里没有 DataHub 时探针会失败，这里由下面的 skip 处理
                                    "timeout_s": 180, "max_output_chars": 1200,
                                    "env": {"PYTHONPATH": str(REPO)}}},
                          date="2026-11-27")
@@ -97,13 +111,13 @@ def test_shared_skill_file_two_roles_two_contexts():
 def test_cache_hits_same_role_and_misses_across_roles_and_days():
     """缓存必须按角色、按日：跨角色复用就是隔离漏了；跨日复用就是拿昨天当今天。"""
     import shutil
-    role = "cache_test_role"
-    shutil.rmtree(skill_exec.role_ctx(role) / "cache", ignore_errors=True)
+    role = _fresh("cache_test_role")
+    role_b = _fresh("cache_test_role_b")
     spec = {"exec": {"cmd": "echo {\"n\": 1}", "timeout_s": 20}}
     first = skill_exec.run(role, "示例", spec, date="2026-11-27")
     second = skill_exec.run(role, "示例", spec, date="2026-11-27")
     other_day = skill_exec.run(role, "示例", spec, date="2026-11-28")
-    other_role = skill_exec.run("cache_test_role_b", "示例", spec, date="2026-11-27")
+    other_role = skill_exec.run(role_b, "示例", spec, date="2026-11-27")
     assert not first.get("cached")
     assert second.get("cached") is True
     assert not other_day.get("cached")
@@ -111,7 +125,7 @@ def test_cache_hits_same_role_and_misses_across_roles_and_days():
 
 
 def test_cache_can_be_disabled_and_failures_are_not_cached():
-    role = "cache_off_role"
+    role = _fresh("cache_off_role")
     spec = {"exec": {"cmd": "echo ok", "timeout_s": 20, "cache_ttl_s": 0}}
     assert not skill_exec.run(role, "示例", spec, date="2026-11-27").get("cached")
     bad = {"exec": {"cmd": f"{sys.executable} -c \"import sys; sys.exit(2)\"", "timeout_s": 20}}

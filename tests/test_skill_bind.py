@@ -13,8 +13,23 @@ import pytest
 from examples.detective_panel import kb_guard, skill_bind
 from examples.detective_panel import project as P
 
-SKILL_DIR = Path(__file__).resolve().parents[1].parent.parent / "skills" / "user" / "债券分析"
-SKILL_MD = SKILL_DIR / "SKILL.md"
+SKILL_MD = (Path(__file__).resolve().parents[1].parent.parent
+            / "skills" / "user" / "债券分析" / "SKILL.md")
+
+
+def _need_skill():
+    if not SKILL_MD.is_file():
+        import pytest
+        pytest.skip("工作区技能不在（CI 只 checkout 本仓库）")
+
+
+def _tmp_skill(tmp_path, monkeypatch, name="债券分析"):
+    """在测试里造一份等价技能，别依赖工作区里那份文件。"""
+    path = tmp_path / "SKILL.md"
+    path.write_text("## 预测与 Slope 入口\nslope.py 阈值 0.08/0.92，bond_strategies 入口\n\n"
+                    "## 利差预测怎么做\n利差口径表\n", encoding="utf-8")
+    monkeypatch.setenv("SKILL_ROOTS", str(tmp_path))
+    return {"name": name, "path": str(path), "sections": ["预测与 Slope 入口"], "max_chars": 400}
 
 
 def test_split_sections_and_pick():
@@ -31,9 +46,8 @@ def test_pick_respects_max_chars():
     assert len(got) <= 50
 
 
-def test_skill_block_carries_disclaimer():
-    specs = [{"name": "债券分析", "path": str(SKILL_MD),
-              "sections": ["预测与 Slope 入口"], "max_chars": 900}]
+def test_skill_block_carries_disclaimer(tmp_path, monkeypatch):
+    specs = [_tmp_skill(tmp_path, monkeypatch)]
     block = skill_bind.skill_block(specs)
     assert block.startswith(skill_bind.DISCLAIMER[:8])
     assert "【技能：债券分析】" in block
@@ -59,6 +73,8 @@ def test_bond_risk_seat_binds_bond_skill():
     cfg = json.loads(Path("config/bond_panel.json").read_text(encoding="utf-8"))
     specs = cfg["seats"]["risk_manager"]["skills"]
     assert specs and specs[0]["name"] == "债券分析"
+    assert specs[0]["sections"]                      # 配了就要求真绑到节
+    _need_skill()
     assert skill_bind.pick_sections(SKILL_MD.read_text(encoding="utf-8"),
                                    specs[0]["sections"], 1800)
 
@@ -75,7 +91,7 @@ def test_kb_accepts_multiple_dirs(tmp_path, monkeypatch):
     assert "kb_a/" in text and "kb_b/" in text      # 来源标到目录，分得清哪条来自哪
 
 
-def test_person_skills_reach_prompt(monkeypatch):
+def test_person_skills_reach_prompt(tmp_path, monkeypatch):
     """绑定要真的进提示词：风控席拿到的 knowledge 块里必须有技能摘录。"""
     from examples.detective_panel import bond_agent as BA
 
@@ -93,7 +109,7 @@ def test_person_skills_reach_prompt(monkeypatch):
     monkeypatch.setattr(BA, "_kb", fake_kb)
     monkeypatch.setattr(BA.B, "risk_prompt", lambda state, gate, mgr: "【风控】")
 
-    seat = json.loads(Path("config/bond_panel.json").read_text(encoding="utf-8"))["seats"]["risk_manager"]
+    seat = {"kb": "", "skills": [_tmp_skill(tmp_path, monkeypatch)]}
     BA.risk_review({}, {"gate": "正常", "reasons": ["MA40 在 MA160 上方"]}, "经理：多",
                    {"seats": {"risk_manager": seat}})
     assert captured["skills"], "配置里的 skills 没传到席位"

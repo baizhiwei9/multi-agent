@@ -1,9 +1,9 @@
 {
-  "_doc": "模型配置：一处配 endpoint / model / Key。**三档按任务难度分**（不是按价格分）：fast 判别归并（新闻评估、汇总）、deep 判断论证（分析师、辩论、经理终裁）、judge 裁决（风控、审计）。Key 三种填法：① 直接写 token 字段（别提交明文）；② 写 ${ENV:变量名}；③ 留空 → 自动读 LLM_TOKEN / AUDIT_LLM_TOKEN。想直接填又不碰主文件：复制 config/llm.local.example.json 为 config/llm.local.json（已 gitignore）。MULTI_AGENT_LLM_CONFIG 可指向另一个配置文件。 default.temperature 控制稳定性：同一份证据重跑结论要能复现，别用端点默认的高温采样。",
+  "_doc": "模型配置：一处配 endpoint / model / Key。**三档按任务难度分**（不是按价格分）：fast 判别归并（新闻评估、汇总）、deep 判断论证（分析师、辩论、经理终裁）、judge 裁决（风控、审计）。Key 三种填法：① 直接写 token 字段（别提交明文）；② 写 ${ENV:变量名}；③ 留空 → 自动读 LLM_TOKEN / AUDIT_LLM_TOKEN。想直接填又不碰主文件：复制 config/llm.local.example.json 为 config/llm.local.json（已 gitignore）。MULTI_AGENT_LLM_CONFIG 可指向另一个配置文件。 default.temperature 控制稳定性：同一份证据重跑结论要能复现，别用端点默认的高温采样。 端点（url）**不写进仓库**：留空由 `LLM_URL` 提供——写死端点会让「模型未配置」这条路径失效（CI 里会变成 401 Token invalid，测试与降级全部失真）。",
   "enabled": true,
   "default": {
     "backend": "http",
-    "url": "https://api.siliconflow.cn/v1",
+    "url": "",
     "model": "deepseek-ai/DeepSeek-V4.1-Flash",
     "token": "${ENV:LLM_TOKEN}",
     "timeout_s": 120,
@@ -12,44 +12,37 @@
   "profiles": {
     "chat": {
       "_doc": "通用问答：llm/chat，关键词的 llm 复核也走这里",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:LLM_TOKEN}"
     },
     "detective_fast": {
       "_doc": "快档（免费）：新闻 triage 打分、新闻归并、经理汇总并观点。判别/归并类，不需要推理。",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "THUDM/GLM-4-9B-0414",
       "token": "${ENV:LLM_TOKEN}",
       "timeout_s": 60
     },
     "detective_deep": {
       "_doc": "深档：宏观/技术分析师、辩论双方、经理终裁。要判断与论证，必须能推理。",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:LLM_TOKEN}"
     },
     "judge_pro": {
       "_doc": "裁决档：风控闸门（Risk Manager）、审计驳回理由。错一次代价大，不省。",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:LLM_TOKEN}"
     },
     "audit": {
       "_doc": "语义审计 L3：填了才会在 audit_level=llm 时烧 token",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:AUDIT_LLM_TOKEN}"
     },
     "test_plan": {
       "_doc": "测试用例生成：auditor/test_plan",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:LLM_TOKEN}"
     },
     "judge": {
       "_doc": "辩论裁决 / 关键词复核判定：只要 YES/NO",
-      "url": "https://api.siliconflow.cn/v1",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:LLM_TOKEN}"
     }

@@ -16,5 +16,9 @@
       "_doc": "测试用例/报告生成",
       "token": "sk-把真实 Key 填在这里"
     }
+  },
+  "default": {
+    "url": "https://api.siliconflow.cn/v1",
+    "token": "sk-REPLACE_ME"
   }
 }
