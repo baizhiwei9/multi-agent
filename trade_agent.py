@@ -7,7 +7,8 @@
     1. events__scan   事件侦察官：爬虫按关键词搜「这一天」的新闻 → 事件包 + 未来日历
     2. 行情           注入优先（--market-cmd / --market-json）；没注入才自己抓：
                       东财（带重试）→ 新浪（兜底）；单个指数失败只记 missing，不中断
-    3. debate__run    4 席（2 正 2 反）+ 2 位行业分析师 × N 轮，calendar 由第 1 步注入
+    3. views_then_debate  默认 4 位分析师（配置）逐个出观点 → Supervisor 汇总
+                      → Supervisor × 质询方 N 轮；--with-debaters 再加 4 位辩手
     4. report__build  出 Markdown 报告
     5. 落盘           event_scan.json / trade_result.json / trade_report.md
 

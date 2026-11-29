@@ -8,7 +8,8 @@
     正方（提"该做"）  政策与基本面 bull_policy / 资金与技术 bull_flow
     反方（提"不该做"）估值与盈利 bear_valuation / 历史与情绪反证 bear_memory
 
-    4 席（2 正 2 反）+ 2 位行业分析师 = 6 席；6 × 3 轮 = 18 条发言 + 3 次复核 = 21 次模型调用
+    默认 4 位分析师（`config/detective_panel.json` 的 `analysts` 条数），每人各出一份观点；
+    辩手库仍保留，`with_debaters=True` 时再加 4 位（只适合逐席调用，不整包提交给 debate/run）。
 
 检索在框架内：关键词进，事件出
 ------------------------------
@@ -37,7 +38,7 @@
 1. 所有席位只读同一份 `evidence`，不许自己找数——不统一证据，四个 Agent 会各编一套。
 2. 未配模型端点时不许假装跑过：发言带 `【模拟·未配模型】`，报告标"结论不作数"。
 3. 上限由 `config/limits.json` 的 `debate` 段控制（participants 6 / speeches 24 /
-   rounds 10）；6 席 × 3 轮 = 18 条，仍在 24 条硬闸内，留出复核与重试余量。
+   rounds 10）；默认 4 位分析师 × 3 轮 = 12 条，仍在 24 条硬闸内。
 
 引擎口径（别写错，否则立场恒为 None、裁决恒为 MODIFY）
    BULL → stance 看多, decision APPROVE
