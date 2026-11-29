@@ -194,9 +194,11 @@ class FlowTrace:
                 "participants / judge / context.evidence", "request"),
             *[m for k, short, _ in analyst_lanes for m in (
                 Msg("debate", k, "派行业问题",
-                    f"{short}：景气 / 订单 / 政策边际", "request"),
+                    f"{short}：景气/订单/政策边际（每轮 1 次，共 {rounds} 次）",
+                    "request", loop="round"),
                 Msg(k, "debate", "行业证据 + 倾向",
-                    "sectors.* / 成立条件与证伪", "return"))],
+                    f"每轮回一次，共 {rounds} 次（sectors.* + 证伪）",
+                    "return", loop="round"))],
             Msg("debate", "debate", "speak(round, transcript)",
                 f"每轮每席一次；共 {speeches} 次", "self"),
             Msg("debate", "supervisor", "review(round r)",
@@ -384,8 +386,10 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
         _center_text(d, (x - actor_w / 2, y_actor, x + actor_w / 2,
                          y_actor + actor_h), label, f_actor, "#ffffff")
 
-    # 消息：y 从 300 起，步长 42
-    y_start, step = 300, 42
+    # 消息：y 从 300 起；步长按条数自适应，保证最后一条（report 段）也画得下
+    y_start = 300
+    n_msg = len(trace.messages)
+    step = min(42, max(24, (y_line1 - 40 - y_start) / max(1, n_msg - 1)))
     loop_msgs = [m for m in trace.messages if m.loop]
     if loop_msgs:
         ys = [y_start + (m.seq - 1) * step for m in loop_msgs]
@@ -395,7 +399,8 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
                             radius=10, outline="#93c5fd", width=2, fill="#eff6ff")
         rounds_n = trace.meta.get("rounds") or 1
         d.text((lx2 + 8, min(ys) - 8),
-               f"loop 1..{rounds_n}（复核×{rounds_n}，回灌×{max(0, rounds_n - 1)}）",
+               f"loop 1..{rounds_n}（每席每轮 1 次；复核×{rounds_n}，"
+               f"回灌×{max(0, rounds_n - 1)}）",
                font=f_tiny, fill="#1d4ed8")
     for m in trace.messages:
         y = y_start + (m.seq - 1) * step
