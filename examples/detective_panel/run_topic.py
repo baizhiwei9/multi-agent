@@ -129,7 +129,9 @@ def main(argv=None) -> int:
     ap.add_argument("--horizon", type=int, default=7,
                     help="事件官往后看几天，默认 7")
     ap.add_argument("--today", default=None,
-                    help="事件官基准日 YYYY-MM-DD，默认今天（回放过去用）")
+                    help="基准日 YYYY-MM-DD：事件官按它推日历，新闻的「当天公布」也按它判（回放过去用）")
+    ap.add_argument("--no-same-day", dest="no_same_day", action="store_true",
+                    help="不按「必须当天公布」过滤宏观数据关键词（默认过滤：GDP/CPI/PPI/M2…）")
     ap.add_argument("--scan-all", action="store_true",
                     help="不给关键词，扫全池（只把标题清单喂进去，由模型自己找事件）")
     ap.add_argument("--no-fetch", action="store_true",
@@ -240,15 +242,18 @@ def main(argv=None) -> int:
 
     result = run(sentence, news=args.news, evidence_path=ev_path,
                  rounds=args.rounds, keywords=keywords, news_cmd=news_cmd,
-                 market_cmd=args.market_cmd)
+                 market_cmd=args.market_cmd, today=args.today,
+                 same_day=not args.no_same_day)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     path = out_dir / f"{stamp}-{_slug(sentence)}.md"
     news_stat = result.get("news") or {}
+    dropped = news_stat.get("same_day_dropped")
     hit_line = (f"未命中（{news_stat.get('reason')}）" if news_stat.get("degraded")
-                else f"命中 {news_stat.get('kept')} / 扫描 {news_stat.get('scanned')}")
+                else f"命中 {news_stat.get('kept')} / 扫描 {news_stat.get('scanned')}"
+                     + (f"（当天过滤丢弃 {dropped} 条）" if dropped else ""))
     market_note = (("命令注入 " + args.market_cmd) if args.market_cmd
                    else "未提供（纯新闻判断）")
     calendar_note = f"{cal_count} 条" if cal_count else "未提供（不凭记忆补日期）"

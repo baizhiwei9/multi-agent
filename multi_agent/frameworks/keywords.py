@@ -32,10 +32,101 @@ DEFAULT_MAX_HITS = 50
 _LEVELS = ("info", "warn", "error", "critical")
 _MODES = ("program", "llm")
 
+#: 条目发布时间字段：不同源命名不同（新浪 `published_at`、DataHub `time`、事件官 `published`）
+TIME_KEYS = ("published", "published_at", "publish_time", "datetime",
+             "time", "create_time", "date")
+#: 北京时间偏移（宏观数据发布口径按 Asia/Shanghai，不跟随宿主时区）
+_BJ_OFFSET = 8 * 3600
+_DAY_RE = re.compile(r"(\d{4})\D{1,2}(\d{1,2})\D{1,2}(\d{1,2})")
+
+
+def _ascii_bounded(word: str, low: str) -> bool:
+    """ASCII 关键词按词边界匹配：`PMI` 不该命中 `PMIxxx`，`GDP` 不该命中 `GDPR`。"""
+    i = low.find(word)
+    while i >= 0:
+        before = low[i - 1] if i > 0 else ""
+        after = low[i + len(word)] if i + len(word) < len(low) else ""
+        if not (before.isascii() and before.isalpha()) \
+                and not (after.isascii() and after.isalpha()):
+            return True
+        i = low.find(word, i + 1)
+    return False
+
+
+def find_keyword(keywords: Iterable[str], low: str) -> str:
+    """在文本里找一个命中的关键词：中文按子串，纯 ASCII 加词边界。"""
+    for k in keywords:
+        kl = (k or "").lower()
+        if not kl:
+            continue
+        if kl.isascii():
+            if _ascii_bounded(kl, low):
+                return kl
+        elif kl in low:
+            return kl
+    return ""
+
+
+def today_str(now: Optional[float] = None) -> str:
+    """北京时间的当天 `YYYY-MM-DD`。"""
+    import time as _time
+    ts = _time.time() if now is None else float(now)
+    return _time.strftime("%Y-%m-%d", _time.gmtime(ts + _BJ_OFFSET))
+
+
+def item_time(item: Dict[str, Any]) -> str:
+    """从条目里取发布时间原文（各源字段名不统一），取不到返回空串。"""
+    if not isinstance(item, dict):
+        return ""
+    for key in TIME_KEYS:
+        val = item.get(key)
+        if isinstance(val, (int, float)) and val > 0:      # 时间戳（秒）
+            import time as _time
+            return _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime(float(val) + _BJ_OFFSET))
+        text = str(val or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def published_day(published: Any) -> str:
+    """发布时间 → `YYYY-MM-DD`；认不出就返回空串（**绝不猜**）。"""
+    text = str(published or "").strip()
+    if not text:
+        return ""
+    if text.isdigit() and len(text) >= 10:                 # 秒/毫秒时间戳
+        import time as _time
+        ts = float(text[:10])
+        return _time.strftime("%Y-%m-%d", _time.gmtime(ts + _BJ_OFFSET))
+    m = _DAY_RE.search(text)
+    if not m:
+        return ""
+    try:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        import datetime as _dt
+        return _dt.date(year, month, day).isoformat()
+    except ValueError:
+        return ""
+
+
+def is_same_day(published: Any, day: str) -> Optional[bool]:
+    """发布时间是否落在 `day` 当天。
+
+    `None` 表示**无法判定**（没时间或不认格式）——调用方决定是保守丢弃还是标未验证。
+    """
+    got = published_day(published)
+    if not got or not day:
+        return None
+    return got == day
+
 
 @dataclass
 class KeywordGroup:
-    """一组关键词：命中后带什么级别、交给哪个 capability/action。"""
+    """一组关键词：命中后带什么级别、交给哪个 capability/action。
+
+    `same_day=True` 的组只有**发布时间落在扫描当天**才算命中（宏观数据类：
+    GDP/CPI/PPI/M2 这些词天天出现在复盘与旧闻里，不卡日子等于没过滤）。
+    """
 
     group: str
     keywords: List[str] = field(default_factory=list)
@@ -44,12 +135,18 @@ class KeywordGroup:
     mode: str = "program"
     description: str = ""
     regex: bool = False
+    same_day: bool = False
+    #: 上下文门槛：命中关键词后，还要求文本**至少命中一个** require（任一即可）
+    require: List[str] = field(default_factory=list)
+    #: 排除词：命中任一就整组不算（境外数据、地方分项等不属于本口径）
+    exclude: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"group": self.group, "keywords": list(self.keywords),
                 "level": self.level, "target": dict(self.target),
                 "mode": self.mode, "description": self.description,
-                "regex": self.regex}
+                "regex": self.regex, "same_day": self.same_day,
+                "require": list(self.require), "exclude": list(self.exclude)}
 
 
 class KeywordSet:
@@ -81,6 +178,9 @@ class KeywordSet:
                 mode=mode if mode in _MODES else "program",
                 description=str(item.get("description") or ""),
                 regex=bool(item.get("regex")),
+                same_day=bool(item.get("same_day")),
+                require=[str(x) for x in (item.get("require") or []) if str(x)],
+                exclude=[str(x) for x in (item.get("exclude") or []) if str(x)],
             ))
         out = cls(name or str(data.get("name") or "keywords"), groups,
                   max_hits=int(data.get("max_hits") or DEFAULT_MAX_HITS))
@@ -131,18 +231,22 @@ class KeywordSet:
             return []
         hits: List[Dict[str, Any]] = []
         for g, pat in self._pats():
+            if g.exclude and any(x.lower() in low for x in g.exclude):
+                continue
             if g.regex:
                 m = pat.search(low)
                 if not m:
                     continue
                 word = m.group(0)
             else:
-                word = next((k for k in pat if k and k in low), "")
+                word = find_keyword(pat, low)
                 if not word:
                     continue
+            if g.require and not any(x.lower() in low for x in g.require):
+                continue
             hits.append({"group": g.group, "keyword": word, "level": g.level,
                          "target": dict(g.target), "mode": g.mode,
-                         "description": g.description})
+                         "description": g.description, "same_day": g.same_day})
         return hits
 
     def scan_lines(self, lines: Iterable[str],
@@ -192,7 +296,9 @@ class KeywordSet:
     def describe(self) -> Dict[str, Any]:
         return {"name": self.name, "source": self.source, "groups": [
             {"group": g.group, "keywords": list(g.keywords), "level": g.level,
-             "mode": g.mode, "target": dict(g.target)} for g in self.groups]}
+             "mode": g.mode, "target": dict(g.target), "same_day": g.same_day,
+             "require": list(g.require), "exclude": list(g.exclude)}
+            for g in self.groups]}
 
 
 def judge_via_llm(prompt_prefix: str = "") -> Callable[[Dict[str, Any]], bool]:

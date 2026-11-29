@@ -7,7 +7,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from ..keywords import KeywordSet, judge_via_llm
+from ..keywords import (KeywordSet, is_same_day, item_time, judge_via_llm,
+                        published_day, today_str)
 from .collectors import NewsCollector
 
 
@@ -63,7 +64,10 @@ class NewsWatchFramework(NewsCollector):
                     "reason": "未注入取数函数（fetch=...）或 params.items"}
 
         judge = self.judge()
+        today = str(p.get("today") or "").strip() or today_str()
         events: List[Dict[str, Any]] = []
+        stale: List[Dict[str, Any]] = []
+        stale_count = 0
         seen = set()
         by_group: Dict[str, int] = {}
         scanned = 0
@@ -77,22 +81,38 @@ class NewsWatchFramework(NewsCollector):
             text = f"{title} {summary}".strip()
             if not text:
                 continue
+            pub_raw = item_time(item)
             hits = self.keywords.match(text)
             for h in hits:
+                # 当天组（宏观数据）：只认发布时间=扫描当天的条目。
+                # 没有发布时间也算无法证明当天 → 丢弃，但记进 stale 便于审计，
+                # 不静默吞掉（"没时间戳"和"不是今天"必须分得清）。
+                if h.get("same_day"):
+                    same = is_same_day(pub_raw, today)
+                    if same is not True:
+                        stale_count += 1
+                        if len(stale) < 10:
+                            stale.append({
+                                "title": title[:60], "published": pub_raw,
+                                "group": h["group"], "keyword": h["keyword"],
+                                "why": ("无发布时间，无法证明是当天公布"
+                                        if same is None else
+                                        f"发布于 {published_day(pub_raw)}，不是 {today}")})
+                        continue
                 if h["mode"] == "llm" and judge is not None:
                     try:
                         if not bool(judge({**h, "line": text})):
                             continue
                     except Exception:  # noqa: BLE001 - 判定失败按程序命中
                         pass
-                eid = self.event_id(title, str(item.get("published") or ""))
+                eid = self.event_id(title, pub_raw or str(item.get("published") or ""))
                 if (eid, h["group"]) in seen:
                     continue
                 seen.add((eid, h["group"]))
                 by_group[h["group"]] = by_group.get(h["group"], 0) + 1
                 events.append({
                     "event_id": eid, "title": title,
-                    "published": item.get("published"),
+                    "published": item.get("published") or pub_raw,
                     "source": item.get("source") or item.get("site"),
                     "url": item.get("url"), "summary": item.get("summary"),
                     "impact": None,           # 采集官不判方向
@@ -104,5 +124,6 @@ class NewsWatchFramework(NewsCollector):
         kept = self.cap_events(events)
         return {"events": kept, "scanned": scanned, "matched": len(events),
                 "by_group": by_group, "truncated": len(events) - len(kept),
+                "same_day_dropped": stale_count, "today": today, "stale": stale,
                 "collector": self.name, "degraded": False, "reason": "",
                 "source": self.source, "keyword_set": self.keywords.name}

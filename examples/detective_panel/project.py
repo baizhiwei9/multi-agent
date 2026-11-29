@@ -56,6 +56,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from multi_agent.frameworks.events.scout import EventScout
+from multi_agent.frameworks.keywords import (KeywordSet, is_same_day, item_time,
+                                             published_day, today_str)
 from multi_agent.integrations import llm as llm_layer
 from multi_agent.integrations.supervisor import ledger as supervisor_ledger
 from multi_agent.integrations.supervisor import pack as supervisor_pack
@@ -724,6 +726,8 @@ def audit_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -
 # ───────────────────────────────────────────── 5. 检索（框架内）
 ITEM_TEXT_KEYS = ("summary", "text", "content", "digest")
 ITEM_TIME_KEYS = ("published", "published_at", "publish_time", "datetime", "time")
+#: 仓库根：`config/keywords/news.json` 在这里（examples/detective_panel → 上两级）
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def split_keywords(value: Any) -> List[str]:
@@ -919,13 +923,77 @@ class NewsSearcher:
             kept.append(item)
         return kept[: (limit or self.limit)]
 
+    # -- 「必须当天公布」：从 news.json 读 same_day 组（同一套匹配规则） --------
+    def _same_day_spec(self, params: Dict[str, Any]) -> Tuple[Optional[KeywordSet], str, str]:
+        """返回 (关键词表, 当天, 配置来源)。
+
+        用 `KeywordSet` 而不是裸词表：`require` / `exclude` / ASCII 词边界都与框架层
+        一致，panel-news 与 `NewsWatchFramework` 不会各判一套。
+        `params.same_day=False` 显式关掉；配置读不到就返回 None（少一道闸，但记下
+        `same_day_config` 让调用方看得见，不假装过滤过）。
+        """
+        if params.get("same_day") is False:
+            return None, "", "disabled（params.same_day=false）"
+        path = str(params.get("keyword_config")
+                   or os.environ.get("NEWS_KEYWORD_CONFIG")
+                   or (_REPO_ROOT / "config" / "keywords" / "news.json"))
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return None, "", f"{path}（读不了：{type(exc).__name__}）"
+        kwset = KeywordSet.from_dict(data, name="news")
+        if not any(g.same_day for g in kwset.groups):
+            return None, "", f"{path}（没有 same_day 组）"
+        day = str(params.get("today") or "").strip() or today_str()
+        return kwset, day, path
+
+    def _filter_grouped(self, items: List[Dict[str, Any]],
+                        keywords: List[str], kwset: Optional[KeywordSet], day: str,
+                        stale: List[Dict[str, Any]],
+                        limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """用户词命中即留；**只**命中「必须当天」组时，发布时间必须是当天。
+
+        `require` / `exclude` 由 `KeywordSet.match` 统一判，与框架层同口径。
+        无发布时间的条目算"无法证明是当天"→ 丢，但记进 `stale` 供审计
+        （"没有时间"与"不是今天"必须分得清，不静默吞）。
+        """
+        kept: List[Dict[str, Any]] = []
+        seen = set()
+        for item in items:
+            text = f"{item.get('title') or ''} {_item_text(item)}"
+            if not any(k in text for k in keywords):
+                hits = [h for h in (kwset.match(text) if kwset is not None else [])
+                        if h.get("same_day")]
+                if not hits:
+                    continue
+                ts = item_time(item)
+                same = is_same_day(ts, day)
+                if same is not True:
+                    stale.append({
+                        "title": str(item.get("title") or "")[:60],
+                        "published": ts,
+                        "group": hits[0]["group"], "keyword": hits[0]["keyword"],
+                        "why": ("无发布时间，无法证明是当天公布" if same is None
+                                else f"发布于 {published_day(ts)}，不是 {day}")})
+                    continue
+            key = str(item.get("title") or "")[:60]
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            kept.append(item)
+        return kept[: (limit or self.limit)]
+
     def collect(self, params: Dict[str, Any]) -> Dict[str, Any]:
         keywords = expand_keywords(split_keywords(params.get("keywords")))
         # 无关键词扫全池：用户不知道自己该给什么词时用（PANEL_SCAN_ALL=1 或 params.scan_all）
         scan_all = bool(params.get("scan_all")) or os.environ.get("PANEL_SCAN_ALL") == "1"
-        if not keywords and not scan_all:
+        # 宏观数据类词（news.json 的 same_day 组）默认并入监控：只认当天发布
+        same_kwset, day, same_cfg = self._same_day_spec(params)
+        if not keywords and not scan_all and not same_kwset:
             return {"events": [], "degraded": True, "collector": "panel-news",
-                    "reason": "未给关键词（keywords）", "keywords": []}
+                    "reason": "未给关键词（keywords），且没有可用的 same_day 词表",
+                    "keywords": []}
 
         items: List[Dict[str, Any]] = []
         source = ""
@@ -963,16 +1031,24 @@ class NewsSearcher:
 
         # 来自 search/* 能力的结果已由检索服务做语义匹配，不再按关键词包含二次削减
         trust = self.trust_search and source.startswith("hub:")
-        kept = self._filter(items, [] if (trust or scan_all) else keywords,
-                            limit=80 if scan_all else None)
+        stale: List[Dict[str, Any]] = []
+        if trust or scan_all:
+            kept = self._filter(items, [], limit=80 if scan_all else None)
+            filter_note = ("scan_all（无关键词，全池标题清单）" if scan_all
+                           else "trusted（检索服务已语义匹配，不再按包含二次削减）")
+        else:
+            kept = self._filter_grouped(items, keywords, same_kwset, day, stale)
+            filter_note = "keyword+same_day（本地包含匹配；宏观数据只认当天发布）"
         digest = news_digest(kept, max(self.limit, 80) if scan_all else self.limit,
                              titles_only=scan_all)
         return {"events": kept, "scanned": len(items), "kept": len(kept),
                 "collector": "panel-news", "source": source,
                 "keywords": keywords, "degraded": not kept,
-                "filter": ("scan_all（无关键词，全池标题清单）" if scan_all else
-                           "trusted（检索服务已语义匹配，不再按包含二次削减）" if trust
-                           else "keyword（本地包含匹配）"),
+                "same_day_dropped": len(stale),
+                "same_day_keywords": (sum(len(g.keywords) for g in same_kwset.groups
+                                          if g.same_day) if same_kwset else 0),
+                "same_day_config": same_cfg, "today": day, "stale": stale[:10],
+                "filter": filter_note,
                 "reason": "" if kept else "有回包，但没有命中关键词的条目",
                 "digest": digest}
 
