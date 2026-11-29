@@ -132,7 +132,8 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
         keywords: str = "", search_mcp: Optional[str] = None,
         search_via: str = "search", search_action: str = "search",
         news_cmd: Optional[str] = None,
-        market_cmd: Optional[str] = None) -> Dict[str, Any]:
+        market_cmd: Optional[str] = None,
+        today: Optional[str] = None, same_day: bool = True) -> Dict[str, Any]:
     text = news
     # 无关键词扫全池：run_topic --scan-all 会设 PANEL_SCAN_ALL=1（给不出关键词时用）
     scan_all = os.environ.get("PANEL_SCAN_ALL") == "1"
@@ -179,7 +180,8 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
             task = worker.client.submit(
                 NEWS_CAP, NEWS_ACTION,
                 {"keywords": keywords, "limit": 80 if scan_all else 12,
-                 "via": search_via, "cmd": news_cmd or "", "scan_all": scan_all},
+                 "via": search_via, "cmd": news_cmd or "", "scan_all": scan_all,
+                 "today": today or "", "same_day": same_day},
                 wait=True, timeout_s=240)
             payload = (task or {}).get("result") if isinstance(task, dict) else None
             if isinstance(task, dict) and task.get("state") == "succeeded" \
@@ -192,7 +194,11 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
                     news_info = {"source": payload.get("source"),
                                  "keywords": payload.get("keywords"),
                                  "scanned": payload.get("scanned"),
-                                 "kept": payload.get("kept")}
+                                 "kept": payload.get("kept"),
+                                 "same_day_dropped": payload.get("same_day_dropped"),
+                                 "same_day_keywords": payload.get("same_day_keywords"),
+                                 "today": payload.get("today"),
+                                 "stale": payload.get("stale")}
                     evidence = _merge_news(evidence, text, payload.get("digest") or "",
                                            news_info)
                     print(f"检索命中 {payload.get('kept')} 条"
@@ -256,6 +262,10 @@ def main(argv=None) -> int:
                     help="行情命令：stdout 回 {\"market\": {...}} 或 market 字典"
                          "（行情由你的 agent/命令出，不经新闻）")
     ap.add_argument("--rounds", type=int, default=3, help="轮数，默认 3")
+    ap.add_argument("--today", default=None,
+                    help="判定「当天公布」的基准日 YYYY-MM-DD，默认今天（回放过去用）")
+    ap.add_argument("--no-same-day", dest="no_same_day", action="store_true",
+                    help="不按「必须当天公布」过滤宏观数据（默认过滤）")
     ap.add_argument("--models", action="append", default=[],
                     help="覆盖档位，形如 bear_memory=judge_pro，可重复")
     args = ap.parse_args(argv)
@@ -269,7 +279,7 @@ def main(argv=None) -> int:
     out = run(args.topic, args.news, args.news_file, args.evidence,
               args.rounds, models or None, args.keywords, args.search_mcp,
               args.search_via, args.search_action, args.news_cmd,
-              args.market_cmd)
+              args.market_cmd, today=args.today, same_day=not args.no_same_day)
 
     p, s = out["panel"], out["stats"]
     print("=" * 60)
