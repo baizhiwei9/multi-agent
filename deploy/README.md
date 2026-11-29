@@ -257,6 +257,20 @@ stdout：
 要加“每个角色自己的记忆”，键必须是 `(agent_id, capability)`，不能按 agent 一把钥匙——
 否则同一个 Agent 换角色就会读到别人的记忆。
 
+### 9.2 知识库访问锁与目录边界
+
+`examples/detective_panel/kb_guard.py` 给知识库加了三道保护：
+
+| 保护 | 做法 | 防什么 |
+|---|---|---|
+| 角色锁 | 每个 capability 一把 `RLock` | 同一角色并发检索交错读；不同角色不互相阻塞 |
+| 目录边界 | 先 `resolve()` 再判是否在允许根内（默认仓库根，`KB_ROOTS` 可加） | `../` 越界、指向根外的符号链接、误配到别人的目录 |
+| 读锁 | 读文件加 `fcntl.LOCK_SH` | 外部程序正在写时读到半截内容 |
+
+- 被拒绝时不静默：提示词里写“你的知识库：未注入（原因）；不要假装读过它”
+- 确需把知识库放在仓库外：`KB_ROOTS=/data/kb:/srv/kb`（`os.pathsep` 分隔）
+- 失败只影响该角色这一轮的注入，不中断辩论
+
 ## 10. 产物与出图
 
 - `trade_agent.py` 产出 `trade_report.md`（Markdown）、`flow.jpg`（消息流程图）、`flow_trace.json`（机器可读）

@@ -64,6 +64,7 @@ from multi_agent.projects.reporter import MarkdownReporter, Reporter
 
 from examples.detective_panel.panel_config import (analyst_specs, kb_cfg, kb_dir,
                                                    load_config)
+from examples.detective_panel import kb_guard
 
 # ───────────────────────────────────────────── 1. 四个席位（两正两反）
 DETECTIVES: List[Dict[str, Any]] = [
@@ -309,11 +310,6 @@ _KB_CJK_RE = re.compile(r"[\u4e00-\u9fa5]{2,}")
 _KB_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]{1,}")
 
 
-def _kb_base(raw: str) -> Path:
-    base = Path(raw)
-    return base if base.is_absolute() else Path(__file__).resolve().parents[2] / raw
-
-
 def _kb_chunks(base: Path, chunk_chars: int) -> List[Dict[str, Any]]:
     """把目录里的 .md/.txt 切成小块，每块带来源（文件名#段号）。"""
     chunks: List[Dict[str, Any]] = []
@@ -323,8 +319,8 @@ def _kb_chunks(base: Path, chunk_chars: int) -> List[Dict[str, Any]]:
                    if x.is_file() and x.suffix.lower() in {".md", ".markdown", ".txt"})
     for f in files:
         try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text = kb_guard.read_text(f)      # 共享读锁：别人正在写也不会读到半截
+        except kb_guard.GuardError:
             continue
         paras = [x.strip() for x in re.split(r"\n\s*\n", text) if x.strip()]
         buf, idx = "", 1
@@ -408,26 +404,31 @@ def _kb_retrieve(person: Dict[str, Any], params: Dict[str, Any]) -> str:
     query = " ".join([str(params.get("topic") or ""),
                       str(person.get("focus") or ""),
                       *[str(it.get("title") or "") for it in assigned[:8]]]).strip()
-    base = _kb_base(raw)
+    try:
+        base = kb_guard.resolve_dir(raw)     # 越界/符号链接/不存在都在这里挡住
+    except kb_guard.GuardError as exc:
+        # 不注入、但要说清原因：比“静默少一段”更容易排查，也防止模型假装读过
+        return f"你的知识库：未注入（{exc}）；不要假装读过它。"
     hits: List[Dict[str, Any]] = []
     how = "local"
     degraded = ""
-    if rag["cmd"]:
-        try:
-            hits = _kb_external(rag["cmd"], {"role": role, "dir": str(base), "query": query,
-                                             "top_k": top_k, "max_chars": max_chars})
-            how = "rag-cmd"
-        except Exception as exc:  # noqa: BLE001 - RAG 不可用就本地兜底
-            degraded = f"外部 RAG 不可用，已退回本地检索（{type(exc).__name__}: {exc}）"
-            hits = []
-    if not hits:
-        chunks = _kb_chunks(base, chunk_chars)
-        hits = _kb_rank(chunks, query, top_k)
-        how = "local" if not rag["cmd"] else "local-fallback"
-        if not hits and len(chunks) <= 5:
-            # 小目录（多是岗位纪律）无关键词命中时取前 2 块，避免「配了但从不生效」
-            hits = [{**ch, "score": 0} for ch in chunks[:2]]
-            how += "（无关键词命中，取目录前 2 块）"
+    with kb_guard.locked(role):              # 同一角色串行，不同角色互不阻塞
+        if rag["cmd"]:
+            try:
+                hits = _kb_external(rag["cmd"], {"role": role, "dir": str(base), "query": query,
+                                                 "top_k": top_k, "max_chars": max_chars})
+                how = "rag-cmd"
+            except Exception as exc:  # noqa: BLE001 - RAG 不可用就本地兜底
+                degraded = f"外部 RAG 不可用，已退回本地检索（{type(exc).__name__}: {exc}）"
+                hits = []
+        if not hits:
+            chunks = _kb_chunks(base, chunk_chars)
+            hits = _kb_rank(chunks, query, top_k)
+            how = "local" if not rag["cmd"] else "local-fallback"
+            if not hits and len(chunks) <= 5:
+                # 小目录（多是岗位纪律）无关键词命中时取前 2 块，避免「配了但从不生效」
+                hits = [{**ch, "score": 0} for ch in chunks[:2]]
+                how += "（无关键词命中，取目录前 2 块）"
     if not hits:
         return ""
     lines = [f"你的知识库（{raw}，检索：{how}，命中 {len(hits)} 块）："]
