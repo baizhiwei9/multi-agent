@@ -60,6 +60,8 @@ from multi_agent.integrations.supervisor import pack as supervisor_pack
 from multi_agent.projects import REGISTRY, Project, RoleSpec
 from multi_agent.projects.reporter import MarkdownReporter, Reporter
 
+from examples.detective_panel.panel_config import analyst_specs, load_config
+
 # ───────────────────────────────────────────── 1. 四个席位（两正两反）
 DETECTIVES: List[Dict[str, Any]] = [
     {
@@ -102,27 +104,25 @@ DETECTIVES: List[Dict[str, Any]] = [
                       "成交额放大是否可持续",
                       "期权 PCR / 偏斜是否已转向乐观（乐观即拥挤）"],
     },
-    {
-        "capability": "analyst_electronics", "action": "brief", "name": "分析师·电子",
-        "profile": "detective_fast", "side": "ANALYST",
-        "focus": "电子/半导体行业分析师：景气、订单与库存、价格与产能、政策与出口管制；"
-                 "与 Supervisor 注册在同一 worker（同一 agent 进程）",
-        "checklist": ["电子板块近 20 日相对上证/沪深300 的强弱（sectors 字段）",
-                      "半导体/AI 链的订单、稼动率与库存周期，证据里有没有体现",
-                      "出口管制/国产替代/关税对供需的边际影响",
-                      "当前估值位置与盈利预期，哪个更可能先动"],
-    },
-    {
-        "capability": "analyst_pharma", "action": "brief", "name": "分析师·医药",
-        "profile": "detective_fast", "side": "ANALYST",
-        "focus": "医药行业分析师：集采/医保谈判、创新药出海、估值与机构仓位；"
-                 "与 Supervisor 注册在同一 worker（同一 agent 进程）",
-        "checklist": ["医药板块近 20 日相对强弱与量能（sectors 字段）",
-                      "集采/医保谈判/创新药出海的边际变化",
-                      "板块估值分位与机构仓位线索（证据有什么写什么）",
-                      "防御属性：大盘下跌时相对抗跌是否成立"],
-    },
 ]
+
+
+def _analyst_seat(spec: Dict[str, str]) -> Dict[str, Any]:
+    """配置里的一条 → 一个分析师席位（capability 就是配置里的 id）。"""
+    sector = spec.get("sector") or spec.get("name") or spec["id"]
+    return {"capability": spec["id"], "action": "brief",
+            "name": f"分析师·{spec.get('name') or spec['id']}",
+            "profile": "detective_fast", "side": "ANALYST",
+            "focus": f"{sector}行业分析师：景气、订单与库存、价格与产能、政策边际与估值位置；"
+                     "与 Supervisor 注册在同一 worker（同一 agent 进程）",
+            "checklist": [f"{sector}板块近 20 日相对上证/沪深300 的强弱（sectors 字段）",
+                          "订单/稼动率/库存周期有什么边际变化",
+                          "政策、出口管制、集采等对供需的边际影响",
+                          "当前估值位置与盈利预期，哪个更可能先动"]}
+
+
+#: 分析师席位按配置生成：analysts 有几条就有几个 Worker（插在辩手中间）
+DETECTIVES[2:2] = [_analyst_seat(spec) for spec in analyst_specs()]
 
 #: Supervisor（经理/终审）：每轮复核 + 最后收口；profile 仍叫 judge_pro（模型档位）
 JUDGE: Dict[str, Any] = {
@@ -731,6 +731,21 @@ class DetectivePanelReporter(MarkdownReporter):
             cut = digest if len(digest) <= 1600 else digest[:1600] + " …"
             sections.insert(2, ("当日事件摘要（事件官）", [cut]))
 
+        # 多场 debate：每场一行结论，再交给经理汇总
+        debates = panel.get("debates") or []
+        if len(debates) > 1:
+            lines = []
+            for item in debates:
+                head = str(item.get("judge") or "").replace("\n", " ").strip()
+                lines.append(
+                    f"- **{item.get('name')}**｜{item.get('seats')}｜"
+                    f"{item.get('rounds')} 轮 / {item.get('speeches')} 条发言｜"
+                    f"decision={item.get('decision')}"
+                    + (f"｜{head[:120]}" if head else ""))
+            at = next((i for i, sec in enumerate(sections)
+                       if str(sec[0]).startswith("各席发言")), len(sections))
+            sections.insert(at, (f"各场 debate（共 {len(debates)} 场）", lines))
+
         # 消息流程图：Reporter 也拿到 flow trace，报告里列出“谁交给了谁”
         flow = context.get("flow") or {}
         rows = flow.get("rows") or []
@@ -758,8 +773,8 @@ class DetectivePanelReporter(MarkdownReporter):
 # ───────────────────────────────────────────── 7. 项目（继承 Project）
 class DetectivePanelProject(Project):
     name = "detective-panel"
-    title = "正反辩论裁决"
-    description = "框架内检索 → 两正两反四席 + 2 位行业分析师 → 默认 3 轮 → 每轮复核 → 报告"
+    title = "多席评议裁决"
+    description = "框架内检索 → 分析师（数量由配置定）各与 Debate 对话 → 经理（Supervisor）汇总 → 报告"
     audit_project: Optional[str] = None
     default_params = {"topic": "（未给议题）"}
 

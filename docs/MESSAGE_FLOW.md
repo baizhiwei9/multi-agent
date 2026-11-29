@@ -25,7 +25,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | 角色 | capability | 本 panel | 职责 |
 |---|---|---|---|
 | **Coordinator** | `coordinator`（由 Trade Agent 承担） | 已启用 | 接活、拆步骤、往下派；不干活 |
-| **Developer / Worker** | EventScout / 分析师（默认 2 席；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、评议、行情 |
+| **Developer / Worker** | EventScout / 分析师（人数见 `config/detective_panel.json`；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、评议、行情 |
 | **Supervisor（经理/终审）** | `supervisor` / `verdict` | 已启用 | 每轮复核 + 最后签发；**不是** pack |
 | **Handoff（送审/台账）** | `handoff` / `pack, ledger` | 已启用 | 把事件+行情压成送审件、记台账 |
 | Debate | `debate` / `run` | 已启用 | 6 席 × N 轮；把 Supervisor 复核回灌下一轮 |
@@ -35,7 +35,24 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 - 改名对照：`judge` → `supervisor`；`supervisor`（pack/ledger）→ `handoff`。
 - MCP 工具：`supervisor__verdict`、`handoff__pack`、`handoff__ledger`。
 
-## 3. 默认轮数与“和 Supervisor 讨论”
+## 2.5 配置（改 JSON，不改代码）
+
+`config/detective_panel.json`：
+
+- `analysts`：**分析师人数 = 这个列表的条数**，每条给 `id` / `name` / `sector` / `etf`；
+  加一条就多一个 Worker（会自动注册能力 `analyst_*__brief`，行业证据也按 `etf` 去抓）。
+- `debates`：`per_seat`（每位分析师一场 debate）｜整数 N（分 N 场，席位轮流分组）｜
+  `sessions` 显式清单 `[{"name": "...", "seats": ["capability", ...]}]`。
+- `rounds`：每场轮数；`judge_every_round`：true 时每场每轮让 Supervisor 复核（默认只在最后汇总一次）。
+- 优先级：命令行 `--config` > 环境变量 `PANEL_CONFIG` > 上面这个文件。
+
+## 3. 轮数、汇报与出报告的先后
+
+**讨论 → 经理汇总 → 报告**，这三步是硬顺序：`trade_agent` 跑完所有 debate 场次后，
+必须调一次 `supervisor__verdict`（把各场 transcript 合并成一份汇总稿）拿到经理裁决，
+才允许进 `report/build`；图里第 40–42 条消息就是“提交经理汇总 → 汇总（经理）→ 经理汇总裁决”。
+
+
 
 - **默认 3 轮**（`trade_agent.py` 与 `panel_params` 都是 3；`limits.debate.max_rounds=10` 只是上限）。
 - **默认席位只有分析师**（电子/医药）：每个人只跟 Debate 对话，不带正/反方帽子；要正反对辩加 `--with-debaters`。

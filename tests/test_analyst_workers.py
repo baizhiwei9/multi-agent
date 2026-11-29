@@ -99,3 +99,63 @@ def test_report_contains_message_flow():
                                  "rounds": 3, "image": "flow.jpg"}})
     assert "消息流程图" in md and "× 3 轮" in md
     assert "Hub → Reporter" in md and "flow_trace.json" in md
+
+
+def test_plan_debates_modes():
+    """几场 debate 由配置决定：per_seat / 整数 N / 显式 sessions，都不用改代码。"""
+    seats = list(T.ANALYST_SEATS)
+    per = T.plan_debates({"debates": "per_seat"}, seats)
+    assert [s["name"] for s in per] == ["Debate·电子", "Debate·医药"]
+    assert all(len(s["seats"]) == 1 for s in per)
+
+    one = T.plan_debates({"debates": 1}, seats)
+    assert len(one) == 1 and len(one[0]["seats"]) == 2
+
+    two = T.plan_debates({"debates": 2}, seats)
+    assert len(two) == 2 and sum(len(s["seats"]) for s in two) == 2
+
+    fixed = T.plan_debates({"sessions": [{"name": "电子场", "seats": ["analyst_electronics"]}]},
+                           seats)
+    assert len(fixed) == 1 and fixed[0]["name"] == "电子场"
+
+
+def test_flow_multi_debate_and_manager_summary():
+    """两场 debate 各画一条泳道；讨论完有向经理（Supervisor）汇报再出报告的链路。"""
+    from multi_agent.observability.flow import FlowTrace
+
+    seats = ["分析师·电子", "分析师·医药"]
+    transcript = [{"round": r, "speaker": name, "stance": "BULL", "text": "x" * 30,
+                   "debate": f"Debate·{name.split('·')[-1]}"}
+                  for name in seats for r in (1, 2, 3)]
+    debate = {"rounds": 3, "participants": seats, "transcript": transcript,
+              "decision": "MODIFY", "judge": {"text": "裁决：NEUTRAL"},
+              "debates": [
+                  {"name": "Debate·电子", "seats": ["分析师·电子"], "rounds": 3,
+                   "speeches": 3, "decision": "APPROVE", "judge": "裁决：BULL"},
+                  {"name": "Debate·医药", "seats": ["分析师·医药"], "rounds": 3,
+                   "speeches": 3, "decision": "MODIFY", "judge": "裁决：NEUTRAL"}]}
+    trace = FlowTrace.from_bundle({"date": "2026-11-27", "meta": {}}, {}, debate, topic="t")
+
+    debates = [a for a in trace.actors if a[0].startswith("debate")]
+    assert len(debates) == 2
+    for d_id, _ in debates:
+        assert any(m.src == d_id and m.label.startswith("派题") for m in trace.messages)
+    # 讨论完 → 经理汇总 → 报告
+    assert any(m.dst == "supervisor" and "汇总" in m.label for m in trace.messages)
+    assert any(m.src == "supervisor" and "经理" in m.label for m in trace.messages)
+    assert any(m.dst == "report" for m in trace.messages)
+
+
+def test_analyst_count_comes_from_config():
+    """分析师人数 = 配置里 analysts 的条数：加到 3 位不用改任何代码。"""
+    from examples.detective_panel import panel_config as PC
+
+    cfg = {"analysts": [
+        {"id": "analyst_electronics", "name": "电子", "sector": "电子", "etf": "sz159995"},
+        {"id": "analyst_pharma", "name": "医药", "sector": "医药", "etf": "sh512010"},
+        {"id": "analyst_defense", "name": "军工", "sector": "军工", "etf": "sh512660"}]}
+    specs = PC.analyst_specs(cfg)
+    assert [s["id"] for s in specs] == ["analyst_electronics", "analyst_pharma",
+                                        "analyst_defense"]
+    assert len(PC.sector_etfs(cfg)) == 3
+    assert sum(1 for cap in [s["id"] for s in specs]) == 3

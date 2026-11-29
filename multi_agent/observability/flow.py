@@ -75,6 +75,8 @@ _FIXED_COLORS = {
     "supervisor": "#a16207", "report": "#047857",
 }
 _SEAT_COLORS = ["#7c3aed", "#0891b2", "#db2777", "#4d7c0f", "#4338ca", "#c2410c"]
+#: 多场 debate 各自一种红/橙，和席位颜色不撞
+_DEBATE_COLORS = ["#b91c1c", "#c2410c", "#9f1239", "#7c2d12"]
 
 #: 颜色
 C_BG = "#ffffff"
@@ -178,13 +180,45 @@ class FlowTrace:
             short, role = _seat_parts(full)
             seat_lanes.append((f"seat{i + 1}", short, f"{short}\n({role})"))
 
+        seat_of = {full: lane for full, (lane, _, _) in zip(names, seat_lanes)}
+        short_of = {full: short for full, (_, short, _) in zip(names, seat_lanes)}
+
+        # 场次：配置里几场 debate 就画几条评议器泳道（没配就一场）
+        raw_sessions = debate.get("debates") or []
+        sessions: List[Dict[str, Any]] = []
+        for i, item in enumerate(raw_sessions):
+            mem = [str(x) for x in (item.get("seats") or []) if str(x) in seat_of]
+            if mem:
+                sessions.append({
+                    "name": str(item.get("name") or f"Debate#{i + 1}"),
+                    "seats": mem,
+                    "rounds": int(item.get("rounds") or rounds or 1),
+                    "speeches": item.get("speeches"),
+                    "decision": item.get("decision"),
+                    "judge": str(item.get("judge") or ""),
+                })
+        if not sessions:
+            sessions = [{"name": "Debate", "seats": list(names),
+                         "rounds": int(rounds or 1), "speeches": speeches,
+                         "decision": decision, "judge": judge}]
+        judge_every = bool(debate.get("judge_every_round"))
+
+        debate_lanes: List[Tuple[str, str]] = []
+        for i, sess in enumerate(sessions):
+            single = len(sessions) == 1
+            lane = "debate" if single else f"debate{i + 1}"
+            tail = sess["name"].split("·")[-1]
+            label = "Debate\n(评议器)" if single else f"Debate{i + 1}\n({tail})"
+            sess["lane"] = lane
+            debate_lanes.append((lane, label))
+
         actors = [
             ("trade", "Trade Agent\n/ Coordinator"),
             ("hub", "Hub\n(8787)"),
             ("events", "EventScout\n(事件官)"),
             ("sources", "数据源\n(6 源)"),
             ("handoff", "Handoff\n(送审/台账)"),
-            ("debate", "Debate\n(评议器)"),
+            *debate_lanes,
             *[(k, lab) for k, _, lab in seat_lanes],
             ("supervisor", "Supervisor\n(经理/终审)"),
             ("report", "Reporter\n(报告)"),
@@ -223,42 +257,64 @@ class FlowTrace:
         for t in (debate.get("transcript") or []):
             by_seat.setdefault((int(t.get("round") or 1), str(t.get("speaker") or "")), t)
 
-        msgs += [
-            Msg("trade", "hub", "submit debate/run",
-                f"{n_people} 席 × {rounds} 轮（每席每轮 1 次）；calendar={n_cal}",
-                "request"),
-            Msg("hub", "debate", "派发 panel",
-                "participants / judge / context.evidence", "request"),
-        ]
-        # 每一轮都完整画：Debate 逐席派题 → 逐席回言 → Supervisor 复核 → 回灌下一轮
-        for r in range(1, rounds + 1):
-            tag = f"R{r}"
-            for full, (k, short, _) in zip(names, seat_lanes):
-                item = by_seat.get((r, full)) or {}
-                txt = str(item.get("text") or "")
-                stance = item.get("stance") or "—"
-                msgs += [
-                    Msg("debate", k, f"派题 {tag}",
-                        f"{short}：景气/订单/政策边际（第 {r}/{rounds} 轮）",
-                        "request", loop=tag),
-                    Msg(k, "debate", f"发言 {tag}",
-                        f"{len(txt)} 字；立场 {stance}（第 {r}/{rounds} 轮）",
-                        "return", loop=tag),
-                ]
+        loop_caps: Dict[str, str] = {}
+        multi = len(sessions) > 1
+        for i, sess in enumerate(sessions, 1):
+            lane = sess["lane"]
+            rds = int(sess["rounds"] or 1)
+            n_s = len(sess["seats"])
             msgs += [
-                Msg("debate", "supervisor", f"复核 {tag}",
-                    f"{n_people} 席发完 → 第 {r}/{rounds} 轮复核",
-                    "request", loop=tag),
-                Msg("supervisor", "debate", f"裁决 {tag}",
-                    ("verdict + critique" if r < rounds else "最终签发 verdict")
-                    + (f"（回灌第 {r + 1} 轮）" if r < rounds else ""),
-                    "return", loop=tag),
+                Msg("trade", "hub", "submit debate/run",
+                    (f"{sess['name']}｜{n_s} 席 × {rds} 轮" if multi
+                     else f"{n_s} 席 × {rds} 轮（每席每轮 1 次）；calendar={n_cal}"),
+                    "request"),
+                Msg("hub", lane, "派发 panel",
+                    "participants / judge / context.evidence", "request"),
             ]
+            # 每一轮都完整画：Debate 逐席派题 → 逐席回言（可多场并排）
+            for r in range(1, rds + 1):
+                tag = f"S{i}R{r}" if multi else f"R{r}"
+                loop_caps[tag] = (f"第 {r} 轮｜{sess['name']}" if multi
+                                  else f"第 {r} 轮")
+                for full in sess["seats"]:
+                    k = seat_of[full]
+                    short = short_of[full]
+                    item = by_seat.get((r, full)) or {}
+                    txt = str(item.get("text") or "")
+                    stance = item.get("stance") or "—"
+                    msgs += [
+                        Msg(lane, k, f"派题 {tag[-2:]}",
+                            f"{short}：景气/订单/政策边际（第 {r}/{rds} 轮）",
+                            "request", loop=tag),
+                        Msg(k, lane, f"发言 {tag[-2:]}",
+                            f"{len(txt)} 字；立场 {stance}（第 {r}/{rds} 轮）",
+                            "return", loop=tag),
+                    ]
+                if judge_every:
+                    msgs += [
+                        Msg(lane, "supervisor", f"复核 {tag[-2:]}",
+                            f"{n_s} 席发完 → 第 {r}/{rds} 轮复核",
+                            "request", loop=tag),
+                        Msg("supervisor", lane, f"裁决 {tag[-2:]}",
+                            "verdict + critique" if r < rds else "签发 verdict",
+                            "return", loop=tag),
+                    ]
+            msgs += [
+                Msg(lane, "hub", "panel result",
+                    f"{sess.get('speeches') or 0} 条发言；decision={sess.get('decision')}",
+                    "return"),
+                Msg("hub", "trade", "debate result",
+                    "transcript + 决策", "return"),
+            ]
+
+        # 讨论完 → 向经理（Supervisor）汇报 → 经理汇总 → 再出报告
         msgs += [
-            Msg("debate", "hub", "panel result",
-                f"{speeches} 条发言；decision={decision}", "return"),
-            Msg("hub", "trade", "debate result",
-                "transcript + judge + 预算", "return"),
+            Msg("trade", "hub", "提交经理汇总",
+                f"{len(sessions)} 场 debate 的发言合并", "request"),
+            Msg("hub", "supervisor", "汇总（经理）",
+                f"合并 {len(sessions)} 场 × 各席位 → 一份汇报", "request"),
+            Msg("supervisor", "trade", "经理汇总裁决",
+                f"decision={decision}；{speeches} 条发言", "return"),
             Msg("trade", "hub", "submit report/build",
                 f"topic + panel + flow trace（{len(msgs) + 4} 条消息）", "request"),
             Msg("hub", "report", "派发 report/build",
@@ -291,6 +347,8 @@ class FlowTrace:
                   "decision": decision, "chars": chars,
                   "participants": n_people, "has_scan": has_scan,
                   "has_brief": has_brief, "seats": len(seat_lanes),
+                  "debates": len(sessions), "judge_every": judge_every,
+                  "loop_caps": loop_caps,
                   "report_chars": report_chars},
         )
 
@@ -440,7 +498,10 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     x_of = {aid: xs[i] for i, (aid, _) in enumerate(actors)}
     # 每个角色一种颜色：席位互不撞色，Debate/Supervisor 各有各的色
     seat_ids = [aid for aid, _ in actors if str(aid).startswith("seat")]
+    debate_ids = [aid for aid, _ in actors if str(aid).startswith("debate")]
     color_of = dict(_FIXED_COLORS)
+    for i, aid in enumerate(debate_ids):
+        color_of[aid] = _DEBATE_COLORS[i % len(_DEBATE_COLORS)]
     for i, aid in enumerate(seat_ids):
         color_of[aid] = _SEAT_COLORS[i % len(_SEAT_COLORS)]
     actor_w = min(168, max(92, lane_gap - 10))
@@ -454,13 +515,15 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
             loop_groups.setdefault(m.loop, []).append(m)
     n_seats = int(trace.meta.get("seats") or sum(
         1 for aid, _ in actors if str(aid).startswith("seat")))
+    caps = trace.meta.get("loop_caps") or {}
     for tag, group in loop_groups.items():
         ys = [y_start + (m.seq - 1) * step for m in group]
-        gx1 = x_of.get("debate", x0) - 56
-        gx2 = x_of.get("supervisor", lane_end) + 56
+        # 轮次框只框住这一轮真正参加的角色（多场 debate 各框各的）
+        xs_g = [x_of[m.src] for m in group] + [x_of[m.dst] for m in group]
+        gx1, gx2 = min(xs_g) - 56, max(xs_g) + 56
         d.rounded_rectangle([gx1, min(ys) - 20, gx2, max(ys) + 10],
                             radius=10, outline="#bfdbfe", width=2)
-        cap = f"第 {tag[1:]} 轮：Debate ⇄ {n_seats} 席（每席 1 次）→ Supervisor 复核"
+        cap = caps.get(tag) or f"第 {tag} 轮"
         cy = min(ys) - 38
         cw = d.textlength(cap, font=f_tiny)
         d.rectangle([gx1 + 4, cy - 2, gx1 + 10 + cw, cy + 16], fill=C_BG)

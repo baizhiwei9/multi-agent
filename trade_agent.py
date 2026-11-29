@@ -256,13 +256,14 @@ class MCP:
 
 
 # ───────────────────────────────────────────── 2. 主流程
-#: 默认只开**分析师**：每个人只跟 Debate 对话，不要正反方的帽子
-ANALYST_SEATS = [
-    {"capability": "analyst_electronics", "action": "brief", "role": "analyst",
-     "name": "分析师·电子"},
-    {"capability": "analyst_pharma", "action": "brief", "role": "analyst",
-     "name": "分析师·医药"},
-]
+#: 默认只开**分析师**：人从配置来（config/detective_panel.json 的 analysts 几条就是几个人）
+def _analyst_seats() -> List[Dict[str, Any]]:
+    from examples.detective_panel.panel_config import analyst_specs
+    return [{"capability": spec["id"], "action": "brief", "role": "analyst",
+             "name": f"分析师·{spec['name']}"} for spec in analyst_specs()]
+
+
+ANALYST_SEATS = _analyst_seats()
 
 #: 想回到“正反对辩”时再加：--with-debaters（默认不带）
 DEBATER_SEATS = [
@@ -279,9 +280,94 @@ DEBATER_SEATS = [
 #: 本 panel 实际派活的席位（run() 里会按 --with-debaters 重算）
 PARTICIPANTS = ANALYST_SEATS
 
+#: 席位档位：谁用快模型、谁用深模型
+MODELS = {
+    "analyst_electronics": "detective_fast",
+    "analyst_pharma": "detective_fast",
+    "bull_policy": "detective_fast",
+    "bull_flow": "detective_fast",
+    "bear_valuation": "detective_deep",
+    "bear_memory": "detective_deep",
+}
 
-#: 行业分析师的代理标的：电子（芯片 ETF）/ 医药；（新浪日线，失败记 missing）
-_SECTOR_ETFS = [("电子（半导体）", "sz159995"), ("医药", "sh512010")]
+#: panel 配置（几场 debate、几轮、哪些席位）默认放在这里；PANEL_CONFIG 可覆盖
+DEFAULT_CONFIG = HERE / "config" / "detective_panel.json"
+
+
+def load_panel_config(path: Optional[str] = None) -> Dict[str, Any]:
+    """读 panel 配置（与 panel 侧共用一份实现）；文件不在就用空配置。"""
+    from examples.detective_panel.panel_config import load_config
+    return load_config(path)
+
+
+def _seat_short(name: str) -> str:
+    return str(name).split("·")[-1] if "·" in str(name) else str(name)
+
+
+def seats_for(cfg: Dict[str, Any], with_debaters: bool = False) -> List[Dict[str, Any]]:
+    """配置里的 seats（capability 名）→ 席位字典；认不出的直接跳过，不静默换成别的席。"""
+    pool = {c["capability"]: c for c in ANALYST_SEATS + DEBATER_SEATS}
+    caps = [str(c) for c in (cfg.get("seats") or [])]
+    seats = [pool[c] for c in caps if c in pool]
+    if not seats:
+        seats = list(ANALYST_SEATS)
+    if with_debaters:
+        have = {c["capability"] for c in seats}
+        seats += [c for c in DEBATER_SEATS if c["capability"] not in have]
+    return seats
+
+
+def plan_debates(cfg: Dict[str, Any], seats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """配置 → 场次清单。改 `debates`/`sessions` 就能改几场，不用动代码。
+
+    - `per_seat`（默认）：每位分析师一场，Debate·电子 / Debate·医药
+    - 整数 N：分 N 场，席位按顺序轮流分组（N=1 就是全部席位一场）
+    - `sessions`：显式清单 `[{"name": "...", "seats": ["capability", ...]}]`
+    """
+    pool = {c["capability"]: c for c in seats}
+    raw = cfg.get("sessions") or []
+    if raw:
+        out = []
+        for i, item in enumerate(raw):
+            caps = [str(c) for c in (item.get("seats") or pool)]
+            members = [pool[c] for c in caps if c in pool]
+            if members:
+                out.append({"name": str(item.get("name") or f"Debate#{i + 1}"),
+                            "seats": members})
+        if out:
+            return out
+    mode = cfg.get("debates", "per_seat")
+    if isinstance(mode, str) and mode.strip().lower() == "per_seat":
+        return [{"name": f"Debate·{_seat_short(c['name'])}", "seats": [c]} for c in seats]
+    try:
+        n = max(1, int(mode))
+    except (TypeError, ValueError):
+        n = 1
+    n = min(n, len(seats))
+    groups: List[List[Dict[str, Any]]] = [[] for _ in range(n)]
+    for i, c in enumerate(seats):
+        groups[i % n].append(c)
+    return [{"name": f"Debate#{i + 1}", "seats": g}
+            for i, g in enumerate(groups) if g]
+
+
+def _summary_text(transcript: List[Dict[str, Any]], limit: int = 5000) -> str:
+    """多场发言压成给经理看的一份汇总稿：每场、每轮、每席都留一行。"""
+    if not transcript:
+        return ""
+    per = max(120, limit // max(1, len(transcript)))
+    lines = [f"[{t.get('debate') or '-'}｜R{t.get('round')} {t.get('speaker') or '-'}] "
+             f"{str(t.get('text') or '').strip()[:per]}" for t in transcript]
+    return "\n".join(lines)[-limit:]
+
+
+#: 行业分析师的代理标的：从配置的 analysts[].etf 来（新浪日线，失败记 missing）
+def _sector_etfs() -> List[tuple]:
+    from examples.detective_panel.panel_config import sector_etfs
+    return sector_etfs()
+
+
+_SECTOR_ETFS = _sector_etfs()
 
 
 def sector_snapshot() -> Dict[str, Any]:
@@ -422,37 +508,69 @@ def run(args: argparse.Namespace) -> int:
             "supervisor_brief": brief,
             "calendar": scan.get("calendar") or [],
         }
-        seats = ANALYST_SEATS + (DEBATER_SEATS if args.with_debaters else [])
-        params = {
-            "topic": args.topic,
-            "max_rounds": args.rounds,
-            "min_rounds": args.rounds,
-            "participants": seats,
-            "judge": {"capability": "supervisor", "action": "verdict",
-                      "name": "Supervisor（经理/终审）"},
-            "judge_every_round": True,
-            "judge_stop_on_converge": False,   # 3 轮都要复核，不因 APPROVE 提前停
-            "stop_on_consensus": False,
-            "max_tokens": 400000,
-            "timeout_s": 600,
-            "_timeout_s": 2400,
-            "context": {
-                "evidence": evidence,
-                "models": {
-                    "analyst_electronics": "detective_fast",
-                    "analyst_pharma": "detective_fast",
-                    "bull_policy": "detective_fast",
-                    "bull_flow": "detective_fast",
-                    "bear_valuation": "detective_deep",
-                    "bear_memory": "detective_deep",
-                },
-            },
+        # 4) 辩论：几场 debate 由配置决定（config/detective_panel.json），不改代码
+        cfg = load_panel_config(args.config)
+        seats = seats_for(cfg, args.with_debaters)
+        rounds = int(args.rounds or cfg.get("rounds") or 3)
+        sessions = plan_debates(cfg, seats)
+        judge_cfg = ({"capability": "supervisor", "action": "verdict",
+                      "name": "Supervisor（经理/终审）"}
+                     if cfg.get("judge_every_round") else None)
+
+        panels: List[Dict[str, Any]] = []
+        for i, sess in enumerate(sessions, 1):
+            params = {
+                "topic": f"{args.topic}｜{sess['name']}",
+                "max_rounds": rounds,
+                "min_rounds": rounds,
+                "participants": sess["seats"],
+                "judge": judge_cfg,
+                "judge_every_round": bool(judge_cfg),
+                "judge_stop_on_converge": False,
+                "stop_on_consensus": False,
+                "max_tokens": 400000,
+                "timeout_s": 600,
+                "_timeout_s": 2400,
+                "context": {"evidence": evidence, "models": MODELS},
+            }
+            print(f"④ debate__run[{i}/{len(sessions)}]：{sess['name']}｜{rounds} 轮 × "
+                  f"{len(sess['seats'])} 席（calendar {len(evidence['calendar'])} 条）…",
+                  flush=True)
+            r = m.tool("debate__run", params, timeout=2500)
+            print(f"   {sess['name']}：轮次 {r.get('rounds')} / 发言 "
+                  f"{len(r.get('transcript') or [])} / 决策 {r.get('decision')}", flush=True)
+            panels.append({**sess, "result": r})
+
+        transcript: List[Dict[str, Any]] = []
+        for p in panels:
+            for t in p["result"].get("transcript") or []:
+                transcript.append({**t, "debate": p["name"]})
+        speakers = [c["name"] for p in panels for c in p["seats"]]
+
+        # 4.5) 讨论完 → 向经理（Supervisor）汇报，由经理汇总，再出报告
+        print(f"④.5 supervisor__verdict：汇总 {len(panels)} 场 debate → 经理汇报…",
+              flush=True)
+        summary = m.tool("supervisor__verdict", {
+            "topic": args.topic, "round": 0, "session": "summary",
+            "participants": speakers,
+            "transcript": _summary_text(transcript),
+            "evidence": evidence}, timeout=300)
+        print(f"   经理汇总：{str(summary.get('text') or '').splitlines()[0][:60]}", flush=True)
+
+        result = {
+            "mode": "panel", "rounds": rounds, "participants": speakers,
+            "transcript": transcript,
+            "decision": summary.get("decision") or "MODIFY",
+            "judge": summary, "stopped_reason": "multi_debate",
+            "speeches": len(transcript),
+            "chars_used": sum(int(p["result"].get("chars_used") or 0) for p in panels),
+            "debates": [{"name": p["name"], "seats": [c["name"] for c in p["seats"]],
+                         "rounds": p["result"].get("rounds"),
+                         "speeches": len(p["result"].get("transcript") or []),
+                         "decision": p["result"].get("decision"),
+                         "judge": str((p["result"].get("judge") or {}).get("text") or "")}
+                        for p in panels],
         }
-        print(f"④ debate__run：{args.rounds} 轮 × {len(seats)} 席"
-              f"（calendar 已注入 {len(evidence['calendar'])} 条）…", flush=True)
-        result = m.tool("debate__run", params, timeout=2500)
-        print(f"   轮次 {result.get('rounds')} / 发言 {len(result.get('transcript') or [])} / "
-              f"决策 {result.get('decision')}", flush=True)
 
         # 4.5) 先把消息流整理出来：它要交给 Reporter，报告里有一节，
         #      而不是等报告写完再补一张只落在硬盘上的图
@@ -512,7 +630,11 @@ def main(argv=None) -> int:
                     default="国常会,资本市场,A股,MSCI,PMI,美联储,韩国央行,统计局,四大行,工业企业利润",
                     help="逗号分隔的事件关键词")
     ap.add_argument("--topic", default="国常会后 A 股是否开始构筑底部")
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--config", default=None,
+                    help="panel 配置（几场 debate / 几轮 / 席位），默认 config/detective_panel.json"
+                         "；也可用 PANEL_CONFIG 指定")
+    ap.add_argument("--rounds", type=int, default=None,
+                    help="覆盖配置里的轮数（默认读 config 的 rounds，未配则 3）")
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--pages", type=int, default=2)
     ap.add_argument("--llm", default="auto", choices=("auto", "always", "never"),

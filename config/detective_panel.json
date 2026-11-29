@@ -1,0 +1,21 @@
+{
+  "_doc": "侦探团 panel 配置：analysts 的条数 = 分析师（Worker）数，加一条就多一个人；debates=per_seat（每位分析师一场 debate）| 整数 N（分 N 场，席位轮流分组）| sessions 显式清单；rounds 轮数；judge_every_round=true 时每场每轮都让 Supervisor 复核（默认只在最后汇总一次）。全都不用改代码；PANEL_CONFIG 可指向别的文件。",
+  "analysts": [
+    {
+      "id": "analyst_electronics",
+      "name": "电子",
+      "sector": "电子（半导体）",
+      "etf": "sz159995"
+    },
+    {
+      "id": "analyst_pharma",
+      "name": "医药",
+      "sector": "医药",
+      "etf": "sh512010"
+    }
+  ],
+  "debates": "per_seat",
+  "rounds": 3,
+  "judge_every_round": false,
+  "sessions": []
+}
