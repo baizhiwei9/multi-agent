@@ -60,7 +60,7 @@ def test_stale_message_dropped_after_reassign_and_success():
     tid = task["id"]
     # 第一轮派给 a1：消息进队，但 a1 的 worker 全忙，没来取
     assert _wait_until(lambda: hub.store.get(tid)["agent_id"] == "a1")
-    assert hub._inbox.get("a1"), "a1 的消息应该已经进收件箱"
+    assert _wait_until(lambda: bool(hub._inbox.get("a1"))), "a1 的消息应该已经进收件箱"
 
     msg_a2 = hub.next_message("a2", 5)
     assert msg_a2 and msg_a2["task_id"] == tid
@@ -144,7 +144,7 @@ def test_timeout_branch_does_not_overwrite_succeeded_result():
     assert snap["agent_id"] == "a1"
     assigned = [e for e in store.events(task["id"]) if e["event"] == "assigned"]
     assert len(assigned) == 1, "同一个任务不能被派给两个 Agent"
-    assert not hub._inbox.get("a2"), "a2 不该再收到重派消息"
+    assert not _wait_until(lambda: bool(hub._inbox.get("a2")), 0.3), "a2 不该再收到重派消息"
 
 
 def test_complete_is_conditional_on_own_attempt():
