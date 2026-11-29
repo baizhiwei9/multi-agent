@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 from examples.detective_panel import bond as B            # noqa: E402
 from examples.detective_panel import project as P        # noqa: E402
+from multi_agent.integrations import llm as llm_layer  # noqa: E402
 
 SIM_TAG = P.SIM_TAG
 
@@ -54,11 +55,11 @@ def speak_macro(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict[str
     kb = _kb(person, news, topic)
     if kb:
         prompt = f"{prompt}\n\n{kb}"
-    res = _ask("detective_fast", B.BOND_SYSTEM, prompt)
+    res = _ask("detective_deep", B.BOND_SYSTEM, prompt)
     text = str(res.get("text") or "") or f"{SIM_TAG} 未配模型，宏观席不出结论（{res.get('reason') or '端点未配置'}）"
     return {"speaker": "债券·宏观交易员", "text": text, "stance": _label(text),
             "simulated": bool(res.get("degraded")), "reason": res.get("reason") or "",
-            "usage": res.get("usage") or {}}
+            "profile": "detective_deep", "usage": res.get("usage") or {}}
 
 
 def speak_technical(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict[str, Any],
@@ -69,11 +70,11 @@ def speak_technical(state: Dict[str, Any], news: List[Dict[str, Any]], cfg: Dict
     kb = _kb(person, news, topic)
     if kb:
         prompt = f"{prompt}\n\n{kb}"
-    res = _ask("detective_fast", B.BOND_SYSTEM, prompt)
+    res = _ask("detective_deep", B.BOND_SYSTEM, prompt)
     text = str(res.get("text") or "") or f"{SIM_TAG} 未配模型，技术席不出结论（{res.get('reason') or '端点未配置'}）"
     return {"speaker": "债券·技术交易员", "text": text, "stance": _label(text),
             "simulated": bool(res.get("degraded")), "reason": res.get("reason") or "",
-            "usage": res.get("usage") or {}}
+            "profile": "detective_deep", "usage": res.get("usage") or {}}
 
 
 def manager(state: Dict[str, Any], views: List[Dict[str, Any]], news: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -81,7 +82,8 @@ def manager(state: Dict[str, Any], views: List[Dict[str, Any]], news: List[Dict[
     res = _ask("judge_pro", B.BOND_SYSTEM, prompt)
     text = str(res.get("text") or "") or f"{SIM_TAG} 未配模型，经理不出结论（{res.get('reason') or '端点未配置'}）"
     return {"speaker": "经理", "text": text, "stance": _label(text),
-            "simulated": bool(res.get("degraded")), "usage": res.get("usage") or {}}
+            "simulated": bool(res.get("degraded")), "profile": "judge_pro",
+            "usage": res.get("usage") or {}}
 
 
 def risk_review(state: Dict[str, Any], gate: Dict[str, Any], manager_text: str,
@@ -97,7 +99,8 @@ def risk_review(state: Dict[str, Any], gate: Dict[str, Any], manager_text: str,
             "text": str(res.get("text") or "")
             or f"{SIM_TAG} 模型未参与，规则闸门仍有效：{gate['gate']}（{'；'.join(gate['reasons'])}）",
             "gate": gate["gate"], "reasons": gate["reasons"],
-            "simulated": bool(res.get("degraded")), "usage": res.get("usage") or {}}
+            "simulated": bool(res.get("degraded")), "profile": "judge_pro",
+            "usage": res.get("usage") or {}}
 
 
 def collect_news(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
@@ -125,10 +128,61 @@ def triage(items: List[Dict[str, Any]], cfg: Dict[str, Any], topic: str) -> Dict
                               "profile": "detective_fast"}, {})
 
 
+# ───────────────────────────────────────────────── 花费折算
+def _pricing() -> Dict[str, Any]:
+    """单价表在 config/llm.json 的 pricing.models：每百万 token 的人民币价（闲时口径）。"""
+    return (llm_layer.load_config().get("pricing") or {}).get("models") or {}
+
+
+def cost_summary(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """按端点回的真实 usage × 单价表算本局花费。没定价的模型按 0 计并单列出来。"""
+    table = _pricing()
+    unit = 1_000_000
+    rows: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    total = 0.0
+    for call in calls:
+        usage = call.get("usage") or {}
+        if not usage:
+            continue
+        model = str(usage.get("model") or "")
+        prompt = int(usage.get("prompt") or 0)
+        cached = int(usage.get("cached") or 0)
+        completion = int(usage.get("completion") or 0)
+        price = table.get(model) if isinstance(table.get(model), dict) else None
+        if price is None:
+            missing.append(model or str(call.get("profile") or "?"))
+            cost = 0.0
+        else:
+            cost = ((prompt - cached) * float(price.get("input") or 0)
+                    + cached * float(price.get("cached_input") or 0)
+                    + completion * float(price.get("output") or 0)) / unit
+        total += cost
+        rows.append({"profile": call.get("profile") or "", "model": model or "—",
+                     "prompt": prompt, "cached": cached, "completion": completion,
+                     "cost": cost})
+    return {"rows": rows, "total": total, "missing": missing}
+
+
+def _cost_block(cost: Dict[str, Any]) -> List[str]:
+    if not cost.get("rows"):
+        return ["- 端点没回 usage，本局花费无法核算"]
+    out = ["| 档位 | 模型 | 输入 | 缓存命中 | 输出 | 花费 |", "|---|---|---|---|---|---|"]
+    for row in cost["rows"]:
+        out.append(f"| {row['profile'] or '—'} | {row['model']} | {row['prompt']} | "
+                   f"{row['cached']} | {row['completion']} | ¥{row['cost']:.4f} |")
+    out.append(f"| **合计** | | | | | **¥{cost['total']:.4f}** |")
+    if cost.get("missing"):
+        out.append(f"- 未定价模型（按 0 计）：{', '.join(sorted(set(cost['missing'])))}")
+    out.append("- 口径：闲时单价；工作日 9-12、14-18 点为高峰，单价翻倍")
+    return out
+
+
 def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
                  views: List[Dict[str, Any]], mgr: Dict[str, Any],
                  risk: Dict[str, Any], triage_res: Dict[str, Any],
-                 simulated: bool, yields: Dict[str, Any] | None = None) -> str:
+                 simulated: bool, yields: Dict[str, Any] | None = None,
+                 cost: Dict[str, Any] | None = None) -> str:
     def line(v: Dict[str, Any]) -> str:
         body = str(v.get("text") or "").replace("\n", " ").strip()
         return f"- **{v.get('speaker')}**（{v.get('stance') or '—'}）：{body[:600]}"
@@ -150,8 +204,11 @@ def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
         "## 均线状态", B._ma_block(state), "",
         "## 收益率与利差", B._yield_block(yields), "",
         "## 新闻评估",
-        f"- 扫描 {triage_res.get('scanned')} 条 → 重要 {len(triage_res.get('kept') or [])} 条"
-        f" / 丢弃 {triage_res.get('dropped')} 条",
+        (f"- 扫描 {triage_res.get('scanned')} 条 → 重要 {len(triage_res.get('kept') or [])} 条"
+         f" / 丢弃 {triage_res.get('dropped')} 条"
+         if not triage_res.get("degraded") else
+         f"- 扫描 {triage_res.get('scanned')} 条 → 模型未参与，按上游分值保留 "
+         f"{len(triage_res.get('kept') or [])} 条"),
         *news_lines, "",
         "## 两席观点", line(views[0]), line(views[1]), "",
         "## 经理结论", line(mgr), "",
@@ -160,13 +217,16 @@ def build_report(topic: str, state: Dict[str, Any], gate: Dict[str, Any],
         f"- 风控意见：{str(risk.get('text') or '').replace(chr(10), ' ')[:600]}", "",
         "## 一句话",
         f"- 技术面：MA{state['fast']} "
-        + ("在 MA" if state["ma_fast"] >= state["ma_slow"] else "低于 MA")
-        + f"{state['slow']}，"
+        + (f"在 MA{state['slow']} 上方" if state["ma_fast"] >= state["ma_slow"]
+           else f"低于 MA{state['slow']}")
+        + "，"
         + (f"差值 {state['spread_pct']:+.2f}%；" if state["ma_fast"] >= state["ma_slow"] else ""),
-        f"MA{state['slow']} "
+        f"- MA{state['slow']} "
         f"{'向上' if state.get('ma_slow_up') else '向下'}；"
         f"160 日区间位置 {state.get('position_pct'):.0f}%。"
-        + (f"风控闸门：{gate['gate']}。" if gate['gate'] != "正常" else "风控未触发。"),
+        + (f"风控闸门：{gate['gate']}。" if gate['gate'] != "正常" else "风控未触发。"), "",
+        "## 模型与花费（本局实测）",
+        *(_cost_block(cost or {})),
     ]
     return "\n".join(parts)
 
@@ -206,8 +266,14 @@ def main(argv: List[str] | None = None) -> int:
     risk = risk_review(state, gate, str(mgr.get("text") or ""), cfg)
     simulated = any(v.get("simulated") for v in views) or mgr.get("simulated") or risk.get("simulated")
 
+    calls = [{"profile": "detective_fast", "usage": tri.get("usage") or {}},
+             {"profile": "detective_deep", "usage": views[0].get("usage") or {}},
+             {"profile": "detective_deep", "usage": views[1].get("usage") or {}},
+             {"profile": "judge_pro", "usage": mgr.get("usage") or {}},
+             {"profile": "judge_pro", "usage": risk.get("usage") or {}}]
+    cost = cost_summary(calls)
     md = build_report(args.topic, state, gate, views, mgr, risk, tri, bool(simulated),
-                      yields)
+                      yields, cost)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "bond_report.md").write_text(md, encoding="utf-8")
@@ -215,7 +281,7 @@ def main(argv: List[str] | None = None) -> int:
         {"topic": args.topic, "state": state, "gate": gate, "yields": yields,
          "views": views,
          "manager": mgr, "risk": risk, "triage": tri, "news": items[:20],
-         "simulated": bool(simulated)}, ensure_ascii=False, indent=2), encoding="utf-8")
+         "cost": cost, "simulated": bool(simulated)}, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"标的 {symbol}｜{state['date']} 收 {state['close']:.3f}｜"
           f"MA{state['fast']} {state['ma_fast']:.3f} / MA{state['slow']} {state['ma_slow']:.3f}"
@@ -229,6 +295,7 @@ def main(argv: List[str] | None = None) -> int:
             + (f"；中美利差 {yields['spread']['value']:+.2f}pp" if yields.get("spread") else ""))
     else:
         print(f"收益率：未取到（{yields.get('missing')}）")
+    print(f"花费：¥{cost['total']:.4f}（{len(cost['rows'])} 次模型调用）")
     print(f"报告：{out / 'bond_report.md'}")
     return 0
 

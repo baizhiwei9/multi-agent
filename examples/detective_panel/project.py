@@ -793,16 +793,32 @@ class NewsSearcher:
             return [], "取数命令的 stdout 不是 JSON"
         return _items_from_payload(data), "cmd"
 
-    def _from_feed_file(self) -> Tuple[List[Dict[str, Any]], str]:
-        path = os.environ.get("NEWS_FEED_FILE") or ""
+    def _from_feed_file(self, params: Dict[str, Any] | None = None
+                        ) -> Tuple[List[Dict[str, Any]], str]:
+        """新闻池文件：参数 `file`（`--news-file`）优先，其次 `NEWS_FEED_FILE`。
+
+        以前只认环境变量，`--news-file` 传了等于没传（review 抓到的静默失效）。
+        """
+        path = str((params or {}).get("file") or os.environ.get("NEWS_FEED_FILE") or "")
         if not path:
-            return [], "未设置 NEWS_FEED_FILE"
+            return [], "未给新闻池文件（参数 file 或 NEWS_FEED_FILE）"
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError) as exc:
-            return [], f"NEWS_FEED_FILE 读不了：{exc}"
+            return [], f"新闻池文件读不了：{exc}"
+        if isinstance(data, list):
+            data = {"items": data}
         return _items_from_payload(data), f"file:{path}"
+
+    def _from_text(self, params: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str]:
+        """直接把一段文本当新闻（`--news`）：一行一条，标题取前 80 字。"""
+        text = str(params.get("text") or "").strip()
+        if not text:
+            return [], "没有文本新闻（text）"
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        items = [{"title": ln[:80], "summary": ln, "source": "inline"} for ln in lines[:40]]
+        return items, "text"
 
     # -- 过滤：关键词命中 title 或正文即保留；同标题只留一条 -----------
     def _filter(self, items: List[Dict[str, Any]],
@@ -847,7 +863,13 @@ class NewsSearcher:
             else:
                 errors.append(note)
         if not items:
-            got, note = self._from_feed_file()
+            got, note = self._from_text(params)
+            if got:
+                items, source = got, note
+            else:
+                errors.append(note)
+        if not items:
+            got, note = self._from_feed_file(params)
             if got:
                 items, source = got, note
             else:
@@ -1191,21 +1213,39 @@ class DetectivePanelProject(Project):
             '[{"i": 1, "score": 8, "impact": "bull|bear|neutral", "why": "..."}]',
         ])
         profile = str(params.get("profile") or "detective_fast")
-        res = _ask_llm(profile, "你是新闻研究员，负责把噪音挡在评议之外。", prompt)
+        sys_prompt = "你是新闻研究员，负责把噪音挡在评议之外。"
+
+        def _parse_rows(raw_text: str) -> Any:
+            raw = str(raw_text or "").strip()
+            if not raw:
+                return None
+            if raw.startswith("```"):
+                raw = re.sub(r"^```[a-zA-Z]*\s*|```$", "", raw).strip()
+            m = re.search(r"\[.*\]", raw, re.S)
+            try:
+                return json.loads(m.group(0) if m else raw)
+            except ValueError:
+                return None
+
+        res = _ask_llm(profile, sys_prompt, prompt)
+        usage = dict(res.get("usage") or {})
+        rows = None if res.get("degraded") else _parse_rows(str(res.get("text") or ""))
+        if not isinstance(rows, list) or not rows:
+            # 快档小模型偶发不吐合法 JSON：升一档（deep）重试一次——省钱优先、质量兜底
+            retry = _ask_llm("detective_deep", sys_prompt, prompt)
+            got = retry.get("usage") or {}
+            for key in ("prompt", "completion", "total", "cached", "reasoning"):
+                usage[key] = int(usage.get(key) or 0) + int(got.get(key) or 0)
+            if got:
+                usage["model"] = got.get("model") or usage.get("model") or ""
+            if not retry.get("degraded"):
+                res = retry
+                rows = _parse_rows(str(retry.get("text") or ""))
         text = str(res.get("text") or "")
         if res.get("degraded") or not text.strip():
             return _rank_fallback(str(res.get("reason") or "模型未配置，按上游分值兜底"))
-
-        raw = text.strip()
-        if raw.startswith("```"):
-            raw = re.sub(r"^```[a-zA-Z]*\s*|```$", "", raw).strip()
-        m = re.search(r"\[.*\]", raw, re.S)
-        try:
-            rows = json.loads(m.group(0) if m else raw)
-        except ValueError:
-            return _rank_fallback("模型回的不是合法 JSON，按上游分值兜底")
         if not isinstance(rows, list) or not rows:
-            return _rank_fallback("模型没给出评分，按上游分值兜底")
+            return _rank_fallback("模型回的不是合法 JSON（快档/深档都试过），按上游分值兜底")
 
         scored: List[Dict[str, Any]] = []
         for row in rows:
@@ -1219,16 +1259,19 @@ class DetectivePanelProject(Project):
             if not 1 <= idx <= len(cands):
                 continue
             item = cands[idx - 1]
+            impact = str(row.get("impact") or "").strip().lower()
+            if impact not in ("bull", "bear", "neutral"):
+                impact = next((w for w in ("bull", "bear", "neutral") if w in impact), "neutral")
             scored.append({**item, "importance": round(score, 1),
                            "why": str(row.get("why") or "")[:120],
-                           "impact": str(row.get("impact") or "neutral").lower()})
+                           "impact": impact})
         if not scored:
             return _rank_fallback("模型评分对不上候选序号，按上游分值兜底")
 
         scored.sort(key=lambda it: -float(it.get("importance") or 0))
         kept = [it for it in scored if float(it.get("importance") or 0) >= floor][:limit]
         return {**base, "kept": kept, "dropped": max(0, len(items) - len(kept)),
-                "degraded": False, "reason": ""}
+                "degraded": False, "reason": "", "usage": usage or (res.get("usage") or {})}
 
     def _events_scan(self, params: Dict[str, Any],
                      ctx: Dict[str, Any]) -> Dict[str, Any]:

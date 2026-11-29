@@ -217,6 +217,32 @@ def _limits():
 
 
 # ═══════════════════════════════════════════════════════════ 后端
+def _usage_of(data: Dict[str, Any], model: str = "") -> Dict[str, Any]:
+    """把各家的 usage 归一成同一组字段：prompt / completion / total / cached / reasoning / model。
+
+    不归一就各写各的：DeepSeek 回 `prompt_cache_hit_tokens`，OpenAI 回
+    `prompt_tokens_details.cached_tokens`，Anthropic 回 `cache_read_input_tokens`。
+    归一之后成本核算只要认这六个字段，换端点不用改账。
+    """
+    u = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(u, dict):
+        return {}
+    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    comp = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
+    cached = (u.get("prompt_cache_hit_tokens") or details.get("cached_tokens")
+              or u.get("cache_read_input_tokens") or 0)
+    prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    completion = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    return {
+        "model": model,
+        "prompt": prompt,
+        "completion": completion,
+        "total": int(u.get("total_tokens") or (prompt + completion)),
+        "cached": int(cached or 0),
+        "reasoning": int(comp.get("reasoning_tokens") or 0),
+    }
+
+
 def http_caller(url: Optional[str] = None, model: Optional[str] = None,
                 token: Optional[str] = None,
                 timeout: Optional[float] = None,
@@ -236,17 +262,24 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
     token = (token or cfg.get("token") or os.environ.get("LLM_TOKEN")
              or os.environ.get("AUDIT_LLM_TOKEN", ""))
     timeout = float(timeout or _limits().timeout_s)
+    temperature = cfg.get("temperature")   # 不填就用端点默认；填了才发，避免改变旧行为
 
     def _call(prompt: str) -> str:
-        body = json.dumps({"model": model, "stream": False,
-                           "messages": [{"role": "user", "content": prompt}]},
-                          ensure_ascii=False).encode("utf-8")
+        payload = {"model": model, "stream": False,
+                   "messages": [{"role": "user", "content": prompt}]}
+        if temperature is not None:
+            try:
+                payload["temperature"] = float(temperature)
+            except (TypeError, ValueError):
+                pass
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", errors="replace"))
+        _call.last_usage = _usage_of(data, model)   # 端点回的真实用量（含缓存命中）
         try:
             return str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError):
@@ -377,14 +410,19 @@ def chat(params: Optional[Dict[str, Any]] = None,
     text = str(text or "")
     out_cut = len(text) > max_out
     kept = text[:max_out]
+    usage = dict(getattr(fn, "last_usage", None) or {})
+    model_used = str(usage.get("model") or p.get("model") or os.environ.get("LLM_MODEL")
+                     or os.environ.get("AUDIT_LLM_MODEL") or "")
+    if model_used:
+        usage["model"] = model_used
     return {
         "ok": bool(kept.strip()),
         "text": kept,
         "chars": len(kept),
         "est_tokens": int((len(full) + len(kept)) * 0.75),
+        "usage": usage,
         "backend": backend,
-        "model": str(p.get("model") or os.environ.get("LLM_MODEL")
-                     or os.environ.get("AUDIT_LLM_MODEL") or ""),
+        "model": model_used,
         "truncated": prompt_cut or out_cut,
         "prompt_truncated": prompt_cut,
         "output_truncated": out_cut,
