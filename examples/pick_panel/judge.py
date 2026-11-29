@@ -10,11 +10,19 @@
 **不因为「几席没选出重合」就判不能买**（那是把选股席当择时席用）。
 
 字段来源（各席 evidence），有就用、没有就标 unknown：
-  chan_pos / chan_buy / tags    → 结构
-  org_num / inst_count / orgs   → 样本（研报覆盖家数）
-  pe_ttm / forward_pe / peg     → 估值
+  chan_pos / chan_buy / tags    → 结构（技术）
+  org_num / inst_count / orgs   → 卖方覆盖家数（研报数量，不是财务数据）
+  pe_ttm / forward_pe / peg     → 估值（PE/PEG，分母来自卖方一致预期）
   as_of（席级）                  → 数据日
-  stance（择时席）               → 闸门
+  stance（择时席）               → 闸门（技术择时）
+
+能力边界（2026-11-30 核实）
+--------------------------
+本仓与 DataHub **都没有财报接口**（fina_indicator / income / balancesheet /
+cashflow 全无）。各席的 PEG 与增速来自 TuShare `report_rc`（机构盈利预测）或
+东财 F10 一致预期。所以这里的「样本」「估值」是**卖方预期与估值的字段**，
+不是三表分析：没有毛利率、现金流、ROE、行业景气、订单与竞争格局这类判据。
+写报告时不许把它们说成「基本面分析」。
 """
 from __future__ import annotations
 
