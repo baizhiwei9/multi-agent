@@ -395,3 +395,52 @@ def test_flow_views_has_audit_and_routing():
     assert "audit" in ids
     assert any(m.src == "audit" for m in trace.messages)
     assert any("分发事件" in m.label for m in trace.messages)
+
+
+def test_panel_params_within_engine_participant_limit():
+    """默认 panel_params 不能超过 engine 的 6 席上限（4 位分析师）。"""
+    from examples.detective_panel.project import panel_params
+
+    p = panel_params("t", {})
+    assert len(p["participants"]) == 4
+    assert {x["role"] for x in p["participants"]} == {"ANALYST"}
+    assert len(p["participants"]) <= 6
+    # 显式加辩手时才变 8；这 8 席不能再一次性提交给 debate/run（上限 6）
+    assert len(panel_params("t", {}, with_debaters=True)["participants"]) == 8
+
+
+def test_route_events_matches_body_text():
+    """Coordinator 分发不能只看标题：正文命中也要派下去。"""
+    from examples.detective_panel.panel_config import route_events
+
+    specs = [{"id": "a_macro", "keywords": ["国常会"]}]
+    events = [{"title": "市场快讯", "text": "国常会部署资本市场，提出稳市"}]
+    routed, unmatched = route_events(events, specs)
+    assert len(routed["a_macro"]) == 1 and not unmatched
+
+
+def test_news_batches_accept_published_at():
+    """真实取数回包用 published_at；分批不能把它全丢进“未标时间”一批。"""
+    evs = [{"title": "a", "published_at": "2026-11-27 20:40:10"},
+           {"title": "b", "published_at": "2026-11-27 20:44:00"},
+           {"title": "c", "published_at": "2026-11-27 21:02:00"}]
+    assert [len(b) for b in T._news_batches(evs, 5)] == [2, 1]
+
+
+def test_triage_prompt_sees_body_and_time(monkeypatch):
+    """triage 不能只把标题喂给模型：正文与 published_at 都要进 prompt。"""
+    seen = {}
+
+    def _fake(profile, system, prompt):
+        seen["prompt"] = prompt
+        return _fake_llm('[{"i":1,"score":9,"impact":"bull","why":"稳市"}]')(
+            profile, system, prompt)
+
+    monkeypatch.setattr(P, "_ask_llm", _fake)
+    items = [{"title": "快讯", "text": "国常会部署资本市场，提出稳市",
+              "published_at": "2026-11-27 20:44:00"}]
+    out = P.install().handlers()["news"]["triage"](
+        {"items": items, "limit": 12, "min_score": 6, "topic": "t"}, {})
+    assert out["degraded"] is False
+    assert "国常会部署资本市场" in seen["prompt"]
+    assert "2026-11-27 20:44:00" in seen["prompt"]

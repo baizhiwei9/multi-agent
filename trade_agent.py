@@ -7,7 +7,8 @@
     1. events__scan   事件侦察官：爬虫按关键词搜「这一天」的新闻 → 事件包 + 未来日历
     2. 行情           注入优先（--market-cmd / --market-json）；没注入才自己抓：
                       东财（带重试）→ 新浪（兜底）；单个指数失败只记 missing，不中断
-    3. debate__run    4 席（2 正 2 反）+ 2 位行业分析师 × N 轮，calendar 由第 1 步注入
+    3. views_then_debate  默认 4 位分析师（配置）逐个出观点 → Supervisor 汇总
+                      → Supervisor × 质询方 N 轮；--with-debaters 再加 4 位辩手
     4. report__build  出 Markdown 报告
     5. 落盘           event_scan.json / trade_result.json / trade_report.md
 
@@ -356,7 +357,9 @@ def _news_batches(events: List[Dict[str, Any]], minutes: int = 5) -> List[List[D
     """按发布时间的 minutes 窗口分桶（默认 5 分钟一批），空桶自然不出。"""
     buckets: Dict[str, List[Dict[str, Any]]] = {}
     for e in events:
-        ts = str(e.get("published") or e.get("time") or "").strip()
+        ts = str(e.get("published") or e.get("published_at")
+                 or e.get("publish_time") or e.get("datetime")
+                 or e.get("time") or "").strip()
         key = "未标时间"
         if ts:
             try:
@@ -413,6 +416,8 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "judge": None, "judge_every_round": False, "stop_on_consensus": False,
         "context": {"evidence": evidence, "prior": str(summary.get("text") or "")},
         "timeout_s": 600, "_timeout_s": 2400}, timeout=2500)
+    if isinstance(debate, dict) and debate.get("ok") is False:
+        raise RuntimeError(f"debate/run 失败：{debate.get('error') or '未知错误'}")
     dt = debate.get("transcript") or []
     print(f"   辩论：轮次 {debate.get('rounds')} / 发言 {len(dt)}", flush=True)
 
@@ -518,7 +523,9 @@ def _brief_text(scan: Dict[str, Any], market: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 未来日历")
     for c in scan.get("calendar") or []:
-        lines.append(f"- {c.get('date')} {c.get('event')}")
+        note = str(c.get("note") or "").strip()
+        lines.append(f"- {c.get('date')} {c.get('event')}"
+                     + (f"（{note[:120]}）" if note else ""))
     return "\n".join(lines)
 
 

@@ -22,7 +22,7 @@
 它做五件事，然后退出：
 1. 内存里起 Hub + worker（不占端口、不留进程）
 2. 有关键词就先检索 → 组装证据包（取不到就明说，不编造）
-3. 跑 `debate/run`（两正两反四席 + 2 位行业分析师，默认 3 轮，每轮复核）
+3. 跑 `debate/run`（默认只派配置里的分析师；要正/反辩手用 `panel_params(..., with_debaters=True)`）
 4. 拼 Markdown 报告
 5. 按实际 token 用量算出这一局花了多少钱（DeepSeek Flash 峰谷两档）
 """
@@ -213,9 +213,12 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
         if not isinstance(task, dict) or task.get("state") != "succeeded":
             raise RuntimeError(f"debate/run 失败：{(task or {}).get('error')}")
         panel = task.get("result") or {}
+        if isinstance(panel, dict) and panel.get("ok") is False:
+            raise RuntimeError(f"debate/run 失败：{panel.get('error') or '未知错误'}")
 
         rep = worker.client.submit(REPORT_CAP, REPORT_ACTION,
-                                   {"topic": topic, "panel": panel},
+                                   {"topic": topic, "panel": panel,
+                                    "evidence": evidence},
                                    wait=True, timeout_s=120)
         if not isinstance(rep, dict) or rep.get("state") != "succeeded":
             raise RuntimeError(f"report/build 失败：{(rep or {}).get('error')}")

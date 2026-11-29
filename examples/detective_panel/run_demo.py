@@ -53,6 +53,8 @@ def run(evidence_path: str | None = None, rounds: int = 5, topic: str | None = N
         if not isinstance(panel_task, dict) or panel_task.get("state") != "succeeded":
             raise RuntimeError(f"debate/run 失败：{(panel_task or {}).get('error')}")
         panel = panel_task.get("result") or {}
+        if isinstance(panel, dict) and panel.get("ok") is False:
+            raise RuntimeError(f"debate/run 失败：{panel.get('error') or '未知错误'}")
 
         report_task = worker.client.submit(
             REPORT_CAP, REPORT_ACTION,

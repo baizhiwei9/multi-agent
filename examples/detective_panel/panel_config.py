@@ -156,7 +156,8 @@ def route_events(events, specs, topic=""):
     out = {s["id"]: [] for s in specs}
     unmatched = []
     for ev in events or []:
-        blob = f"{ev.get('title') or ''} {ev.get('summary') or ''} {ev.get('event') or ''}"
+        blob = " ".join(str(ev.get(k) or "") for k in
+                        ("title", "summary", "text", "content", "event"))
         hits = []
         for s in specs:
             kws = [str(k) for k in (s.get("keywords") or []) if str(k).strip()]

@@ -28,7 +28,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 | **Developer / Worker** | EventScout / News（取数+重要性评估）/ 分析师（人数见 `config/detective_panel.json`；`--with-debaters` 再加 4 辩手）/ 行情 | 已启用 | 干活：事件、筛新闻、评议、行情 |
 | **Supervisor（经理/终审）** | `supervisor` / `verdict` | 已启用 | 每轮复核 + 最后签发；**不是** pack |
 | **Handoff（送审/台账）** | `handoff` / `pack, ledger` | 已启用 | 把事件+行情压成送审件、记台账 |
-| Debate | `debate` / `run` | 已启用 | 6 席 × N 轮；把 Supervisor 复核回灌下一轮 |
+| Debate | `debate` / `run` | 已启用 | 默认 4 位分析师（人数见配置）；`--with-debaters` 再加 4 位辩手 |
 | Judge/裁决 | 已并入 Supervisor | — | 旧名字 `judge` 已改成 `supervisor` |
 | 风控官 / 审计 A / 审计 B(J) | `risk` / `auditor` / `J` | **未启用** | 在 `futures_balance`；见子图 B |
 
@@ -64,7 +64,7 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 
 - **默认 3 轮**（`trade_agent.py` 与 `panel_params` 都是 3；`limits.debate.max_rounds=10` 只是上限）。
 - **默认席位只有分析师**（电子/医药）：每个人只跟 Debate 对话，不带正/反方帽子；要正反对辩加 `--with-debaters`。
-- **每个席位每轮 1 次**：2 席 × 3 轮 = **6 条发言**（带辩手时 6 席 × 3 轮 = 18 条）；图上逐轮画出来
+- **每个席位每轮 1 次**：默认 4 位分析师 × 3 轮 = **12 条发言**（带辩手时逐席调用 8 位，但不整包提交给 debate/run）；图上逐轮画出来
   （R1/R2/R3 各有“派题/发言”一对往返），不是只在一条泳道里写“共 3 次”。
 - **每个角色一种颜色**：席位与 Debate 的那对往返用该席位自己的颜色（电子紫、医药青…），
   Debate 红、Supervisor 琥珀、Reporter 绿，一眼分清谁在说话。
@@ -74,14 +74,14 @@ python -m multi_agent.observability.flow --run-dir trade_out --out flow.jpg
 - **消息图先交给 Reporter 再落盘**：Trade Agent 在 `report/build` 之前就把 `flow trace`（59 条消息）传给 Reporter，
   报告里有一节“消息流程图（Debate ⇄ 每个 Worker × N 轮 → Reporter）”；`flow.jpg` / `flow_trace.json` 只是同一份 trace 的图与机器可读副本。
 
-## 4. 消息清单（2026-11-27 实跑，6 席 × 3 轮，59 条消息）
+## 4. 消息清单（2026-11-27 实跑，4 位分析师 + Supervisor × 质询方 3 轮，59 条消息）
 
 | # | 从 → 到 | 传的是什么 |
 |---|---|---|
 | 1–7 | TA → Hub → EventScout → 数据源 | `events/scan` 派发、6 源爬取、EventOfficer 补日历、结果回传 |
 | 8–9 | TA ⇄ Handoff | `pack(events_digest + 行情)` → 送审件 |
-| 10–11 | TA → Hub → Debate | `debate/run {6 席, 3 轮, judge_every_round}` |
-| 12–53 | **Debate ⇄ 6 席 × 3 轮** | 每轮逐席：`派题 R{r}`（行业/正方/反方问题）→ `发言 R{r}`（字数/立场）；每轮末 `复核 R{r}` → `裁决 R{r}`（前两轮回灌） |
+| 10–11 | TA → Hub → Debate | `debate/run {Supervisor × 质询方, 3 轮}` |
+| 12–53 | **Debate ⇄ 4 位分析师 + Supervisor × 质询方 3 轮** | 每轮逐席：`派题 R{r}`（行业问题）→ `发言 R{r}`（字数/立场）；经理汇总后与质询方逐轮辩论 |
 | 54–55 | Debate → Hub → TA | 18 条发言 + 裁决 + 预算 |
 | 56–59 | TA → Hub → **Reporter** → TA → 自己 | `report/build`（panel + flow trace）→ Markdown（含消息流程图）→ 落盘 `trade_report.md / flow_trace.json / flow.jpg` |
 
