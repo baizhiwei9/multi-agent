@@ -1078,3 +1078,314 @@ def register(runtime, capability: str = "risk", actions: Sequence[str] = RISK_AC
     for action in actions:
         runtime.add_handler(capability, action,
                             (lambda a: (lambda params, ctx: run_action(a, params, ctx)))(action))
+
+
+# ============================================================
+# 股票专用风控官（stock_risk_manager）
+# ------------------------------------------------------------
+# 为什么再开一个：通用 RiskManager 同时管股票 / 期货 / 债券，口径必须兼容三边，
+# 于是它对「全市场风险偏好」只能给出通用结论。股票交易需要的是一条**只属于 A 股**的
+# 闸门：全市场风控评分（情绪/估值/广度）+ 总分档位 → 总仓位上限 + 红灯否决。
+# 这个角色绑定「全市场风控评分」技能，输入取它的**文字版**（每个因子算出多少、
+# 证据、缺口），而不是自己另算一套指标；期货/债券继续走通用 risk_manager。
+# ============================================================
+
+#: 股票专用风控官适用的资产类别（其余一律不适用，交回通用风控官）
+STOCK_ASSET_CLASSES = ("equity", "stock", "a_share", "ashare", "股票")
+
+#: 总分档位 → (档位名, 仓位上限 %, RISK_BRIEF regime, recommended_action)
+STOCK_CAP_BANDS: Tuple[Tuple[float, str, int, str, str], ...] = (
+    (75.0, "低风险", 80, "normal", "full_open"),
+    (60.0, "中低风险", 60, "normal", "open"),
+    (45.0, "中性", 40, "warning", "reduce_30"),
+    (0.0, "高风险", 20, "danger", "flat_only"),
+)
+
+#: 红灯命中时的仓位上限（一票否决口径，与风控评分技能一致）
+STOCK_RED_FLAG_CAP = 20
+
+
+class NotApplicableError(ValueError):
+    """非股票资产类别调用股票专用风控官时抛这个，让调用方交回通用风控官。"""
+
+
+def _parse_stock_text(text: str) -> Dict[str, Any]:
+    """从风控评分文字版里兜底解析总分/档位/仓位上限（结构化字段缺失时用）。"""
+    out: Dict[str, Any] = {}
+    m = re.search(r"总分\s*([0-9.]+)\s*/\s*100", text)
+    if m:
+        out["score"] = float(m.group(1))
+    m = re.search(r"档位：(\S+?)\s+全市场总仓位上限\s*(\d+)%", text)
+    if m:
+        out["grade"] = m.group(1)
+        out["position_cap"] = int(m.group(2))
+    m = re.search(r"红灯检查：(\d+)\s*/\s*(\d+)\s*命中", text)
+    if m:
+        out["red_flag_hit"] = int(m.group(1)) > 0
+    return out
+
+
+def stock_band(score: Optional[float]) -> Dict[str, Any]:
+    """总分 → 档位 / 仓位上限 / regime / 动作。分数缺失返回不可执行档。"""
+    v = _safe_float(score)
+    if v is None:
+        return {"grade": None, "cap": 0, "regime": "danger", "action": "flat_only"}
+    for floor, grade, cap, regime, action in STOCK_CAP_BANDS:
+        if v >= floor:
+            return {"grade": grade, "cap": cap, "regime": regime, "action": action}
+    return {"grade": "高风险", "cap": 20, "regime": "danger", "action": "flat_only"}
+
+
+class StockRiskManager:
+    """股票专用风控官：全市场风控评分（文字版输入）→ 仓位上限 + 红灯否决。
+
+    与通用 :class:`RiskManager` 的关系：**并存，不替代**。通用风控官继续管
+    股票/期货/债券的通用项（指数信号、流动性、结构、保证金）；本角色只管
+    股票交易里那一层「全市场风险偏好 → 总仓位天花板」。
+
+    数据契约（`generate_report(data)`）::
+
+        {
+          "asset_class": "equity",             # 必需；非股票会被拒（NotApplicableError）
+          "as_of": "2026-11-30",
+          "risk_text": "<风控评分文字版原文>",   # 必需（或放在 risk_score.text）
+          "risk_score": {"score": 49.1, "grade": "高风险", "position_cap": 20,
+                          "red_flag_hit": true, "missing": [...],
+                          "weight_scale": 1.0753},   # 可选，缺字段从 text 兜底解析
+          "index_vix": {"沪深300": 21.3, ...}    # 可选，用于指数分档
+        }
+
+    纪律：
+    - 文字版**逐字保留**在 `[MARKET_RISK_SCORE]` 段，审计/人工可直接核对；
+    - 评分没取到（`status=not_run` / text 为空）→ 否决，仓位上限 0，**不许默认满仓**；
+    - 红灯命中 → 否决，仓位上限压到 20%，原提案降级为观察。
+    """
+
+    role = "stock_risk_manager"
+    asset_class = "equity"
+
+    def __init__(self, llm: Optional[Callable[[str], str]] = None) -> None:
+        self.llm = llm          # 只用于 reason 归纳，默认关闭（零 token）
+
+    # ---------------- 适用范围 ----------------
+    @staticmethod
+    def applicable(data: Dict[str, Any]) -> bool:
+        return str((data or {}).get("asset_class") or "equity").strip().lower() in STOCK_ASSET_CLASSES
+
+    # ---------------- 主入口 ----------------
+    def generate_report(self, data: Dict[str, Any]) -> str:
+        return render_stock_brief(self.analyze(data or {}))
+
+    def analyze(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.applicable(data):
+            raise NotApplicableError(
+                f"股票专用风控官只覆盖股票（收到 asset_class={data.get('asset_class')!r}）；"
+                "期货/债券请走通用 risk_manager")
+
+        raw = data.get("risk_score") if isinstance(data.get("risk_score"), dict) else {}
+        text = str(data.get("risk_text") or raw.get("text") or "").strip()
+        parsed = _parse_stock_text(text) if text else {}
+
+        # 字段可以放在 risk_score 子字典里，也可以直接平铺在 data 上（流水线两种都见过）
+        score = _safe_float(raw.get("score"))
+        if score is None:
+            score = _safe_float(data.get("score"))
+        if score is None:
+            score = _safe_float(parsed.get("score"))
+        red_flag = raw.get("red_flag_hit")
+        if red_flag is None:
+            red_flag = data.get("red_flag_hit")
+        if red_flag is None:
+            red_flag = parsed.get("red_flag_hit")
+        missing = raw.get("missing") if isinstance(raw.get("missing"), list) else data.get("missing")
+        if not isinstance(missing, list):
+            missing = []
+        weight_scale = _safe_float(raw.get("weight_scale"))
+        if weight_scale is None:
+            weight_scale = _safe_float(data.get("weight_scale"))
+
+        band = stock_band(score)
+        cap = int(band["cap"])
+        given_cap = _safe_float(raw.get("position_cap"))
+        if given_cap is None:
+            given_cap = _safe_float(data.get("position_cap"))
+        if band["grade"] is None and given_cap is not None:
+            cap = int(given_cap or 0)
+
+        notes: List[str] = []
+        not_run = not text and score is None
+        if not_run:
+            notes.append("风控评分未执行（无文字版、无总分）→ 仓位闸门不可用，按不放行处理")
+        if red_flag:
+            cap = min(cap, STOCK_RED_FLAG_CAP)
+            notes.append("风控评分红灯命中 → 一票否决，仓位上限压到 20%")
+        if weight_scale and abs(weight_scale - 1.0) > 1e-9:
+            notes.append(f"评分有缺失项，权重按比例分摊（×{weight_scale:.4f}），总分口径为可评归一")
+        if missing:
+            notes.append("证据缺口：" + "、".join(str(m) for m in missing))
+
+        veto = bool(not_run or red_flag)
+        action = "flat_only" if veto else str(band["action"])
+        reason = self._reason(band, cap, score, veto, not_run, bool(red_flag))
+
+        idx_rows: List[Dict[str, Any]] = []
+        for name, vix in (data.get("index_vix") or {}).items():
+            v = _safe_float(vix)
+            if v is None:
+                continue
+            sig = "danger" if v >= 40 else "warning" if v >= 30 else "normal"
+            idx_rows.append({"name": str(name), "code": "",
+                             "signal": sig, "metric": f"VIX {v:.1f}",
+                             "score": 0})
+
+        return {
+            "sender": self.role, "recipient": "auditor",
+            "asset_class": "equity",
+            "timestamp": str(data.get("as_of") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            "scope": {"applies_to": "equity_only",
+                      "note": "股票专用：全市场风控评分 → 总仓位上限；期货/债券走 risk_manager"},
+            "regime": {"state": band["regime"],
+                       "choppy_score": round(max(0.0, 1.0 - (score if score is not None else 0.0) / 100.0), 2),
+                       "evidence": f"风控评分 {score if score is not None else 'NA'}（{band['grade'] or '未执行'}）"},
+            "indices": idx_rows,
+            "aggregate_signal": band["regime"],
+            "market_breadth": None,
+            "sector_rotation_speed": None,
+            "liquidity": {"state": "not_assessed",
+                          "note": "股票专用风控不评估期货流动性/保证金，由通用 risk_manager 负责"},
+            "structure": {"corr_state": "not_assessed", "leadership": "not_assessed",
+                          "pairs": "not_assessed", "mean_reversion": "not_assessed",
+                          "chaos": 0,
+                          "note": "股票专用风控不评估结构混沌，由通用 risk_manager 负责"},
+            "position_constraints": {"max_position_pct": cap, "stop_loss_pct": 2.5,
+                                     "max_holding_days": 20, "leverage_limit": 1,
+                                     "blackout_windows": []},
+            "veto": {"triggered": veto,
+                     "reason": (notes[0] if veto and notes else "")},
+            "summary": {"risk_score": int(round(score)) if score is not None else 0,
+                        "action": action, "reason": reason},
+            "stock_risk": {"score": score, "grade": band["grade"], "cap": cap,
+                           "red_flag_hit": bool(red_flag), "missing": missing,
+                           "weight_scale": weight_scale, "text": text},
+            "data_notes": notes,
+        }
+
+    @staticmethod
+    def _reason(band: Dict[str, Any], cap: int, score: Optional[float],
+                veto: bool, not_run: bool, red_flag: bool) -> str:
+        if not_run:
+            return "风控评分未执行：无文字版与总分，仓位闸门不可用，按不放行（上限 0%）"
+        if red_flag:
+            return f"红灯一票否决：风控评分 {score}（{band['grade']}），仓位上限压到 {cap}%"
+        return f"风控评分 {score}（{band['grade']}）→ 全市场总仓位上限 {cap}%"
+
+
+def render_stock_brief(f: Dict[str, Any]) -> str:
+    """渲染股票专用风控官的 RISK_BRIEF（保持 v2.0 骨架，外加 [SCOPE]/[MARKET_RISK_SCORE]）。"""
+    L: List[str] = ["=== RISK_BRIEF v2.0 ===",
+                    f"sender: {f.get('sender', 'stock_risk_manager')}",
+                    f"recipient: {f.get('recipient', 'auditor')}",
+                    f"asset_class: {f.get('asset_class', 'equity')}",
+                    f"timestamp: {f.get('timestamp')}", ""]
+
+    sc = f.get("scope") or {}
+    L += ["[SCOPE]",
+          f"applies_to: {sc.get('applies_to', 'equity_only')}",
+          f'note: "{sc.get("note", "")}"', ""]
+
+    r = f.get("regime") or {}
+    L += ["[REGIME]",
+          f"state: {r.get('state', 'unknown')}",
+          f"choppy_score: {r.get('choppy_score', 0)}",
+          f'evidence: "{r.get("evidence", "")}"', ""]
+
+    L += ["[MARKET_RISK_INDEX]  (股票侧指数分档，可选)", "indices:"]
+    for row in f.get("indices") or []:
+        L += [f"  - name: {row.get('name')} | code: {row.get('code')}",
+              f"    signal: {row.get('signal')}",
+              f'    metric: "{row.get("metric", "")}"']
+    L += [f"aggregate_signal: {f.get('aggregate_signal', 'normal')}", ""]
+
+    sr = f.get("stock_risk") or {}
+    L += ["[MARKET_RISK_SCORE]  (全市场风控评分·文字版原文，逐字保留)",
+          f"score: {sr.get('score') if sr.get('score') is not None else 'NA'}",
+          f"grade: {sr.get('grade') or '未执行'}",
+          f"position_cap: {sr.get('cap', 0)}",
+          f"red_flag_hit: {str(bool(sr.get('red_flag_hit'))).lower()}",
+          f"weight_scale: {sr.get('weight_scale') if sr.get('weight_scale') is not None else 'NA'}",
+          f"missing: {', '.join(str(x) for x in (sr.get('missing') or [])) or '-'}",
+          "text: |"]
+    body = str(sr.get("text") or "").splitlines() or ["（未取到文字版：风控评分未执行）"]
+    L += ["  " + line for line in body]
+    L += [""]
+
+    pc = f.get("position_constraints") or {}
+    L += ["[POSITION_CONSTRAINTS]",
+          f"max_position_pct: {pc.get('max_position_pct', 0)}",
+          f"stop_loss_pct: {pc.get('stop_loss_pct', 2.5)}",
+          f"max_holding_days: {pc.get('max_holding_days', 20)}",
+          f"leverage_limit: {pc.get('leverage_limit', 1)}",
+          f"blackout_windows: {pc.get('blackout_windows') or []}", ""]
+
+    v = f.get("veto") or {}
+    L += ["[HARD_VETO]",
+          f"veto_triggered: {str(bool(v.get('triggered'))).lower()}",
+          f'veto_reason: "{v.get("reason") or ""}"',
+          "veto_conditions:",
+          "  - 风控评分未执行（无文字版/无总分）→ 不放行",
+          "  - 风控评分红灯命中（融资单周去杠杆 / 沪深300 PE 分位>80% / MA60 线下>70%）",
+          ""]
+
+    s = f.get("summary") or {}
+    L += ["[SUMMARY]",
+          f"risk_score: {s.get('risk_score', 0)}",
+          f"recommended_action: {s.get('action', 'flat_only')}",
+          f'reason: "{s.get("reason", "")}"',
+          "=== END RISK_BRIEF ==="]
+    return "\n".join(L) + "\n"
+
+
+def run_stock_action(action: str, params: Dict[str, Any],
+                     ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """股票专用风控官的动作入口（当前只有 `brief`）。"""
+    params = dict(params or {})
+    if action != "brief":
+        raise ValueError(f"股票风控官不支持的动作：{action}")
+
+    data = params.get("data") or params.get("risk_score") or {}
+    if isinstance(data, str):
+        data = {"risk_text": data}
+    if not isinstance(data, dict) or not data:
+        return {"ok": False, "error": "stock_risk/brief 需要 params.data（risk_text 或 risk_score）"}
+    data = dict(data)
+    data["asset_class"] = data.get("asset_class") or params.get("asset_class") or "equity"
+    if params.get("risk_text") and not data.get("risk_text"):
+        data["risk_text"] = params.get("risk_text")
+    if params.get("as_of") and not data.get("as_of"):
+        data["as_of"] = params.get("as_of")
+
+    try:
+        fields = StockRiskManager().analyze(data)
+    except NotApplicableError as exc:
+        return {"ok": False, "not_applicable": True, "error": str(exc),
+                "use_role": "risk_manager"}
+    brief = render_stock_brief(fields)
+    parsed = parse_brief(brief)
+    return {"ok": True, "brief": brief,
+            "risk_score": parsed["summary"].get("risk_score"),
+            "action": parsed["summary"].get("action"),
+            "veto": parsed["veto"].get("triggered"),
+            "position_cap": (fields.get("position_constraints") or {}).get("max_position_pct"),
+            "grade": (fields.get("stock_risk") or {}).get("grade")}
+
+
+def register_stock(runtime, capability: str = "stock_risk",
+                   actions: Sequence[str] = ("brief",), **kwargs: Any) -> None:
+    """把股票专用风控官注册成一个独立 capability（默认 `stock_risk`）。
+
+    只应在股票交易项目里调用（`projects/stock_matt.py`）；期货/债券项目继续用
+    `register()` 提供的通用 `risk`。两个风控官并存，互不覆盖。
+    """
+    for action in actions:
+        runtime.add_handler(capability, action,
+                            (lambda a: (lambda params, ctx: run_stock_action(a, params, ctx)))(action))

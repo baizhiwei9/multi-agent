@@ -62,9 +62,25 @@ MATT_PIPELINE: Dict[str, Any] = {
                     "data": "${params.market_data}"},
          "depends_on": ["risk"]},
 
+        # 第二个风控官：股票专用（全市场风控评分 → 总仓位上限 + 红灯否决）。
+        # 与上面的通用 risk 并存：通用管指数/流动性/结构，这个只管“全市场风险偏好”这一层，
+        # 且明确不适用期货/债券，所以只挂在股票项目里。
+        {"name": "stock_risk", "capability": "stock_risk", "action": "brief",
+         "params": {"data": {"asset_class": "equity",
+                              "risk_text": "${params.risk_text}",
+                              "risk_score": "${params.risk_score}"},
+                    "as_of": "${params.as_of}"},
+         "depends_on": ["validate"]},
+
+        {"name": "stock_risk_review", "capability": "auditor", "action": "review_brief",
+         "params": {"brief": "${steps.stock_risk.result}",
+                    "modeler": "${params.proposal}",
+                    "data": "${params.market_data}"},
+         "depends_on": ["stock_risk"]},
+
         {"name": "audit", "capability": "auditor", "action": "report",
          "params": {"project": "stock", "level": "${params.audit_level}"},
-         "depends_on": ["validate", "risk_review"]},
+         "depends_on": ["validate", "risk_review", "stock_risk_review"]},
 
         {"name": "final", "capability": "J", "action": "final_report",
          "params": {"as_of": "${params.as_of}"},
@@ -80,7 +96,9 @@ class StockMattProject(Project):
                    "口径由 stock profile 审计")
     audit_project = "stock"
     pipeline = MATT_PIPELINE
-    default_params = {"as_of": "", "hours": 24, "strict": False, "audit_level": "rule"}
+    default_params = {"as_of": "", "hours": 24, "strict": False, "audit_level": "rule",
+                      # 股票专用风控官输入：风控评分技能的文字版与其结构化字段
+                      "risk_text": "", "risk_score": {}}
 
     roles = [
         RoleSpec("M1", ["info_collect"], "消息面：抓取 → 正则过滤 → 事件抽取"),
@@ -91,7 +109,9 @@ class StockMattProject(Project):
         RoleSpec("news", ["watch"], "常驻新闻采集官：定时抓取，命中重大事件才通知"),
         RoleSpec("J", ["final_report"], "整轮终审：ok/degraded/blocked，纯离线"),
         RoleSpec("risk", ["brief"],
-                "风控官：regime/指数信号/流动性/结构混沌/硬否决 → RISK_BRIEF"),
+                "风控官（通用）：regime/指数信号/流动性/结构混沌/硬否决 → RISK_BRIEF"),
+        RoleSpec("stock_risk", ["brief"],
+                "风控官（股票专用）：全市场风控评分文字版 → 总仓位上限/红灯否决；期货债券不适用"),
         RoleSpec("adversary", ["argue", "decide"],
                  "多空辩论参与方：规则对手 argue（零 token）+ 裁决官 decide"
                  "（LLM 优先、规则兜底），不绑定具体 Agent"),
@@ -128,7 +148,7 @@ class StockMattProject(Project):
         return run
 
     #: 框架内置角色：由 integrations 注册，不落到 executor 桩上
-    BUILTIN = {"adversary", "debate", "supervisor", "equity_pick"}
+    BUILTIN = {"adversary", "debate", "supervisor", "equity_pick", "stock_risk"}
 
     def handlers(self) -> Dict[str, Dict[str, Any]]:
         return {r.name: {a: self._handler(r.name, a) for a in r.actions}
@@ -146,8 +166,11 @@ class StockMattProject(Project):
         register_adversary(runtime)
         from ..integrations.data_feed import register as register_data
         from ..integrations.equity_pick import register as register_equity_pick
+        from ..integrations.risk import register_stock as register_stock_risk
         register_data(runtime)
         register_equity_pick(runtime, client=client)
+        # 股票专用风控官只在股票项目注册；期货/债券项目仍用通用 risk
+        register_stock_risk(runtime)
 
     def news(self) -> Optional[NewsCollector]:
         return RuleNewsCollector(rules=self._rules, fetch=self._fetch_news)
