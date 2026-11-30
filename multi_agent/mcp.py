@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import select
 import shlex
@@ -22,6 +23,8 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .client import AgentRuntime, HubClient
+from .role_broker import RoleBroker
+from .role_broker import tool_specs as coordinator_tool_specs
 
 MCP_VERSION = "2024-11-05"
 
@@ -34,12 +37,24 @@ class MCPServer:
     """把 Hub 能力暴露为 MCP tools；既可本地（hub 对象）也可远程（hub_url）。"""
 
     def __init__(self, hub=None, hub_url: Optional[str] = None,
-                 token: Optional[str] = None, name: str = "multi-agent-hub"):
+                 token: Optional[str] = None, name: str = "multi-agent-hub",
+                 only_capabilities: Optional[Sequence[str]] = None,
+                 coordinator: bool = False, coordinator_db: Optional[str] = None,
+                 owner: Optional[str] = None):
+        #: 角色白名单：DSH 里「一个 Agent 一个角色」靠它实现——每个 Agent 只挂
+        #: 自己角色的 server，于是它只看得见自己的 tool，看不到别人的席位。
+        self.only_capabilities = tuple(only_capabilities or ())
         self.hub = hub
         self.client = HubClient(hub_url, token=token) if hub is None else None
         if hub is None and not hub_url:
             raise ValueError("需要 hub 或 hub_url 之一")
         self.name = name
+        #: 协调者模式：挂一组 `panel__*`，sub agent 先领角色再发言；角色分配与
+        #: 发言落共享 SQLite，多个 MCP server 进程不会抢同一个席位。
+        self.broker = (RoleBroker(self._submit, self._agents, owner=owner or name,
+                                  db_path=coordinator_db,
+                                  allow=list(self.only_capabilities) or None)
+                       if coordinator else None)
 
     # ---------- MCP 主循环 ----------
     def handle(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -64,30 +79,66 @@ class MCPServer:
         return _err(mid, -32601, f"未知方法：{method}")
 
     # ---------- 工具 ----------
+    def _visible(self, cap: Optional[str]) -> bool:
+        return not self.only_capabilities or str(cap) in self.only_capabilities
+
     def tools(self) -> List[Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
-        for agent in self._agents():
-            for role in agent.get("roles") or []:
-                cap = role.get("name")
-                for action in role.get("actions") or []:
-                    if action == "*":
+        # 协调者模式只给 panel__*：sub agent 必须先领角色，不能绕过协调者直接调
+        # 某个席位——否则「先领角色再发言」就形同虚设。`--role` 此时只当角色池。
+        if self.broker is None:
+            for agent in self._agents():
+                for role in agent.get("roles") or []:
+                    cap = role.get("name")
+                    if not self._visible(cap):
                         continue
-                    name = _tool_name(cap, action)
-                    out.setdefault(name, {
-                        "name": name,
-                        "description": role.get("description") or f"{cap}/{action}",
-                        "inputSchema": {"type": "object", "additionalProperties": True},
-                    })
+                    for action in role.get("actions") or []:
+                        if action == "*":
+                            continue
+                        name = _tool_name(cap, action)
+                        out.setdefault(name, {
+                            "name": name,
+                            "description": role.get("description") or f"{cap}/{action}",
+                            "inputSchema": {"type": "object", "additionalProperties": True},
+                        })
+        if self.broker is not None:
+            # 调用方不再逐个挂角色，而是先 panel__claim 领角色，
+            # 之后统一用 panel__speak/read 说话；工具表因此是固定的 6 条。
+            for spec in coordinator_tool_specs():
+                out.setdefault(spec["name"], spec)
         return sorted(out.values(), key=lambda t: t["name"])
 
     def _call(self, mid: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        name = params.get("name")
+        name = str(params.get("name") or "")
         args = dict(params.get("arguments") or {})
+        if (self.broker is not None and not self.only_capabilities
+                and not name.startswith("panel__")):
+            return _err(mid, -32602,
+                        "协调者模式：先用 panel__claim 领角色，再用 panel__speak 发言")
+        if self.broker is not None and name.startswith("panel__"):
+            action = name[len("panel__"):]
+            try:
+                result = self.broker.call(action, args)
+            except Exception as exc:  # noqa: BLE001 - 协调者的错误要原样回给调用方
+                payload = {"state": "failed",
+                           "error": {"code": "broker_error",
+                                     "message": f"{type(exc).__name__}: {exc}"}}
+                return _ok(mid, {"content": [{"type": "text",
+                                              "text": json.dumps(payload, ensure_ascii=False)}],
+                                 "isError": True})
+            payload = {"state": "succeeded", "result": result}
+            return _ok(mid, {"content": [{"type": "text",
+                                          "text": json.dumps(payload, ensure_ascii=False)}],
+                             "isError": False})
         target = self._resolve(name)
         if not target:
             return _err(mid, -32602, f"未知工具：{name}")
         capability, action = target
         timeout_s = float(args.pop("_timeout_s", 60))
+        if self.only_capabilities:
+            # 白名单不只是「看得见什么」，也是「以谁的身份说话」：roundtable.post
+            # 靠它挡住「替对手发言」——否则多 Agent 辩论可以自己给自己捧场。
+            args["_server_roles"] = list(self.only_capabilities)
         task = self._submit(capability, action, args, timeout_s)
         text = json.dumps(task, ensure_ascii=False)
         return _ok(mid, {
@@ -100,6 +151,8 @@ class MCPServer:
             return None
         for agent in self._agents():
             for role in agent.get("roles") or []:
+                if not self._visible(role.get("name")):
+                    continue
                 for action in role.get("actions") or []:
                     if action != "*" and _tool_name(role.get("name"), action) == name:
                         return role.get("name"), action
@@ -129,11 +182,14 @@ class MCPClient:
         self.timeout = timeout
         self.proc: Optional[subprocess.Popen] = None
         self._id = 0
+        #: 读到但还没配给某个请求的字节（跨请求保留）。text 模式 + select 会漏读：
+        #: TextIOWrapper 预读的数据留在用户态缓冲里，select 只看内核就永远不 ready。
+        self._outbuf = b""
 
     def start(self) -> Dict[str, Any]:
         self.proc = subprocess.Popen(
             self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=self.env, cwd=self.cwd)
+            stderr=subprocess.DEVNULL, text=False, bufsize=0, env=self.env, cwd=self.cwd)
         info = self.request("initialize", {
             "protocolVersion": MCP_VERSION,
             "capabilities": {},
@@ -149,33 +205,43 @@ class MCPClient:
         self._id += 1
         mid = self._id
         payload = {"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}}
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
         deadline = time.time() + (timeout or self.timeout)
-        while time.time() < deadline:
-            ready, _, _ = select.select([self.proc.stdout], [], [], max(0.0, deadline - time.time()))
+        fd = self.proc.stdout.fileno()
+        while True:
+            # 先把已缓冲的完整行消费掉：一次 read 可能读回多行，留在缓冲里等下一个请求
+            while b"\n" in self._outbuf:
+                raw, self._outbuf = self._outbuf.split(b"\n", 1)
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("id") != mid:
+                    continue          # 通知/别的响应：留在缓冲，不丢
+                if msg.get("error"):
+                    raise RuntimeError(f"MCP {method} 失败：{msg['error']}")
+                return msg.get("result")
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError(f"MCP {method} 超时")
+            ready, _, _ = select.select([fd], [], [], left)
             if not ready:
-                break
-            line = self.proc.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") != mid:
-                continue  # 通知/别的响应
-            if msg.get("error"):
-                raise RuntimeError(f"MCP {method} 失败：{msg['error']}")
-            return msg.get("result")
-        raise TimeoutError(f"MCP {method} 超时")
+                raise TimeoutError(f"MCP {method} 超时")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise TimeoutError(f"MCP {method} 超时（server 已退出）")
+            self._outbuf += chunk
 
     def notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
         if not self.proc or not self.proc.stdin:
             raise RuntimeError("MCP server 未启动")
-        self.proc.stdin.write(json.dumps(
+        self.proc.stdin.write((json.dumps(
             {"jsonrpc": "2.0", "method": method, "params": params or {}},
-            ensure_ascii=False) + "\n")
+            ensure_ascii=False) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
 
     def list_tools(self) -> List[Dict[str, Any]]:

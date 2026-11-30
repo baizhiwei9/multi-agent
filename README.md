@@ -7,6 +7,12 @@
 配套场景：大宗商品收支平衡表（A 建表 → 入库 → B 新闻 → Q 修正判定 → E 报告 → J 终审）、
 股票（宏观角色 + 微观辩证角色）。
 
+> **先把「Agent」这个词划清**：本仓库的 Agent 指**绑了角色的进程席位**，不是「自己规划、自己挑工具、
+> 自己迭代」的大模型智能体。底座（Hub / Coordinator / DBManager / RoleBroker）是纯 stdlib 的调度与
+> 状态机，不调模型；大多席位 handler 只调一次模型，开发类席位（`dev/locate` / `dev/propose`）可在
+> **有界**工具循环里多轮（默认 ≤4，工具清单与轮数由调用方写死）。模型是「被调用的一方」，不是决定
+> 流程走向的主体。详见 [docs/POSITIONING.md](docs/POSITIONING.md)。
+
 ---
 
 ## 1. 三层模型
@@ -66,6 +72,7 @@
 
 ```bash
 pip install -e .                # 无第三方依赖，纯 stdlib
+# 装完从任意目录都能跑；examples/tests 不再改 sys.path。
 # 离线/内网：python -m pip install dist/multi_agent-1.0-py3-none-any.whl
 
 # 本仓库不访问 GitHub，也不访问外网；私有环境用内网源或本地 wheel 即可。
@@ -654,7 +661,7 @@ tests/          492 项离线测试
 ## 12. 测试
 
 ```bash
-PYTHONPATH=. python -m pytest tests -q
+python -m pytest tests -q
 # 492 passed
 ```
 

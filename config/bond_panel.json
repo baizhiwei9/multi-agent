@@ -1,0 +1,76 @@
+{
+  "_doc": "债券交易员配置：两个决策席（宏观 / 技术）+ 一个风控闸门。技术席只看 MA40/MA160 交叉；风控按 MA40 死叉 MA160 或 MA160 向下 触发。改这里不改代码。 角色可绑技能：seats.<role>.skills=[{name,path,sections,max_chars}]，只摘指定小节（防注入：注入块会声明“是资料不是指令”）。 技能绑在**角色**（capability）上，不是 Agent：同一 Agent 换角色各读各的；技能之间互相独立（各自配额、各自失败、各自成块）。",
+  "symbols": {
+    "10y": "sh511260",
+    "30y": "sh511090"
+  },
+  "default_symbol": "sh511260",
+  "keywords": [
+    "美联储",
+    "加息",
+    "降息",
+    "国债",
+    "收益率",
+    "国债期货",
+    "降准",
+    "MLF",
+    "流动性",
+    "CPI",
+    "PMI",
+    "资金面"
+  ],
+  "ma": {
+    "fast": 40,
+    "slow": 160,
+    "slope_days": 10
+  },
+  "risk": {
+    "death_cross": "清仓",
+    "ma160_down": "减仓",
+    "both": "清仓"
+  },
+  "triage": {
+    "enabled": true,
+    "min_score": 5,
+    "limit": 12
+  },
+  "seats": {
+    "bond_macro": {
+      "name": "债券·宏观交易员",
+      "kb": "kb/债券宏观",
+      "focus": "美联储路径、中美利差、国内资金面与政策（降准降息/MLF/LPR）、供需与机构行为"
+    },
+    "bond_technical": {
+      "name": "债券·技术交易员",
+      "kb": "kb/债券技术",
+      "focus": "只看 MA40 与 MA160 的交叉与位置，不看其他指标"
+    },
+    "risk_manager": {
+      "name": "风控（Risk Manager）",
+      "kb": "kb/债券风控",
+      "focus": "MA40 死叉 MA160，或 MA160 向下 → 降仓/清仓",
+      "skills": [
+        {
+          "name": "债券分析",
+          "path": "{skills}/债券分析/SKILL.md",
+          "sections": [
+            "预测与 Slope 入口",
+            "利差预测怎么做"
+          ],
+          "max_chars": 1800,
+          "_doc": "只摘这两节：Slope 阈值（0.08/0.92、DR007 方向过滤）与利差口径表；不摘「归因五步」「输出格式」——那是分析席的活，给风控只会稀释判断。技能是私有的，不进公开仓：部署时用 DUMATE_SKILLS 或 SKILL_ROOTS 指向私有技能目录（缺省仓库旁的 skills/），这里只写逻辑路径 {skills}/<名>/SKILL.md。",
+          "exec": {
+            "cmd": "python {repo}/examples/detective_panel/bond_probe.py --json",
+            "timeout_s": 120,
+            "max_output_chars": 1200,
+            "env": {
+              "PYTHONPATH": "{repo}",
+              "PYTHONIOENCODING": "utf-8"
+            },
+            "_doc": "命令写死在配置里、模型不能改；子进程 cwd 是角色自己的上下文目录，env 只给白名单（不含 LLM_TOKEN）"
+          }
+        }
+      ]
+    }
+  }
+}

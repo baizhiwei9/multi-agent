@@ -1183,7 +1183,7 @@ class StockRiskManager:
                 "期货/债券请走通用 risk_manager")
 
         raw = data.get("risk_score") if isinstance(data.get("risk_score"), dict) else {}
-        text = str(data.get("risk_text") or raw.get("text") or "").strip()
+        text = str(data.get("risk_text") or data.get("text") or raw.get("text") or "").strip()
         parsed = _parse_stock_text(text) if text else {}
 
         # 字段可以放在 risk_score 子字典里，也可以直接平铺在 data 上（流水线两种都见过）
@@ -1361,8 +1361,25 @@ def run_stock_action(action: str, params: Dict[str, Any],
     data["asset_class"] = data.get("asset_class") or params.get("asset_class") or "equity"
     if params.get("risk_text") and not data.get("risk_text"):
         data["risk_text"] = params.get("risk_text")
+    if isinstance(params.get("risk_score"), dict) and not data.get("risk_score"):
+        data["risk_score"] = params.get("risk_score")
     if params.get("as_of") and not data.get("as_of"):
         data["as_of"] = params.get("as_of")
+
+    # 没拿到评分时自己取（零 token）：data/market_risk 走 DataHub 官方两个接口
+    # （market_risk_score 数字 + market_risk_text 文字版）。取数失败不抛异常——
+    # 空结果落到下面的 not_run 分支，明确否决；不让取数故障把下游审计级联跳过。
+    has_text = bool(str(data.get("risk_text") or data.get("text") or "").strip())
+    has_score = isinstance(data.get("risk_score"), dict) and bool(data["risk_score"])
+    if not has_text and not has_score:
+        from .data_feed import market_risk as fetch_market_risk
+        fetched = fetch_market_risk({"as_of": params.get("as_of") or data.get("as_of"),
+                                     "datahub_path": params.get("datahub_path"),
+                                     "overrides": params.get("overrides")})
+        if isinstance(fetched, dict) and fetched:
+            fetched = dict(fetched)
+            fetched["asset_class"] = data.get("asset_class")
+            data = fetched
 
     try:
         fields = StockRiskManager().analyze(data)

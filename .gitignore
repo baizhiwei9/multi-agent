@@ -10,3 +10,23 @@ dist/
 build/
 *.egg-info/
 examples/game_server/out/
+examples/game_server_bugfix/out/
+examples/login_bug_watch/out/
+examples/go_login_bugfix/out/
+examples/detective_panel/out/
+trade_out/
+config/llm.local.json
+
+# 示例/测试的日志 fixture 必须入库（上面的 *.log 会把它们一起忽略）
+# 例：examples/game_server/fixture/logs/server.log、examples/login_bug_watch/fixture/logs/server.log
+!examples/*/fixture/logs/*.log
+
+trade_out_*/
+
+# 技能执行的角色上下文（临时目录，按角色隔离）
+.skill_ctx/
+
+# 债券/成本类任务的运行产物（算法输出，不入库；2026-11-30 实测残留 11 项约 1.5MB）
+bond_out*/
+cost_run/
+bond_news_*.json

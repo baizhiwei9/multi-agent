@@ -183,6 +183,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--hub", required=True)
     p.add_argument("--name", default="multi-agent-hub")
     p.add_argument("--token", default=None)
+    p.add_argument("--role", action="append", default=None,
+                   help="只暴露这些角色（capability，可重复）：DSH 里一个 Agent 挂一个角色")
+    p.add_argument("--coordinator", action="store_true",
+                   help="协调者模式：挂 panel__* 工具，由调用方自己领角色（panel__claim）")
+    p.add_argument("--coordinator-db", default=None,
+                   help="角色分配与发言的 SQLite；多个 MCP server 共享同一份")
 
     p = sub.add_parser("mcp-agent", help="把外部 MCP server 的工具挂到 Hub 上当能力")
     p.add_argument("--hub", required=True)
@@ -225,6 +231,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--listen", type=float, default=0, help="监听秒数（打印收到的消息）")
     p.add_argument("--force-relay", action="store_true", help="强制走中继（测试回退）")
     p.add_argument("--token", default=None)
+
+    # ---- 模型配置自检 ----
+    p = sub.add_parser("llm-status",
+                       help="查看模型配置：端点、Key 从哪来、本地覆盖文件有没有")
+    p.add_argument("--json", action="store_true")
 
     # ---- 项目扩展点 ----
     p = sub.add_parser("project", help="项目扩展点：列出/查看/装配流水线/起项目 Agent")
@@ -365,6 +376,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             rt.stop()
         return 0
 
+    if a.cmd == "llm-status":
+        from .integrations.llm import status
+
+        info = status()
+        if a.json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(f"配置文件：{info['path']}")
+            print("本地覆盖：" + (info["local_path"] or
+                               "（无；可建 config/llm.local.json 直接填 Key）"))
+            for name, prof in info["profiles"].items():
+                url = prof["url"] or "-"
+                model = prof["model"] or "-"
+                print(f"  {name:10s} url={url:40s} model={model:24s} key={prof['token_source']}")
+            if not info["ready_profiles"]:
+                print(info["hint"])
+        return 0
+
     if a.cmd == "project":
         from .projects import REGISTRY, install_pipelines
 
@@ -484,7 +513,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             time.sleep(1)
 
     if a.cmd == "mcp-server":
-        srv_mcp = MCPServer(hub_url=a.hub, token=_token(a), name=a.name)
+        srv_mcp = MCPServer(hub_url=a.hub, token=_token(a), name=a.name,
+                            only_capabilities=a.role,
+                            coordinator=bool(getattr(a, "coordinator", False)),
+                            coordinator_db=getattr(a, "coordinator_db", None))
         for line in sys.stdin:
             line = line.strip()
             if not line:

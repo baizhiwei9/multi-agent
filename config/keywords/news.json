@@ -1,0 +1,58 @@
+{
+  "_doc": "新闻采集框架的关键词表。加一条关键词 = 多一条触发；target 写命中后交给谁。mode=program 零 token，mode=llm 让模型复核。same_day=true 的组只有发布时间落在扫描当天才算命中——宏观数据类（GDP/CPI/PPI/M2…）天天出现在复盘与旧闻里，不卡日子等于没过滤。require=上下文门槛（至少命中一个），exclude=命中即排除（境外/地方分项不属于本口径）。",
+  "name": "news",
+  "max_hits": 50,
+  "groups": [
+    {
+      "group": "supply_shock",
+      "description": "供给端硬事件：直接影响平衡表，最该往上送",
+      "keywords": ["矿难", "停产", "罢工", "事故", "不可抗力", "爆炸", "塌方"],
+      "level": "error",
+      "mode": "program",
+      "target": {"capability": "assess", "action": "classify"}
+    },
+    {
+      "group": "supply_cut",
+      "description": "配额 / 减产 / 收储",
+      "keywords": ["配额", "减产", "限产", "收储", "出口限制"],
+      "level": "warn",
+      "mode": "program",
+      "target": {"capability": "assess", "action": "classify"}
+    },
+    {
+      "group": "trade_shock",
+      "description": "贸易政策：制裁 / 关税 / 禁运",
+      "keywords": ["制裁", "关税", "禁运", "反倾销"],
+      "level": "warn",
+      "mode": "program",
+      "target": {"capability": "assess", "action": "classify"}
+    },
+    {
+      "group": "demand_shift",
+      "description": "需求侧变化：模型先复核再决定要不要进测算",
+      "keywords": ["旺季", "补库", "订单回暖", "砍单", "需求走弱"],
+      "level": "info",
+      "mode": "llm",
+      "target": {"capability": "assess", "action": "classify"}
+    },
+    {
+      "group": "policy",
+      "description": "政策定调：国常会 / 政治局会议 / 货币与财政工具。政策会被连续解读，不卡当天",
+      "keywords": ["国常会", "国务院常务会议", "政治局会议", "中央经济工作会议", "降准", "降息", "资本市场", "专项债", "财政发力", "中长期资金", "平准基金"],
+      "level": "warn",
+      "mode": "llm",
+      "target": {"capability": "news", "action": "collect"}
+    },
+    {
+      "group": "macro_data",
+      "description": "宏观数据公布（只认当天发布的）。归口：CPI/PPI/GDP/PMI/工业增加值/社零/固投/失业率→国家统计局；M1/M2/社融/新增人民币贷款/外汇储备/LPR/MLF→中国人民银行；进出口/贸易顺差→海关总署；财政收入/支出→财政部",
+      "keywords": ["GDP", "国内生产总值", "CPI", "居民消费价格", "PPI", "工业生产者出厂价格", "PMI", "采购经理指数", "工业增加值", "社会消费品零售总额", "社零", "固定资产投资", "房地产开发投资", "调查失业率", "M2", "M1", "社会融资规模", "社融", "新增人民币贷款", "进出口", "贸易顺差", "外汇储备", "LPR", "中期借贷便利", "财政收入", "财政支出"],
+      "require": ["同比", "环比", "公布", "发布", "统计局", "央行", "人民银行", "海关总署", "财政部", "国家统计局", "增速", "增长", "下降"],
+      "exclude": ["韩国", "日本", "欧元区", "土耳其", "印度", "越南", "德国", "英国", "法国", "俄罗斯", "巴西", "加拿大", "澳大利亚", "墨西哥"],
+      "level": "warn",
+      "mode": "llm",
+      "same_day": true,
+      "target": {"capability": "news", "action": "collect"}
+    }
+  ]
+}

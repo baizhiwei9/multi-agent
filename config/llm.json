@@ -1,0 +1,99 @@
+{
+  "_doc": "模型配置：一处配 endpoint / model / Key。**三档按任务难度分**（不是按价格分）：fast 判别归并（新闻评估、汇总）、deep 判断论证（分析师、辩论、经理终裁）、judge 裁决（风控、审计）。Key 三种填法：① 直接写 token 字段（别提交明文）；② 写 ${ENV:变量名}；③ 留空 → 自动读 LLM_TOKEN / AUDIT_LLM_TOKEN。想直接填又不碰主文件：复制 config/llm.local.example.json 为 config/llm.local.json（已 gitignore）。MULTI_AGENT_LLM_CONFIG 可指向另一个配置文件。 default.temperature 控制稳定性：同一份证据重跑结论要能复现，别用端点默认的高温采样。 端点（url）**不写进仓库**：留空由 `LLM_URL` 提供——写死端点会让「模型未配置」这条路径失效（CI 里会变成 401 Token invalid，测试与降级全部失真）。 三档按任务性质分，而且是**三个不同模型**：`detective_fast`=fast（判别/归并：新闻 triage、汇总首轮，THUDM/GLM-4-9B-0414 免费档）、`detective_deep`=think（判断与论证：分析师、经理，DeepSeek-V4.1-Flash）、`debate`=debate（正反方与质询方，DeepSeek-V4-Pro：比判断席更会挑漏洞）；`judge_pro` 留给风控裁决与审计（用 Flash，稳定且便宜）。",
+  "enabled": true,
+  "default": {
+    "backend": "http",
+    "url": "",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "token": "${ENV:LLM_TOKEN}",
+    "timeout_s": 120,
+    "temperature": 0.2
+  },
+  "profiles": {
+    "chat": {
+      "_doc": "通用问答：llm/chat，关键词的 llm 复核也走这里",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:LLM_TOKEN}"
+    },
+    "detective_fast": {
+      "_doc": "快档（免费）：新闻 triage 打分、新闻归并、经理汇总并观点。判别/归并类，不需要推理。",
+      "model": "THUDM/GLM-4-9B-0414",
+      "token": "${ENV:LLM_TOKEN}",
+      "timeout_s": 60
+    },
+    "detective_deep": {
+      "_doc": "深档：宏观/技术分析师、辩论双方、经理终裁。要判断与论证，必须能推理。",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:LLM_TOKEN}"
+    },
+    "judge_pro": {
+      "_doc": "裁决档：风控闸门（Risk Manager）、审计驳回理由。错一次代价大，不省。",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:LLM_TOKEN}"
+    },
+    "audit": {
+      "_doc": "语义审计 L3：填了才会在 audit_level=llm 时烧 token",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:AUDIT_LLM_TOKEN}"
+    },
+    "test_plan": {
+      "_doc": "测试用例生成：auditor/test_plan",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:LLM_TOKEN}"
+    },
+    "judge": {
+      "_doc": "辩论裁决 / 关键词复核判定：只要 YES/NO",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:LLM_TOKEN}"
+    },
+    "debate": {
+      "_doc": "辩论档（第三个模型）：正方/反方辩手与质询方。用 V4-Pro 而不是 think 的 Flash——辩论要比判断席更会找漏洞、更敢反驳；嫌贵改回 Flash 即可，只动这一档。",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "token": "${ENV:LLM_TOKEN}"
+    }
+  },
+  "mcp": {
+    "_doc": "MCP 后端：填了 command + tool 就用 MCP，否则走 http",
+    "command": "${ENV:LLM_MCP_COMMAND}",
+    "tool": "${ENV:LLM_MCP_TOOL}"
+  },
+  "mcp_servers": {
+    "_doc": "MCP 服务清单（可选）：每个 key 是名字，值给 command/tool/env。给多端点场景用。",
+    "example": {
+      "command": "python my_chat_mcp_server.py",
+      "tool": "chat",
+      "env": {}
+    }
+  },
+  "pricing": {
+    "_doc": "估算花费用的单价表：每百万 token 的人民币价（闲时口径）。免费档填 0；缺项按 0 算并在报告里标「未定价」。",
+    "currency": "CNY",
+    "unit_tokens": 1000000,
+    "models": {
+      "deepseek-ai/DeepSeek-V4.1-Flash": {
+        "input": 1.0,
+        "cached_input": 0.02,
+        "output": 4.0,
+        "_doc": "DeepSeek 官方闲时价；高峰时段翻倍（工作日 9-12、14-18 点）"
+      },
+      "THUDM/GLM-4-9B-0414": {
+        "input": 0.0,
+        "cached_input": 0.0,
+        "output": 0.0,
+        "_doc": "硅基流动免费档"
+      },
+      "Qwen/Qwen3.5-9B": {
+        "input": 0.0,
+        "cached_input": 0.0,
+        "output": 0.0,
+        "_doc": "硅基流动免费档（较慢）"
+      },
+      "deepseek-ai/DeepSeek-V4-Pro": {
+        "input": 4.5,
+        "cached_input": 0.15,
+        "output": 13.5,
+        "_doc": "DeepSeek 官方闲时价的一半口径：高峰 9 / 0.3 / 27 元每百万，闲时减半；高峰时段（工作日 9-12、14-18 点）按 2 倍记"
+      }
+    }
+  }
+}

@@ -21,14 +21,13 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 from multi_agent.client import AgentRuntime                 # noqa: E402
 from multi_agent.coordinator import CoordinatorAgent         # noqa: E402
 from multi_agent.dbmanager import DBManager                  # noqa: E402
 from multi_agent.server import HubServer                     # noqa: E402
 
-from multi_agent.projects.game_server import GameServerProject, install  # noqa: E402
+from multi_agent.projects.netdev.game_server import GameServerProject, install  # noqa: E402
 
 TOKEN = "game-server-demo"
 EXAMPLE_DIR = Path(__file__).resolve().parent

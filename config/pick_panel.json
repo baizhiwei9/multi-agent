@@ -1,0 +1,207 @@
+{
+  "_doc": "选股面板：每个席位绑一个选股/择时技能，各自出名单，再由 merge 规则（不是模型）合并。三个要点：①技能绑在角色上（seats.<role>.skills[]），换席各读各的；②exec.cmd 只用 {repo}/{ctx}/{role}/{date}/{code} 占位符，私有数据路径由运行方经 env 注入（MAD_WS / AC1_SCRIPT），配置里不留绝对路径；③stdout 必须是 JSON——探针失败也回 {\"ok\": false, \"reason\": ...}，不编名单。",
+  "universe": {
+    "_doc": "同一局里所有席位必须同一交易日、同一股票池；探针各自回归自己的 as_of，run_pick 检查是否一致。",
+    "adjust": "qfq",
+    "note": "MAD 吃全 A 面板；AC1-VMD 只对 510300 给择时，不选股"
+  },
+  "merge": {
+    "_doc": "合并规则写死在代码里：①闸门（择时席的 stance）；②数据日校验（as_of 最早者为基准）；③候选池（并集去重，按几席命中+平均 rank 排，不要求重合）。逐票「能不能买」由 judge.py 的规则判，不由模型判。",
+    "min_consensus": 1,
+    "top": 15
+  },
+  "seats": {
+    "researcher_mad": {
+      "name": "研究员·MAD 周选股",
+      "focus": "只回答「这周买哪几只」：读 MAD 探针的名单，按 PEG 与缠论/SMC 命中给出 5 只以内，并指出最不放心的一只。不判断指数方向。",
+      "skills": [
+        {
+          "name": "MAD 周选股",
+          "path": "{repo}/examples/pick_panel/skills/mad/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1200,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/mad_probe.py --top 5",
+            "timeout_s": 180,
+            "max_output_chars": 3000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_ac1vmd": {
+      "name": "研究员·AC1-VMD 择时",
+      "focus": "只回答「今天能不能开仓」：读 AC1 状态、VMD 方向、MA40 三项，给出 hold/flat 与缺失条件。它不选股，不许替 MAD 挑票。",
+      "skills": [
+        {
+          "name": "AC1-VMD 趋势跟踪",
+          "path": "{skills}/ac1-vmd-trend/SKILL.md",
+          "sections": [
+            "适用场景",
+            "策略架构"
+          ],
+          "max_chars": 1400,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/ac1vmd_probe.py",
+            "timeout_s": 180,
+            "max_output_chars": 2000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_general_growth": {
+      "name": "研究员·将军成长股拓扑选股",
+      "focus": "只回答「哪几条方向、每方向拿哪只」：读将军探针名单，念出方向级 judge（聚集/扩散）、PE/净利增速与个股缠论状态；不改排序、不预测指数。",
+      "skills": [
+        {
+          "name": "将军成长股拓扑选股",
+          "path": "{repo}/examples/pick_panel/skills/general_growth/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1300,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/general_growth_probe.py --top 5",
+            "timeout_s": 180,
+            "max_output_chars": 3000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_consensus_gap": {
+      "name": "研究员·预期差（行业+个股）",
+      "focus": "只回答「哪些行业的盈利预期在上修、股价还没跟上」：读预期差探针名单，念出行业、较上月修正、次年增速、覆盖家数与 60 日涨幅；不改排序、不预测指数。",
+      "skills": [
+        {
+          "name": "预期差（行业+个股）",
+          "path": "{repo}/examples/pick_panel/skills/consensus_gap/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1400,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/consensus_gap_probe.py --top 5",
+            "timeout_s": 180,
+            "max_output_chars": 6000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_concept_scan": {
+      "name": "研究员·概念轮动选股",
+      "focus": "只回答「今天哪些强势概念里的个股有结构确认」：念漏斗三层数字与缠论标签；不给买卖点。",
+      "skills": [
+        {
+          "name": "concept_scan",
+          "path": "{repo}/examples/pick_panel/skills/concept_scan/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1300,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/picks_contract_probe.py --algo concept_scan --top 5",
+            "timeout_s": 120,
+            "max_output_chars": 6000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_longxia": {
+      "name": "研究员·龙虾缠论选股",
+      "focus": "只回答「行业顺风里哪些个股条件全过」：先念行业过均线个数，再报名单；纯个股模式要说明。",
+      "skills": [
+        {
+          "name": "longxia",
+          "path": "{repo}/examples/pick_panel/skills/longxia/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1300,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/picks_contract_probe.py --algo longxia --top 5",
+            "timeout_s": 120,
+            "max_output_chars": 6000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_wyckoff": {
+      "name": "研究员·威科夫吸筹买点",
+      "focus": "只回答「哪些票在吸筹且有结构确认」：念吸筹/行业/入选三层漏斗；score 是 VWAP 距离分不是强度分。",
+      "skills": [
+        {
+          "name": "wyckoff",
+          "path": "{repo}/examples/pick_panel/skills/wyckoff/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1300,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/picks_contract_probe.py --algo wyckoff --top 5",
+            "timeout_s": 120,
+            "max_output_chars": 6000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    },
+    "researcher_stock_pool": {
+      "name": "研究员·备选池/弃选池",
+      "focus": "只回答「当日群报告把哪些票计成备选、哪些计成弃选」：两个池子必须分开念，不许合成推荐名单。",
+      "skills": [
+        {
+          "name": "stock_pool",
+          "path": "{repo}/examples/pick_panel/skills/stock_pool/SKILL.md",
+          "sections": [
+            "你的用法（研究员席位）",
+            "硬规矩"
+          ],
+          "max_chars": 1300,
+          "exec": {
+            "cmd": "python3 {repo}/examples/pick_panel/picks_contract_probe.py --algo stock_pool --top 5",
+            "timeout_s": 120,
+            "max_output_chars": 6000,
+            "env": {
+              "PYTHONIOENCODING": "utf-8",
+              "TZ": "Asia/Shanghai"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

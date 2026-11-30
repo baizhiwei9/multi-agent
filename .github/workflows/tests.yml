@@ -1,0 +1,71 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject 声明 requires-python >=3.9，三档覆盖「声明的最低版本 / 常用 / 最新」。
+        # 注意：ubuntu-latest 已升到 26.04，那里没有 3.9 的预编译包
+        #（报错 "version '3.9' was not found for Ubuntu 26.04"），所以 3.9 固定钉在 22.04。
+        include:
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.11"
+            os: ubuntu-latest
+          - python-version: "3.12"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 技能真身在 techAnly-summary（public 仓）：checkout 进 workspace 子目录，再用 TECHANLY_ROOT
+      # 指给 skill_exec / skill_bind，{techanly} 就解析得到 —— CI 与本地读同一份 SKILL.md。
+      # 注意 path 不能写 `../techAnly-summary`：actions/checkout 要求路径在 $GITHUB_WORKSPACE 下
+      # （写 ../ 会直接报 "Repository path ... is not under ..." 并让整个 job 5 秒内红）。
+      - name: 拉技能库（public，技能真身在这里）
+        uses: actions/checkout@v4
+        with:
+          repository: baizhiwei9/techAnly-summary
+          path: techAnly-summary
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 安装（包本身零依赖）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest
+
+      - name: 跑测试
+        # -rs：把 skip 的原因打出来（以前加 -q 不带 -rs，skip 在日志里看不见，容易被当成绿）
+        env:
+          TECHANLY_ROOT: ${{ github.workspace }}/techAnly-summary
+        run: |
+          set -o pipefail
+          python -m pytest tests -q -p no:warnings --durations=10 -rs | tee pytest.log
+
+      - name: 不许靠 skip 变绿
+        # 外部依赖不许用 skip 糊过去：该断言「缺依赖时明确 degraded」，不是「跳过这条」。
+        # 真需要平台相关跳过时，在这里加白名单并写清理由，不要偷偷 skip。
+        run: |
+          if grep -qE '^SKIPPED' pytest.log; then
+            echo "::error::出现 skip：CI 不再验证这些用例（见下方清单）"
+            grep -E '^SKIPPED' pytest.log
+            exit 1
+          fi
+          echo "0 skipped"

@@ -127,3 +127,53 @@ def test_register_stock_only_adds_capability():
     out = rt.handlers[("stock_risk", "brief")]({"data": {"asset_class": "equity",
                                                           "risk_text": TEXT}}, {})
     assert out["ok"] is True
+
+def test_data_action_result_flat_shape_is_accepted():
+    """data/market_risk 的结果是平铺字段（score/text 在顶层），风控官要直接吃得下。"""
+    result = {"ok": True, "source": "data_hub.risk", "as_of": "2026-11-27",
+              "score": 49.1, "grade": "高风险", "position_cap": 20,
+              "red_flag_hit": True, "red_flags": [], "missing": [], "text": TEXT}
+    out = run_stock_action("brief", {"data": result, "asset_class": "equity"})
+    assert out["ok"] and out["risk_score"] == 49   # 回执按整数分（parse_brief 口径）
+    assert out["veto"] is True and out["position_cap"] == 20
+    assert "[MARKET_RISK_SCORE]" in out["brief"] and "总分 49.1 / 100" in out["brief"]
+
+
+def test_failed_fetch_is_treated_as_not_run():
+    """取数失败（ok:false）→ 没有文字版和分数 → 按未执行否决，仓位 0。"""
+    out = run_stock_action("brief", {"data": {"ok": False, "error": "DataHub 路径不存在"},
+                                     "asset_class": "equity"})
+    assert out["ok"] and out["veto"] is True and out["position_cap"] == 0
+    assert "未执行" in out["brief"]
+
+
+def test_missing_payload_self_fetches_official_action(monkeypatch):
+    """流水线只给空 risk_text/risk_score 时，风控官自己调 data/market_risk 取数。"""
+    from multi_agent.integrations import data_feed as D
+
+    called = {}
+
+    def fake(params):
+        called.update(params)
+        return {"ok": True, "source": "data_hub.risk", "as_of": "2026-11-27",
+                "score": 49.1, "grade": "高风险", "position_cap": 20,
+                "red_flag_hit": False, "missing": [], "text": TEXT}
+
+    monkeypatch.setattr(D, "market_risk", fake)
+    out = run_stock_action("brief", {"data": {"asset_class": "equity",
+                                              "risk_text": "", "risk_score": {}},
+                                     "as_of": "2026-11-27", "datahub_path": "/tmp/hub"})
+    assert called["datahub_path"] == "/tmp/hub" and called["as_of"] == "2026-11-27"
+    assert out["ok"] and out["risk_score"] == 49
+    assert out["veto"] is False and out["action"] == "reduce_30"
+
+
+def test_self_fetch_failure_is_not_run(monkeypatch):
+    """取数失败不让整步抛错：按 not_run 明确否决，仓位 0。"""
+    from multi_agent.integrations import data_feed as D
+
+    monkeypatch.setattr(D, "market_risk",
+                        lambda p: {"ok": False, "error": "DataHub 路径不存在"})
+    out = run_stock_action("brief", {"data": {"asset_class": "equity",
+                                              "risk_text": "", "risk_score": {}}})
+    assert out["ok"] and out["veto"] is True and out["position_cap"] == 0

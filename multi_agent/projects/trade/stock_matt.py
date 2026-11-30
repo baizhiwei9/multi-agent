@@ -16,9 +16,9 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional
 
-from .base import Project, RoleSpec
-from .news import NewsCollector, RuleNewsCollector
-from .reporter import MattReporter, Reporter
+from ..base import Project, RoleSpec
+from ...frameworks.news.collectors import NewsCollector, RuleNewsCollector
+from ..reporter import MattReporter, Reporter
 
 Executor = Callable[[str, str, Dict[str, Any], Dict[str, Any]], Any]
 
@@ -65,11 +65,15 @@ MATT_PIPELINE: Dict[str, Any] = {
         # 第二个风控官：股票专用（全市场风控评分 → 总仓位上限 + 红灯否决）。
         # 与上面的通用 risk 并存：通用管指数/流动性/结构，这个只管“全市场风险偏好”这一层，
         # 且明确不适用期货/债券，所以只挂在股票项目里。
+        # 风控评分由 stock_risk 自己取（零 token）：上层/技能已注入 risk_text /
+        # risk_score 就直接用；没注入才调 data/market_risk 现算（DataHub 官方两个接口）。
+        # 取不到时按 not_run 否决（仓位 0），但不让取数失败把整条流水线的审计级联跳过。
         {"name": "stock_risk", "capability": "stock_risk", "action": "brief",
          "params": {"data": {"asset_class": "equity",
                               "risk_text": "${params.risk_text}",
                               "risk_score": "${params.risk_score}"},
-                    "as_of": "${params.as_of}"},
+                    "as_of": "${params.as_of}",
+                    "datahub_path": "${params.datahub_path}"},
          "depends_on": ["validate"]},
 
         {"name": "stock_risk_review", "capability": "auditor", "action": "review_brief",
@@ -98,7 +102,7 @@ class StockMattProject(Project):
     pipeline = MATT_PIPELINE
     default_params = {"as_of": "", "hours": 24, "strict": False, "audit_level": "rule",
                       # 股票专用风控官输入：风控评分技能的文字版与其结构化字段
-                      "risk_text": "", "risk_score": {}}
+                      "risk_text": "", "risk_score": {}, "datahub_path": ""}
 
     roles = [
         RoleSpec("M1", ["info_collect"], "消息面：抓取 → 正则过滤 → 事件抽取"),
@@ -131,8 +135,8 @@ class StockMattProject(Project):
         self._fetch_news = fetch_news
         self._rules = rules
         self._reporter = reporter or MattReporter()
-        from ..integrations.adversary import PIPELINES
-        from ..integrations.equity_pick import PIPELINE as PICK_PIPELINE
+        from ...integrations.adversary import PIPELINES
+        from ...integrations.equity_pick import PIPELINE as PICK_PIPELINE
         self.extra_pipelines = (PIPELINES["equity_debate"], PICK_PIPELINE)
 
     def _handler(self, capability: str, action: str):
@@ -157,16 +161,16 @@ class StockMattProject(Project):
     def register(self, runtime: Any) -> None:
         super().register(runtime)
         client = getattr(runtime, "client", None)
-        from ..integrations.adversary import register as register_adversary
-        from ..integrations.debate import register as register_debate
-        from ..integrations.supervisor import register as register_supervisor
+        from ...integrations.adversary import register as register_adversary
+        from ...integrations.debate import register as register_debate
+        from ...integrations.supervisor import register as register_supervisor
 
         register_supervisor(runtime, client=client)
         register_debate(runtime, client=client)
         register_adversary(runtime)
-        from ..integrations.data_feed import register as register_data
-        from ..integrations.equity_pick import register as register_equity_pick
-        from ..integrations.risk import register_stock as register_stock_risk
+        from ...integrations.data_feed import register as register_data
+        from ...integrations.equity_pick import register as register_equity_pick
+        from ...integrations.risk import register_stock as register_stock_risk
         register_data(runtime)
         register_equity_pick(runtime, client=client)
         # 股票专用风控官只在股票项目注册；期货/债券项目仍用通用 risk
