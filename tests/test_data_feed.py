@@ -70,7 +70,8 @@ def test_unknown_action_and_register():
 
     D.register(Runtime())
     assert set(handlers) == {("data", a) for a in (
-        "catalog", "series", "metrics", "evidence", "valuation", "inventory", "moneyflow")}
+        "catalog", "series", "metrics", "evidence", "valuation", "inventory",
+        "moneyflow", "market_risk")}
 
 
 class _DataClient:
@@ -143,3 +144,54 @@ def test_no_default_datahub_path(monkeypatch):
     monkeypatch.delenv("DATAHUB_PATH", raising=False)
     out = D.series({"market": "index", "code": "801010"})
     assert out["ok"] is False and "DATAHUB_ROOT" in out["error"]
+
+
+def test_market_risk_passthrough_avoids_refetch():
+    """调用方已给文字版/评分时直接透传，不要求 DataHub 路径、不重复抓数。"""
+    out = D.run_action("market_risk", {"risk_text": "总分 49.1 / 100",
+                                       "risk_score": {"score": 49.1, "grade": "高风险",
+                                                      "position_cap": 20}})
+    assert out["ok"] and out["source"] == "caller"
+    assert out["score"] == 49.1 and out["grade"] == "高风险"
+    assert out["position_cap"] == 20 and out["text"].startswith("总分")
+
+
+def test_market_risk_unconfigured_is_explicit(monkeypatch):
+    """没有 DataHub 路径时明确报未配置，不能返回空分数冒充“低风险”。"""
+    monkeypatch.setattr(D, "DEFAULT_HUB", "")
+    out = D.market_risk({})
+    assert out["ok"] is False and "DataHub" in out["error"]
+
+
+def test_market_risk_fetches_official_interfaces(tmp_path, monkeypatch):
+    """从 DataHub 现算时，两个官方接口都调用，并把文字版原样带回。"""
+    import sys
+    import types
+
+    calls = {}
+
+    def score(as_of=None, overrides=None):
+        calls["score"] = as_of
+        return {"as_of": "20261127", "as_of_readable": "2026-11-27",
+                "score": 57.0, "grade": "高风险", "position_cap": 20,
+                "red_flag_hit": True, "red_flags": [], "missing": ["ivix"],
+                "weight_scale": 1.1494, "layers": {}, "coverage": {}}
+
+    def text(as_of=None, overrides=None):
+        calls["text"] = as_of
+        return "总分 57.0 / 100　档位：高风险　全市场总仓位上限 20%"
+
+    fake = types.ModuleType("data_hub.risk")
+    fake.market_risk_score = score
+    fake.market_risk_text = text
+    monkeypatch.setitem(sys.modules, "data_hub", types.ModuleType("data_hub"))
+    monkeypatch.setitem(sys.modules, "data_hub.risk", fake)
+    before = list(sys.path)
+    try:
+        out = D.market_risk({"datahub_path": str(tmp_path), "as_of": "2026-11-27"})
+    finally:
+        sys.path[:] = before
+    assert out["ok"] and out["source"] == "data_hub.risk"
+    assert out["score"] == 57.0 and out["red_flag_hit"] is True
+    assert out["text"].startswith("总分 57.0")
+    assert calls == {"score": "2026-11-27", "text": "2026-11-27"}

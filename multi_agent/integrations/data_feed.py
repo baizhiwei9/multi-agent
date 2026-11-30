@@ -31,6 +31,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -356,6 +357,71 @@ def moneyflow(params: Dict[str, Any]) -> Dict[str, Any]:
             "note": "字段随东财口径，未做统一改列"}
 
 
+# ───────────────────────────────────────────── 全市场风险偏好
+def market_risk(params: Dict[str, Any]) -> Dict[str, Any]:
+    """全市场风险偏好评分（DataHub `data_hub.risk` 官方口径）。
+
+    两个官方入口一次取齐：
+
+    · `market_risk_score()` → 数字（总分/档位/仓位上限/红灯/三层/逐因子）
+    · `market_risk_text()`  → 文字版（给 AI 直接读，逐字保留）
+
+    调用方若已拿到文字版或结构化评分（例如上层注入、技能已取过），原样透传，
+    **不重复抓数**；只有两者都缺时才从 DataHub 现算。路径未配置/不存在时明确失败，
+    不返回“没数据”冒充“低风险”。
+    """
+    p = params or {}
+    text = str(p.get("risk_text") or p.get("text") or "").strip()
+    given = p.get("risk_score") if isinstance(p.get("risk_score"), dict) else {}
+    if text or given:
+        score = _safe_num(given.get("score"))
+        return {
+            "ok": True, "source": "caller",
+            "as_of": p.get("as_of") or given.get("as_of") or "",
+            "as_of_readable": given.get("as_of_readable") or "",
+            "score": score,
+            "grade": given.get("grade") or "",
+            "position_cap": given.get("position_cap"),
+            "stance": given.get("stance") or "",
+            "red_flag_hit": given.get("red_flag_hit"),
+            "red_flags": given.get("red_flags") or [],
+            "layers": given.get("layers") or {},
+            "coverage": given.get("coverage") or {},
+            "weight_scale": given.get("weight_scale"),
+            "effective_weights": given.get("effective_weights") or {},
+            "missing": given.get("missing") or [],
+            "text": text,
+        }
+
+    hub = _hub_path(p)
+    if not hub:
+        return {"ok": False, "source": "data_hub.risk",
+                "error": "未配置 DataHub 路径（DATAHUB_PATH 或 datahub_path）；market_risk 需要 data_hub.risk"}
+    if not Path(hub).exists():
+        return {"ok": False, "source": "data_hub.risk", "error": f"DataHub 路径不存在：{hub}"}
+    if hub not in sys.path:
+        sys.path.insert(0, hub)
+    as_of = str(p.get("as_of") or "").strip() or None
+    overrides = p.get("overrides") if isinstance(p.get("overrides"), dict) else None
+    try:
+        from data_hub.risk import market_risk_score, market_risk_text
+        score = market_risk_score(as_of=as_of, overrides=overrides)
+        text = market_risk_text(as_of=as_of, overrides=overrides)
+    except Exception as exc:  # noqa: BLE001 —— 取数失败必须显式上报，不能降级成“无风险”
+        return {"ok": False, "source": "data_hub.risk",
+                "error": f"{type(exc).__name__}: {exc}"}
+    out = {"ok": True, "source": "data_hub.risk", "text": text}
+    out.update(score)
+    return out
+
+
+def _safe_num(v: Any) -> Optional[float]:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 # ───────────────────────────────────────────── Hub 接入
 def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                ) -> Dict[str, Any]:
@@ -373,6 +439,8 @@ def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]
         return inventory(params or {})
     if action == "moneyflow":
         return moneyflow(params or {})
+    if action == "market_risk":
+        return market_risk(params or {})
     raise ValueError(f"data 不支持的动作：{action}")
 
 
@@ -385,5 +453,5 @@ def register(runtime) -> None:
     ```
     """
     for action in ("catalog", "series", "metrics", "evidence",
-                   "valuation", "inventory", "moneyflow"):
+                   "valuation", "inventory", "moneyflow", "market_risk"):
         runtime.add_handler("data", action, lambda p, c, a=action: run_action(a, p, c))

@@ -404,6 +404,11 @@ LangGraph 的逐项对比、哪些学哪些不学，见 [docs/ORCHESTRATION.md](
 
 ### 6.8 风控官（risk_manager）与审计官的分工
 
+> 2026-11-30 起有两个风控官：通用 `risk_manager`（股票/期货/债券）与股票专用
+> `stock_risk_manager`（`stock_risk:brief`，只挂 `stock_matt`）。后者绑定「全市场风控评分」
+> 技能，输入取该技能的文字版，输出总仓位上限与红灯否决；期货/债券调用会返回
+> `not_applicable`，仍由通用风控官处理。协议见 docs/RISK_PROTOCOL.md §1.1。
+
 审计官判"这份产出能不能信"，风控官判"这个仓位该不该开、能开多大"。两者**只用结构化文本**通信：
 
 - 风控官 → `RISK_BRIEF v2.0`：regime / 五大指数信号 / 流动性 / 结构混沌 / 硬否决 / 建议动作；

@@ -5,7 +5,60 @@
 > 两者只用**结构化文本**通信，不共享内存对象；审计官有权把风控官的结论
 > 改成 `MODIFY` / `REJECT`，但**不能改写风控官的数字**。
 
-实现：`multi_agent/integrations/risk.py`（`RiskManager` / `Auditor` + 协议解析）。
+实现：`multi_agent/integrations/risk.py`（`RiskManager` / `StockRiskManager` / `Auditor` + 协议解析）。
+
+---
+
+## 1.1 两个风控官：通用的 `risk_manager` 与股票专用的 `stock_risk_manager`
+
+| | `risk_manager`（已有） | `stock_risk_manager`（本次新增） |
+|---|---|---|
+| 覆盖资产 | 股票 / 期货 / 债券 / both | **只股票**；期货、债券调用返回 `not_applicable` |
+| 依据 | 指数信号、流动性与保证金、结构混沌、硬否决七条 | **全市场风控评分**（情绪 32 + 估值 28 + 广度 40）的**文字版** |
+| 输出 | `RISK_BRIEF` 全段 | 同一骨架 + `[SCOPE]` / `[MARKET_RISK_SCORE]`（评分原文） |
+| 关键结论 | `risk_score` / `recommended_action` / `veto` | 总仓位上限 % + 红灯否决；不改多空方向 |
+| 注册 | `register(runtime)` → `risk:brief` | `register_stock(runtime)` → `stock_risk:brief` |
+| 挂载项目 | `futures_balance` / `stock_matt` | **只在 `stock_matt`**（股票交易链路） |
+
+为什么拆成两个：通用风控官要兼容期货保证金、交割、OI 这类口径，它对"全市场风险偏好"
+只能给通用结论；股票交易需要的是"今天 A 股风险偏好多少分 → 总仓位最多几成"这条专属闸门。
+两个角色并存，互不覆盖：`stock_matt` 流水线里 `risk` 与 `stock_risk` 各跑一遍，
+`risk_review` 与 `stock_risk_review` 分别复核，`audit` 同时依赖两份复核。
+
+### `stock_risk:brief` 入参
+
+```json
+{
+  "asset_class": "equity",
+  "as_of": "2026-11-30",
+  "risk_text": "<风控评分文字版原文，必填>",
+  "risk_score": {"score": 49.1, "position_cap": 20, "red_flag_hit": true,
+                  "missing": ["below_book"], "weight_scale": 1.0753},
+  "index_vix": {"沪深300": 21.3}
+}
+```
+
+- `risk_text` 取风控评分技能的 `market_risk_text()` 输出（A 股辩论面板侧由
+  `scripts/risk_score.py` 落成 `risk_score.json`），**逐字保留**在
+  `[MARKET_RISK_SCORE].text`，审计与人工可直接核对；
+- 结构化字段可省略：缺 `score/grade/position_cap/red_flag_hit` 时按文字版正则兜底
+  （`总分 X / 100`、`档位：Y　全市场总仓位上限 Z%`、`红灯检查：n / m 命中`）。
+
+### 分档与否决（与风控评分技能同一口径）
+
+| 总分 | 档位 | 仓位上限 | recommended_action |
+|---|---|---|---|
+| ≥75 | 低风险 | 80% | `full_open` |
+| 60~74 | 中低风险 | 60% | `open` |
+| 45~59 | 中性 | 40% | `reduce_30` |
+| <45 | 高风险 | 20% | `flat_only` |
+
+- **红灯命中**（融资单周 ≤-2% / 沪深300 PE 分位>80% / 全市场 MA60 线下>70%）→
+  `veto_triggered=true`，上限压到 20%，动作 `flat_only`；
+- **评分未执行**（`risk_text` 为空且无 `score`）→ `veto_triggered=true`，上限 **0%**，
+  动作 `flat_only`。**未执行不等于通过**，不许默认满仓；
+- 评分有缺失项时，文字版里的 `weight_scale` 与缺失清单要照抄进 `[MARKET_RISK_SCORE]`，
+  方便审计复算"缺失权重按比例分摊到 100%"。
 
 ---
 
