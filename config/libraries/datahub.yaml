@@ -1,0 +1,12 @@
+# 一个 YAML 一个库；文件名随意，name 才是库名（= query 的 library 参数）
+name: datahub
+title: DataHub 采集库（宏观 EDB 序列 + 微观指数/个股/概念日线）
+kind: python
+
+# entry 可以给多条，按序探测第一个存在的：
+#   1) 部署机用环境变量指定，不依赖仓库相对位置
+#   2) 同机开发时退回相对路径（相对 multi-agent 仓库根）
+entry:
+  - ${DATAHUB_API}
+  - ${DATAHUB_ROOT}/api.py
+  - ../../datahub/api.py
