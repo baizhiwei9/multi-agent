@@ -151,3 +151,65 @@ def test_mini_yaml_unset_env_expands_empty(monkeypatch):
 def test_mini_yaml_set_env_expands(monkeypatch):
     monkeypatch.setenv("DEMO_ROOT", "/opt/demo")
     assert reg.mini_yaml("entry: ${DEMO_ROOT}/api.py\n")["entry"] == "/opt/demo/api.py"
+
+# ─────────────────────────────── 按需挂载：没配置就跳过，配错仍启动即失败
+class _RT:
+    def __init__(self):
+        self.handlers = {}
+
+    def add_handler(self, cap, action, fn):
+        self.handlers[(cap, action)] = fn
+
+
+def test_register_if_configured_skips_when_dir_missing(tmp_path: Path):
+    rt = _RT()
+    assert reg.register_if_configured(rt, config_dir=str(tmp_path / "nope")) == {}
+    assert rt.handlers == {}
+
+
+def test_register_if_configured_skips_when_no_yaml(tmp_path: Path):
+    d = tmp_path / "empty"
+    d.mkdir()
+    rt = _RT()
+    assert reg.register_if_configured(rt, config_dir=str(d)) == {}
+    assert rt.handlers == {}
+
+
+def test_register_if_configured_mounts_when_present(libs):
+    rt = _RT()
+    mapping = reg.register_if_configured(rt, config_dir=str(libs))
+    assert mapping == {"fake": "python", "cmdb": "cmd"}
+    assert sorted(rt.handlers) == [("lib", "catalog"), ("lib", "query")]
+    assert rt.handlers[("lib", "catalog")]({}, None)["n"] == 2
+
+
+def test_register_if_configured_honours_env(monkeypatch, libs):
+    monkeypatch.setenv(reg.ENV_CONFIG_DIR, str(libs))
+    rt = _RT()
+    assert reg.register_if_configured(rt) == {"fake": "python", "cmdb": "cmd"}
+
+
+def test_register_if_configured_skips_uninstalled_python_lib(tmp_path: Path):
+    """可选库（DataHub 没装在本机）→ 跳过，不拖垮启动。"""
+    d = tmp_path / "opt"
+    d.mkdir()
+    (d / "x.yaml").write_text("name: x\nkind: python\nentry: /no/such/file.py\n", encoding="utf-8")
+    rt = _RT()
+    assert reg.register_if_configured(rt, config_dir=str(d)) == {}
+    assert rt.handlers == {}
+
+
+def test_register_if_configured_bad_structure_still_raises(tmp_path: Path):
+    d = tmp_path / "bad"
+    d.mkdir()
+    (d / "y.yaml").write_text("name: y\nkind: grpc\nentry: x\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        reg.register_if_configured(_RT(), config_dir=str(d))
+
+
+def test_load_yaml_expands_env_on_both_paths(tmp_path: Path, monkeypatch):
+    """装了 PyYAML 的机器也要展开 ``${VAR}``（#85 只修了 mini_yaml 兜底路径）。"""
+    monkeypatch.setenv("DEMO_API", "/opt/demo/api.py")
+    f = tmp_path / "d.yaml"
+    f.write_text("name: d\nkind: python\nentry:\n  - ${DEMO_API}\n  - ./x.py\n", encoding="utf-8")
+    assert reg.load_yaml(f)["entry"] == ["/opt/demo/api.py", "./x.py"]

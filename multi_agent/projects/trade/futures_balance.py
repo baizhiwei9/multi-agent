@@ -280,6 +280,9 @@ class FuturesBalanceProject(Project):
         register_supervisor(runtime, client=client)
         register_debate(runtime, client=client)
         register_adversary(runtime)
+        # 库层（config/libraries/*.yaml）：配了就挂 catalog/query，没配静默跳过
+        from ...integrations.library_registry import register_if_configured
+        register_if_configured(runtime)
 
     def news(self) -> Optional[NewsCollector]:
         if not self._enable_datahub:

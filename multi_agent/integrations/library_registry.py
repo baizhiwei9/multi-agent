@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import shlex
@@ -51,6 +52,11 @@ from typing import Any, Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_DIR = REPO_ROOT / "config" / "libraries"
+
+#: 覆盖配置目录：不设则用仓库内 `config/libraries`
+ENV_CONFIG_DIR = "MULTI_AGENT_LIB_CONFIG"
+
+LOG = logging.getLogger(__name__)
 
 CAPABILITY = "lib"
 ACTIONS = ("catalog", "query")
@@ -158,12 +164,25 @@ def mini_yaml(text: str) -> Dict[str, Any]:
     return root
 
 
+def _expand_deep(obj: Any) -> Any:
+    """递归展开字符串里的 ``${VAR}``：mini_yaml 与 PyYAML 两条路径行为一致。"""
+    if isinstance(obj, str):
+        return _expand_env(obj)
+    if isinstance(obj, list):
+        return [_expand_deep(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _expand_deep(v) for k, v in obj.items()}
+    return obj
+
+
 def load_yaml(path: Path) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     try:
         import yaml  # type: ignore
         data = yaml.safe_load(text)
-        return data or {}
+        # PyYAML 不会展开 ``${VAR}``（mini_yaml 里由 _scalar 完成）；
+        # 两条路径必须同一套语义，否则“装了 PyYAML 的机器”会静默失效。
+        return _expand_deep(data or {})
     except ImportError:
         return mini_yaml(text)
 
@@ -191,7 +210,15 @@ class LibrarySpec:
         return None
 
 
-def load_specs(config_dir: Optional[str] = None) -> Dict[str, LibrarySpec]:
+def load_specs(config_dir: Optional[str] = None,
+               skip_unresolved: bool = False) -> Dict[str, LibrarySpec]:
+    """读目录下所有 YAML。
+
+    ``skip_unresolved=True``：python 库的 entry 一个都不存在时**跳过这个库**
+    （用于"可选外部仓库"，如 DataHub 不一定装在同一台机器）；
+    默认 ``False`` 时抛 ``FileNotFoundError``（启动即失败）。
+    其它配置错误（kind 拼错、entry 缺字段）两种情况都抛。
+    """
     d = Path(config_dir).resolve() if config_dir else DEFAULT_CONFIG_DIR
     if not d.exists():
         raise FileNotFoundError(f"库配置目录不存在：{d}")
@@ -210,6 +237,9 @@ def load_specs(config_dir: Optional[str] = None) -> Dict[str, LibrarySpec]:
         spec = LibrarySpec(name=name, title=str(cfg.get("title") or name), kind=kind,
                            entries=entries, source=fp.name)
         if kind == "python" and spec.resolve() is None:
+            if skip_unresolved:
+                LOG.info("跳过库 %s：python entry 都不存在 %s", name, entries)
+                continue
             raise FileNotFoundError(
                 f"{fp.name}: python 库 {name} 的 entry 一个都不存在：{entries}")
         specs[name] = spec
@@ -291,7 +321,7 @@ def call(spec: LibrarySpec, action: str, params: Dict[str, Any]) -> Dict[str, An
 # ───────────────────────────────────────────── 动作
 def catalog(library: Optional[str] = None, q: Optional[str] = None,
             config_dir: Optional[str] = None) -> Dict[str, Any]:
-    specs = load_specs(config_dir)
+    specs = load_specs(config_dir, skip_unresolved=True)
     rows: List[Dict[str, Any]] = []
     for name, spec in specs.items():
         if library and name != library:
@@ -316,7 +346,7 @@ def catalog(library: Optional[str] = None, q: Optional[str] = None,
 
 def query(library: str = "", dataset: str = "", config_dir: Optional[str] = None,
           **params: Any) -> Dict[str, Any]:
-    specs = load_specs(config_dir)
+    specs = load_specs(config_dir, skip_unresolved=True)
     spec = specs.get(library)
     if spec is None:
         return {"ok": False, "error": "unknown_library", "library": library,
@@ -335,7 +365,8 @@ def query(library: str = "", dataset: str = "", config_dir: Optional[str] = None
 
 
 def libraries(config_dir: Optional[str] = None) -> Dict[str, Any]:
-    specs = load_specs(config_dir)
+    # 列清单是诊断用途：可选库（如 DataHub）没装时不应把 CLI 弄崩
+    specs = load_specs(config_dir, skip_unresolved=True)
     return {"ok": True, "n": len(specs),
             "libraries": [{"name": s.name, "title": s.title, "kind": s.kind,
                            "actions": s.action_list, "config": s.source}
@@ -350,7 +381,8 @@ def _safe(fn, params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def register_all(runtime, config_dir: Optional[str] = None,
-                 capability: str = CAPABILITY) -> Dict[str, str]:
+                 capability: str = CAPABILITY,
+                 skip_unresolved: bool = False) -> Dict[str, str]:
     """把所有 YAML 声明的库挂成一个能力（默认 `lib`），只有 catalog/query 两个动作。
 
     配置有问题在这里就抛，做到"启动即失败"，而不是第一次查询才发现。
@@ -361,9 +393,36 @@ def register_all(runtime, config_dir: Optional[str] = None,
     register_all(runtime, capability="lib2")    # 想分两套权限时换个能力名
     ```
     """
-    specs = load_specs(config_dir)
+    specs = load_specs(config_dir, skip_unresolved=skip_unresolved)
     runtime.add_handler(capability, "catalog",
                         lambda p, c: _safe(lambda **kw: catalog(config_dir=config_dir, **kw), p))
     runtime.add_handler(capability, "query",
                         lambda p, c: _safe(lambda **kw: query(config_dir=config_dir, **kw), p))
     return {name: s.kind for name, s in specs.items()}
+
+
+def register_if_configured(runtime, config_dir: Optional[str] = None,
+                           capability: str = CAPABILITY) -> Dict[str, str]:
+    """按需挂载：**没装就跳过，配置写错仍然抛错**。
+
+    与 :func:`register_all` 的区别只有一处宽容度：python 库的 entry 一个都不
+    存在时（如 DataHub 不在这台机器上）跳过这个库，其它库照挂；目录不存在或
+    目录里没有 `*.yaml` 时返回空 dict，进程照常起。
+
+    结构错误不受宽容：缺 `entry`、`kind` 拼错、YAML 语法坏 → 照样抛错，不让
+    问题拖到第一次查询。
+
+    目录解析顺序：显式 `config_dir` → 环境变量 `MULTI_AGENT_LIB_CONFIG`
+    → 仓库内 `config/libraries`。
+    """
+    raw = config_dir or os.environ.get(ENV_CONFIG_DIR) or str(DEFAULT_CONFIG_DIR)
+    d = Path(os.path.expanduser(raw)).resolve()
+    if not d.is_dir():
+        return {}
+    if not (sorted(d.glob("*.yaml")) + sorted(d.glob("*.yml"))):
+        return {}
+    specs = load_specs(str(d), skip_unresolved=True)
+    if not specs:
+        return {}
+    return register_all(runtime, config_dir=str(d), capability=capability,
+                        skip_unresolved=True)

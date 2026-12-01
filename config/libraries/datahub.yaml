@@ -9,4 +9,5 @@ kind: python
 entry:
   - ${DATAHUB_API}
   - ${DATAHUB_ROOT}/api.py
+  - ../../datahub-multi-tier/api.py
   - ../../datahub/api.py

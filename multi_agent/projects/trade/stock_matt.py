@@ -175,6 +175,9 @@ class StockMattProject(Project):
         register_equity_pick(runtime, client=client)
         # 股票专用风控官只在股票项目注册；期货/债券项目仍用通用 risk
         register_stock_risk(runtime)
+        # 库层（config/libraries/*.yaml）：配了就挂 catalog/query，没配静默跳过
+        from ...integrations.library_registry import register_if_configured
+        register_if_configured(runtime)
 
     def news(self) -> Optional[NewsCollector]:
         return RuleNewsCollector(rules=self._rules, fetch=self._fetch_news)
