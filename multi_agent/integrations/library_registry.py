@@ -78,6 +78,19 @@ def _strip_comment(line: str) -> str:
     return "".join(out)
 
 
+_ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def _expand_env(v: str) -> str:
+    """展开 ``${VAR}`` / ``$VAR``；**未设置的变量展开为空串**（README 承诺的行为）。
+
+    ``os.path.expandvars`` 会原样保留 ``${UNSET}``，导致 ``entry`` 里出现一个
+    看起来像路径的字符串，``resolve()`` 白试一遍；空串则被 load_specs 过滤掉。
+    """
+    return _ENV_RE.sub(lambda m: os.environ.get(m.group(1) or m.group(2), ""), v)
+
+
 def _scalar(v: str) -> Any:
     v = v.strip()
     if v[:1] in "\"'" and v[-1:] == v[:1] and len(v) >= 2:
@@ -95,7 +108,7 @@ def _scalar(v: str) -> Any:
         return float(v)
     if v.startswith("[") and v.endswith("]"):
         return [_scalar(x) for x in v[1:-1].split(",") if x.strip()]
-    return os.path.expandvars(v)
+    return _expand_env(v)
 
 
 def mini_yaml(text: str) -> Dict[str, Any]:
@@ -126,9 +139,15 @@ def mini_yaml(text: str) -> Dict[str, Any]:
             continue
         if body.startswith("- "):
             item = body[2:].strip()
-            if ":" in item and item[:1] not in "\"'":
-                k, _, v = item.partition(":")
-                cur_item = {k.strip(): _scalar(v)}
+            # 列表项里的扁平 map（``- name: x``）才拆键值；``http://…`` 这类带
+            # 冒号的入口是**标量**，按 map 拆会变成 {"http": "//127.0.0.1:8800/lib"}
+            k = item.partition(":")[0].strip() if ":" in item else ""
+            is_map = (bool(k) and item[:1] not in "\"'"
+                      and not _URI_RE.match(item)
+                      and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]*", k) is not None)
+            if is_map:
+                _, _, v = item.partition(":")
+                cur_item = {k: _scalar(v)}
                 root[cur_key].append(cur_item)
             else:
                 root[cur_key].append(_scalar(item))

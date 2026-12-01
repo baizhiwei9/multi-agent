@@ -128,3 +128,26 @@ actions: [catalog, query]
     assert data["title"] == "带 # 号 的标题"
     assert data["entry"][1] == "./demo.py"
     assert data["actions"] == ["catalog", "query"]
+
+
+def test_mini_yaml_http_entry_is_scalar():
+    """``http://host:port/path`` 是标量，不能因为含冒号被拆成 map。"""
+    data = reg.mini_yaml("name: h\nkind: http\nentry:\n  - http://127.0.0.1:8800/lib\n")
+    assert data["entry"] == ["http://127.0.0.1:8800/lib"]
+
+
+def test_mini_yaml_list_map_still_parsed():
+    data = reg.mini_yaml("items:\n  - name: a\n    v: 1\n")
+    assert data["items"] == [{"name": "a", "v": 1}]
+
+
+def test_mini_yaml_unset_env_expands_empty(monkeypatch):
+    """README：未设置的 ``${VAR}`` 视为空、自动跳过下一条（而不是留字面量）。"""
+    monkeypatch.delenv("DEMO_API", raising=False)
+    data = reg.mini_yaml("entry:\n  - ${DEMO_API}\n  - ./demo.py\n")
+    assert data["entry"] == ["", "./demo.py"]
+
+
+def test_mini_yaml_set_env_expands(monkeypatch):
+    monkeypatch.setenv("DEMO_ROOT", "/opt/demo")
+    assert reg.mini_yaml("entry: ${DEMO_ROOT}/api.py\n")["entry"] == "/opt/demo/api.py"
