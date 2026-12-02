@@ -94,6 +94,39 @@ def provider_of(host: str) -> str:
     return ""
 
 
+def provider_of_model(model: str) -> str:
+    """按配置把模型名映射回它实际跑的端点，看是哪一家。
+
+    混用端点时全局 `endpoint` 只代表 `chat` 档，辩论档可能跑在另一家；同一模型名
+    两家单价差约 2.7 倍，所以成交价要逐行按模型判。同一模型被多个档指向不同家时
+    返回空串——不确定就不猜，退回全局口径。
+    """
+    name = str(model or "").strip()
+    if not name:
+        return ""
+    try:
+        from ..integrations import llm as llm_layer
+        cfg = llm_layer.load_config()
+    except Exception:  # noqa: BLE001 - 记账不该弄崩主流程
+        return ""
+    found = set()
+    for profile in (cfg.get("profiles") or {}):
+        try:
+            prof = llm_layer.profile_config(profile) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        if str(prof.get("model") or "") != name:
+            continue
+        try:
+            host = urllib.parse.urlparse(str(prof.get("url") or "")).hostname or ""
+        except Exception:  # noqa: BLE001
+            host = ""
+        one = provider_of(host)
+        if one:
+            found.add(one)
+    return found.pop() if len(found) == 1 else ""
+
+
 def cost_of(model: str, prompt: int, cached: int, completion: int,
             table: Optional[Dict[str, Any]] = None,
             provider: Optional[str] = None) -> tuple[float, bool]:
@@ -159,21 +192,30 @@ class UsageLedger:
         self.calls += other.calls
 
     def summary(self, table: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """给图/报告用的汇总：逐模型 token + 金额 + 合计。"""
+        """给图/报告用的汇总：逐模型 token + 金额 + 合计。
+
+        混用两家端点时逐行按模型选价（`provider_of_model`），不拿 `chat` 档的端点
+        一刀切——否则跑在官方的那一档会按硅基单价记，反过来也一样。
+        """
         table = price_table() if table is None else table
         endpoint = endpoint_host()
         provider = provider_of(endpoint)
         rows: List[Dict[str, Any]] = []
         missing: List[str] = []
         total = 0.0
+        seen_providers = {provider} if provider else set()
         for row in sorted(self.rows.values(),
                           key=lambda r: (-(r["prompt"] + r["completion"]), r["model"])):
+            row_provider = provider_of_model(row["model"]) or provider
+            if row_provider:
+                seen_providers.add(row_provider)
             amount, priced = cost_of(row["model"], row["prompt"], row["cached"],
-                                     row["completion"], table, provider=provider or None)
+                                     row["completion"], table, provider=row_provider or None)
             if not priced:
                 missing.append(row["model"])
             total += amount
             rows.append({**row, "cost": amount, "priced": priced,
+                         "provider": row_provider,
                          "total": row["prompt"] + row["completion"]})
         return {
             "rows": rows,
@@ -184,6 +226,7 @@ class UsageLedger:
             "unit_tokens": UNIT_TOKENS,
             "endpoint": endpoint,
             "provider": provider,
+            "providers": sorted(seen_providers),
         }
 
 
