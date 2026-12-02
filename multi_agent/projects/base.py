@@ -70,7 +70,9 @@ class Project:
     # 审计官用哪套 profile；None 表示不审计
     audit_project: Optional[str] = None
     # 流水线默认参数（可被调用方覆盖）
-    default_params: Dict[str, Any] = field(default_factory=dict)
+    # 注意：Project 不是 dataclass，这里不能写 field(default_factory=dict)，
+    # 否则类属性会是一个 Field 对象，describe() 一读就 TypeError（角色项目尤其容易踩）。
+    default_params: Dict[str, Any] = {}
     # 额外流水线：同一项目提供多套流程（如"简版"与"多轮评议版"），install 时一并装入
     extra_pipelines: Sequence[Dict[str, Any]] = ()
 

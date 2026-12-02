@@ -22,6 +22,16 @@ from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# 仓库根放到 sys.path[0]：机器上可能装着另一份 multi_agent（旧 clone 的 editable
+# install），直接跑会静默导入旧代码，看不到本仓改动。
+for _p in Path(__file__).resolve().parents:
+    if (_p / "multi_agent" / "__init__.py").is_file():
+        _root = str(_p)
+        if _root in sys.path:
+            sys.path.remove(_root)
+        sys.path.insert(0, _root)
+        break
+
 from multi_agent.client import AgentRuntime                 # noqa: E402
 from multi_agent.coordinator import CoordinatorAgent         # noqa: E402
 from multi_agent.dbmanager import DBManager                  # noqa: E402
@@ -97,7 +107,7 @@ def run(quiet: bool = False, ticket: Optional[str] = None,
         runtime.append(rt_db)
 
         # 业务 + 框架角色一个进程（dev 并发 3 以吃下扇出）
-        caps = ["producer", "dev", "report", "supervisor", "auditor", "server_risk"]
+        caps = ["producer", "dev", "report", "supervisor", "auditor", "server_risk", "logger"]
         worker = AgentRuntime(srv.url, "gs-worker", project.manifests(capabilities=caps),
                               token=TOKEN, concurrency=4, poll_wait=1)
         project.register(worker)

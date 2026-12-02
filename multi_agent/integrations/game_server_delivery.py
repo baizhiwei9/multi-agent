@@ -358,6 +358,23 @@ class GameServerReporter:
             lines.append("- 未生成文件清单")
         lines.append("")
 
+        # ---- 日志官：第三份输出（日志 + 调用框架图），与报告一起交
+        log = ctx.get("log") or {}
+        lines += ["## 日志与调用框架图", ""]
+        if log:
+            counts = log.get("counts") or {}
+            lines.append(f"- 本次遗憾：新增 {counts.get('new', 0)} / "
+                         f"复发 {counts.get('reopened', 0)} / "
+                         f"仍未解决 {counts.get('open', 0)}（跨 run 累积）")
+            for item in [i for i in (log.get("items") or []) if isinstance(i, dict)][:3]:
+                lines.append(f"- {item.get('id')} · {item.get('category')} · "
+                             f"{item.get('subject')}")
+            lines.append("- 明细：`logger_log.md`；调用框架图：`pipeline_map.png`；"
+                         "台账：`logger_backlog.json`（下次运行先看未解决项）")
+        else:
+            lines.append("- 本次未接日志官（流水线没有 logger 步骤）")
+        lines.append("")
+
         # ---- 未决项
         lines += ["## 未决项", ""]
         unresolved: List[str] = []
@@ -446,6 +463,17 @@ def build_delivery(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         artifacts += list(params["artifacts"])
     entries += copy_artifacts(out_dir, artifacts)
 
+    # 日志官的第三份输出随包交付：日志 + 调用框架图 + 台账。
+    # 它们已经由 logger 写进 out_dir；这里只登记进 manifest，报告里再指一次路。
+    for name, kind in (("logger_log.md", "report"), ("pipeline_map.png", "image"),
+                       ("pipeline_map.json", "evidence"),
+                       ("logger_backlog.json", "evidence")):
+        path = os.path.join(out_dir, name)
+        if os.path.isfile(path):
+            entries.append({"path": name, "kind": kind,
+                            "bytes": os.path.getsize(path),
+                            "sha256": sha256_file(path)})
+
     context = {
         "title": params.get("title"),
         "as_of": params.get("as_of"),
@@ -457,6 +485,7 @@ def build_delivery(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         "gate": params.get("gate") or {},
         "pack": params.get("pack") or {},
         "ledger": params.get("ledger") or {},
+        "log": params.get("log") or {},
         "repo_root": params.get("repo_root"),
         "out_dir": out_dir,
         "manifest": {"count": len(entries),

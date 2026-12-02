@@ -39,6 +39,8 @@ MAX_WORKSTREAMS = 8
 GAME_SERVER_PIPELINE: Dict[str, Any] = {
     "name": "game_server_release",
     "project": "game-server",
+    # 跑完由 Coordinator 用最终终态重画一次调用框架图（logger 出的是中途快照）
+    "render_map": True,
     "description": "开发报告 → 拆包 → 并行开发 → 经理送审 → 审计（协议/代码/迁移/配置）"
                    " → 风控门（回放/容量/回滚） → 发布包",
     "steps": [
@@ -107,6 +109,25 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
                          "chars": 0, "delivered": True}]},
          "depends_on": ["gate"]},
 
+        # 9.5) 日志官：经理台账之后、Reporter 之前接一次。
+        #     自动收步骤失败/跳过/降级与显式 regrets，产出 logger_log.md +
+        #     pipeline_map.png（调用框架图），台账跨 run 累积。
+        {"name": "log", "capability": "logger", "action": "record",
+         "params": {"out_dir": "${params.out_dir}",
+                    "backlog": "${params.logger_backlog}",
+                    "project": "game-server",
+                    "pipeline": "game_server_release",
+                    "regrets": "${params.regrets}",
+                    "resolved": "${params.resolved_regrets}",
+                    "parts": {"pack": "${steps.pack.result}",
+                              "audit": "${steps.audit.result}",
+                              "gate": "${steps.gate.result}",
+                              "dev": "${steps.dev.result}",
+                              "spec": "${steps.spec_gate.result}",
+                              "ledger": "${steps.ledger.result}"}},
+         "depends_on": ["ledger"], "run_on_skipped": True,
+         "with_run_state": True, "timeout_s": 120},
+
         # 10) 报告官：代码补丁 + 报告 + manifest（sha256）+ 证据
         #     规范门不过时 ledger/test_plan 都被跳过，本步仍要出"未拆包"报告
         {"name": "report", "capability": "report", "action": "build",
@@ -118,9 +139,10 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
                     "audit": "${steps.audit.result}",
                     "gate": "${steps.gate.result}",
                     "ledger": "${steps.ledger.result}",
+                    "log": "${steps.log.result}",
                     "repo_root": "${params.repo_root}",
                     "out_dir": "${params.out_dir}"},
-         "depends_on": ["ledger", "test_plan"], "run_on_skipped": True},
+         "depends_on": ["ledger", "test_plan", "log"], "run_on_skipped": True},
 
         # 11) 发布记录入库（唯一 DB 入口）
         {"name": "store", "capability": "db", "action": "write",
@@ -282,6 +304,11 @@ class GameServerProject(Project):
         "canary_pct": 5,
         "economy": {"faucet_daily_cap": 0, "inflation_daily_pct": 1.2},
         "strict": True,
+        # 日志官：遗憾可显式从 params 传入（Balis AI / 技能跑完主动交）；
+        # 台账默认落在 out_dir，需要跨 ticket 累积时显式给 logger_backlog
+        "logger_backlog": None,
+        "regrets": [],
+        "resolved_regrets": [],
     }
 
     roles = [
@@ -297,6 +324,8 @@ class GameServerProject(Project):
                  "风控官：容量/确定性回放/回滚/灰度/经济闸门（框架实现）"),
         RoleSpec("report", ["build"],
                  "报告官：发布报告 + manifest（sha256）+ 证据落盘"),
+        RoleSpec("logger", ["record", "status", "resolve"],
+                 "日志官：经理台账之后、报告之前记遗憾，出台账与调用框架图（框架实现）"),
         RoleSpec("db", ["write"], "唯一数据库入口（DBManager 提供）"),
     ]
 
@@ -413,8 +442,10 @@ class GameServerProject(Project):
         from ...integrations.game_server_audit import register as register_game_audit
         from ...integrations.game_server_risk import register as register_server_risk
         from ...integrations.game_server_spec import register_spec, register_test_plan
+        from ...integrations.logger import register as register_logger
 
         register_supervisor(runtime, client=client)   # pack / ledger 零 token
+        register_logger(runtime)                      # logger/record|status|resolve（0 token）
         register_game_audit(runtime)                  # auditor/code
         register_server_risk(runtime)                 # server_risk/gate|capacity|replay
         register_spec(runtime)                        # producer/spec_check（前置门）

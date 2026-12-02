@@ -46,6 +46,12 @@
       "model": "deepseek-ai/DeepSeek-V4.1-Flash",
       "token": "${ENV:LLM_TOKEN}"
     },
+    "logger": {
+      "_doc": "日志官归纳档：只把遗憾台账压成下一步动作，用中档模型（Flash）即可，不用辩论档的 V4-Pro。默认不调用（logger 的 llm=true 才走）。",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "token": "${ENV:LLM_TOKEN}",
+      "timeout_s": 90
+    },
     "debate": {
       "_doc": "辩论档（第三个模型）：正方/反方辩手与质询方。用 V4-Pro 而不是 think 的 Flash——辩论要比判断席更会找漏洞、更敢反驳；嫌贵改回 Flash 即可，只动这一档。",
       "model": "deepseek-ai/DeepSeek-V4-Pro",
