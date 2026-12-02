@@ -231,3 +231,21 @@ def test_on_exceed_warn_does_not_flip_verdict(tmp_path, monkeypatch):
     assert rep.as_dict()["counts"]["soft"] >= 1
     soft = [f for f in rep.findings if getattr(f, "soft", False)]
     assert any(f.code == "too_many_citations" for f in soft)
+
+# 1b. 空 RISK_BRIEF 不许伪造成审计判决（issue #15）
+def test_review_brief_rejects_empty_brief():
+    with pytest.raises(ValueError):
+        A.run_action("review_brief", {"brief": {"ok": False,
+                                                "error": "risk/brief 需要 params.data"}})
+
+
+def test_review_brief_rejects_blank_string():
+    with pytest.raises(ValueError):
+        A.run_action("review_brief", {"report": "   "})
+
+
+def test_risk_auditor_rejects_empty_brief():
+    from multi_agent.integrations.risk import Auditor as RiskAuditor
+
+    with pytest.raises(ValueError):
+        RiskAuditor().audit("", {}, {})
