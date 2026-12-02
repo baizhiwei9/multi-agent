@@ -1,0 +1,144 @@
+"""按模型记账 + 折算花费。
+
+为什么单独一层
+--------------
+一局讨论会调很多次模型，各档（fast / deep / debate / judge）用的模型不同，
+`usage` 是逐次回包里带的，跑完就散了。这里把它按**模型**累计成一份账：
+
+    ledger = UsageLedger()
+    ledger.add("研究员·宏观", res["usage"])
+    ledger.summary()   # -> {"rows": [...], "total": 0.0123, "missing": [...]}
+
+口径（写清楚，避免夸大）
+------------------------
+- token 一律用**端点回包里真实的 usage**，不按字符数估算；没回 usage 的调用不计入。
+- 金额 = (未命中输入 × input + 命中缓存 × cached_input + 输出 × output) / 1_000_000，
+  单价取 `config/llm.json` 的 `pricing.models`（每百万 token 的人民币价，闲时口径）。
+- 表里没有的模型按 0 计，并进 `missing`——报告里标「未定价」，不假装算出来了。
+- 这是**估算**：不含高峰翻倍、不含重试、不含被截断后重发的那部分。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+UNIT_TOKENS = 1_000_000
+
+#: 没配 pricing 时的兜底：全部按 0 计，但保留 token 数字
+_EMPTY_TABLE: Dict[str, Any] = {}
+
+
+def price_table() -> Dict[str, Any]:
+    """读 `config/llm.json` 的 `pricing.models`；读不到就空表（不抛异常）。"""
+    try:
+        from ..integrations import llm as llm_layer
+        cfg = llm_layer.load_config()
+    except Exception:  # noqa: BLE001 - 记账不该弄崩主流程
+        return {}
+    table = (cfg.get("pricing") or {}).get("models")
+    return table if isinstance(table, dict) else {}
+
+
+def currency() -> str:
+    try:
+        from ..integrations import llm as llm_layer
+        cfg = llm_layer.load_config()
+        return str((cfg.get("pricing") or {}).get("currency") or "CNY")
+    except Exception:  # noqa: BLE001
+        return "CNY"
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def cost_of(model: str, prompt: int, cached: int, completion: int,
+            table: Optional[Dict[str, Any]] = None) -> tuple[float, bool]:
+    """返回 `(金额, 是否已定价)`。未定价按 0 计并标记，不编一个价格出来。"""
+    table = price_table() if table is None else table
+    price = table.get(model)
+    if not isinstance(price, dict):
+        return 0.0, False
+    cached = min(max(cached, 0), max(prompt, 0))
+    amount = ((prompt - cached) * float(price.get("input") or 0)
+              + cached * float(price.get("cached_input") or 0)
+              + completion * float(price.get("output") or 0)) / UNIT_TOKENS
+    return amount, True
+
+
+@dataclass
+class UsageLedger:
+    """按「模型」累计：同一模型被几个环节用过，合并成一行。"""
+
+    rows: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    calls: int = 0
+
+    def add(self, caller: str, usage: Any, model: str = "") -> None:
+        if not isinstance(usage, dict):
+            return
+        name = str(usage.get("model") or model or "").strip() or "未知模型"
+        prompt = _int(usage.get("prompt_tokens") or usage.get("prompt"))
+        cached = _int(usage.get("cached_tokens") or usage.get("cached"))
+        completion = _int(usage.get("completion_tokens") or usage.get("completion"))
+        if not (prompt or cached or completion):
+            return
+        row = self.rows.setdefault(name, {
+            "model": name, "prompt": 0, "cached": 0, "completion": 0,
+            "calls": 0, "callers": [],
+        })
+        row["prompt"] += prompt
+        row["cached"] += min(cached, prompt) if prompt else cached
+        row["completion"] += completion
+        row["calls"] += 1
+        tag = str(caller or "").strip()
+        if tag and tag not in row["callers"]:
+            row["callers"].append(tag)
+        self.calls += 1
+
+    def merge(self, other: "UsageLedger") -> None:
+        for row in other.rows.values():
+            self.rows.setdefault(row["model"], {
+                "model": row["model"], "prompt": 0, "cached": 0,
+                "completion": 0, "calls": 0, "callers": [],
+            })
+            mine = self.rows[row["model"]]
+            for key in ("prompt", "cached", "completion", "calls"):
+                mine[key] += int(row.get(key) or 0)
+            for tag in row.get("callers") or []:
+                if tag not in mine["callers"]:
+                    mine["callers"].append(tag)
+        self.calls += other.calls
+
+    def summary(self, table: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """给图/报告用的汇总：逐模型 token + 金额 + 合计。"""
+        table = price_table() if table is None else table
+        rows: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        total = 0.0
+        for row in sorted(self.rows.values(),
+                          key=lambda r: (-(r["prompt"] + r["completion"]), r["model"])):
+            amount, priced = cost_of(row["model"], row["prompt"], row["cached"],
+                                     row["completion"], table)
+            if not priced:
+                missing.append(row["model"])
+            total += amount
+            rows.append({**row, "cost": amount, "priced": priced,
+                         "total": row["prompt"] + row["completion"]})
+        return {
+            "rows": rows,
+            "total": total,
+            "currency": currency(),
+            "missing": missing,
+            "calls": self.calls,
+            "unit_tokens": UNIT_TOKENS,
+        }
+
+
+def from_usage(usage: Any, model: str = "", caller: str = "") -> "UsageLedger":
+    """只有一个总 usage（老路径/别处来的）时，用它可以拼一份单行账。"""
+    ledger = UsageLedger()
+    ledger.add(caller, usage, model=model)
+    return ledger
