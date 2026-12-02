@@ -148,15 +148,28 @@ def _resolve_token(value: Any) -> Tuple[str, str]:
 def profile_config(name: str = "chat") -> Dict[str, Any]:
     """`default` + `profiles[name]` 合并并解引用；返回 `{backend,url,model,token,token_source,...}`。
 
-    `token` 没在配置里填时，按顺序回落 `LLM_TOKEN` / `AUDIT_LLM_TOKEN`（兼容旧部署）。
+    `token` **留空**（没填 / 空串）时按顺序回落 `LLM_TOKEN` / `AUDIT_LLM_TOKEN`（兼容旧部署）。
+    但显式写了 `${ENV:X}` 而 X 没设时**不回退**：那是有意指定的一家 Key，拿别家 Key 去打
+    这家端点只会 401，还可能把 A 家的 Key 发给 B 家。此时 `token_missing_env` 标出缺的变量名，
+    由 `resolve()` 直接降级并说明原因。
     """
     cfg = load_config()
     merged = dict(cfg.get("default") or {})
     prof = (cfg.get("profiles") or {}).get(name)
     if isinstance(prof, dict):
         merged.update({k: v for k, v in prof.items() if not str(k).startswith("_")})
-    token, token_source = _resolve_token(merged.get("token"))
-    if not token:
+    raw_token = merged.get("token")
+    token, token_source = _resolve_token(raw_token)
+    #: 只看 **profile 自己** 写的 token：default 里的 `${ENV:LLM_TOKEN}` 是全局兜底，
+    #: 它没设时仍按老规矩回落 LLM_TOKEN / AUDIT_LLM_TOKEN；profile 显式写的那一家才严格。
+    declared_env = ""
+    own_token = prof.get("token") if isinstance(prof, dict) else None
+    if isinstance(own_token, str):
+        text = own_token.strip()
+        if text.startswith("${ENV:") and text.endswith("}"):
+            declared_env = text[6:-1].strip()
+    token_missing_env = declared_env if (declared_env and not token) else ""
+    if not token and not token_missing_env:
         for var in ("LLM_TOKEN", "AUDIT_LLM_TOKEN"):
             if os.environ.get(var):
                 token, token_source = os.environ[var], f"env:{var}"
@@ -168,6 +181,8 @@ def profile_config(name: str = "chat") -> Dict[str, Any]:
         "model": _deref(merged.get("model")),
         "token": token,
         "token_source": token_source,
+        #: 非空表示配置里写了 `${ENV:名字}` 但环境变量没设 —— 这一档不回退别家 Key。
+        "token_missing_env": token_missing_env,
         "timeout_s": merged.get("timeout_s"),
     }
     mcp = cfg.get("mcp") or {}
@@ -188,6 +203,7 @@ def describe_config() -> Dict[str, Any]:
             "model": prof["model"],
             "token_env": ("configured" if prof["token"] else ""),
             "token_source": prof["token_source"],
+            "token_missing_env": prof.get("token_missing_env") or "",
         }
     return {"path": cfg.get("_path"), "local_path": cfg.get("_local_path") or "",
             "enabled": bool(cfg.get("enabled")),
@@ -202,8 +218,13 @@ def status() -> Dict[str, Any]:
     只报"有没有 / 从哪来"，不回显 Key 本身。
     """
     info = describe_config()
-    ready = [n for n, p in info["profiles"].items() if p["url"]]
+    ready = [n for n, p in info["profiles"].items()
+             if p["url"] and not p.get("token_missing_env")]
     info["ready_profiles"] = ready
+    #: 显式写了 `${ENV:X}` 但 X 没设的档：端点是有的，但调用会直接降级
+    info["missing_token_env"] = {n: p["token_missing_env"]
+                                 for n, p in info["profiles"].items()
+                                 if p.get("token_missing_env")}
     info["hint"] = (
         "没有可用端点：把 url/model 填进 config/llm.json，Key 写 config/llm.local.json"
         "（或 export LLM_TOKEN）；也可以在 llm.local.json 里整块覆盖 profiles.chat。"
@@ -234,8 +255,12 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
     url = _normalize_url(url)
     model = (model or cfg.get("model") or os.environ.get("LLM_MODEL")
              or os.environ.get("AUDIT_LLM_MODEL", ""))
-    token = (token or cfg.get("token") or os.environ.get("LLM_TOKEN")
-             or os.environ.get("AUDIT_LLM_TOKEN", ""))
+    token = token or cfg.get("token")
+    if not token and not cfg.get("token_missing_env"):
+        token = os.environ.get("LLM_TOKEN") or os.environ.get("AUDIT_LLM_TOKEN", "")
+    if not token and cfg.get("token_missing_env"):
+        # 这一档显式指定了自家 Key 而它没配：别拿 LLM_TOKEN 顶上（跨家 Key 必 401）
+        return None
     timeout = float(timeout or _limits().timeout_s)
     temperature = cfg.get("temperature")   # 不填就用端点默认；填了才发，避免改变旧行为
 
@@ -365,6 +390,11 @@ def resolve(params: Optional[Dict[str, Any]] = None,
         if fn is None:
             return None, "mcp", "mcp 后端未配置：config/llm.json 的 mcp.command+tool，或 LLM_MCP_*"
         return fn, "mcp", ""
+    missing_env = str(prof.get("token_missing_env") or "")
+    if missing_env and not p.get("token"):
+        return None, "http", (f"Key 未配置：profiles.{profile}.token 引用了 ${{ENV:{missing_env}}}，"
+                              "但环境变量没设；这一档显式指定了自己的 Key，不回退 LLM_TOKEN"
+                              "（避免把别家 Key 发到这家端点）")
     fn = http_caller(p.get("url"), p.get("model"), p.get("token"), p.get("timeout_s"),
                      profile=profile)
     if fn is None:
@@ -463,6 +493,10 @@ def _tool_resolve(p: Dict[str, Any],
                              "或由调用方传 tool_caller（测试/示例用）")
     model = str(p.get("model") or prof.get("model") or "")
     token = str(p.get("token") or prof.get("token") or "")
+    missing_env = str(prof.get("token_missing_env") or "")
+    if not token and missing_env and not p.get("token"):
+        return None, "http", (f"Key 未配置：profiles.{profile}.token 引用了 ${{ENV:{missing_env}}}，"
+                              "但环境变量没设；这一档显式指定了自己的 Key，不回退 LLM_TOKEN")
     timeout = float(p.get("timeout_s") or _limits().timeout_s)
 
     def _call(messages, tools) -> Dict[str, Any]:

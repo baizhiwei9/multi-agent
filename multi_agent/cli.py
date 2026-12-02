@@ -389,7 +389,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             for name, prof in info["profiles"].items():
                 url = prof["url"] or "-"
                 model = prof["model"] or "-"
-                print(f"  {name:10s} url={url:40s} model={model:24s} key={prof['token_source']}")
+                extra = (f"  缺 ${{ENV:{prof['token_missing_env']}}}"
+                         if prof.get("token_missing_env") else "")
+                print(f"  {name:10s} url={url:40s} model={model:24s} "
+                      f"key={prof['token_source']}{extra}")
             if not info["ready_profiles"]:
                 print(info["hint"])
         return 0

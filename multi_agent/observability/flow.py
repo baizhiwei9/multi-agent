@@ -784,8 +784,11 @@ def _cost_panel(d: ImageDraw.ImageDraw, box: Tuple[float, float, float, float],
     note = "口径：端点回包 usage × config/llm.json 单价（每百万 token）；估算，不含高峰翻倍与重试"
     if len(providers) > 1:
         note += f" · 混用端点 {' + '.join(providers)}（各按自家单价）"
-    elif providers or endpoint:
-        note += f" · 端点 {endpoint or providers[0]}"
+    elif endpoint:
+        note += f" · 端点 {endpoint}"
+    elif providers:
+        # 只知道是哪一家、不知道具体 host（例如端点由别处注入）时，别把 provider 名写成 host
+        note += f" · 按 {providers[0]} 价目"
     if missing:
         note += f"；未定价按 0 计：{_elide('、'.join(missing), f_tiny, d, w * 0.4)}"
     d.text((x1 + 18, y + 26), _elide(note, f_tiny, d, right - (x1 + 18)),

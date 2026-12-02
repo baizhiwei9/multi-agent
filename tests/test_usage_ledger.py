@@ -177,3 +177,20 @@ def test_summary_prices_each_row_by_its_own_endpoint(monkeypatch):
     assert round(by_model["flash"]["cost"], 6) == 12.0
     assert round(out["total"], 6) == 16.5
     assert out["providers"] == ["deepseek", "siliconflow"]
+
+
+def test_providers_lists_only_providers_actually_used(monkeypatch):
+    """只跑了官方那一档时，别因为 chat 档端点也去把「混用」标出来。"""
+    table = {
+        "pro": {"input": 12.0, "cached_input": 1.0, "output": 24.0},
+        "deepseek:pro": {"input": 4.5, "cached_input": 0.15, "output": 13.5},
+    }
+    led = UsageLedger()
+    led.add("辩论", {"prompt_tokens": 1_000_000, "completion_tokens": 0}, model="pro")
+    monkeypatch.setattr(cost_mod, "endpoint_host", lambda: "api.siliconflow.cn")
+    monkeypatch.setattr(cost_mod, "provider_of_model", lambda m: "deepseek")
+
+    out = led.summary(table)
+    assert out["providers"] == ["deepseek"]
+    assert out["provider"] == "siliconflow"       # 全局端点信息仍保留，二者不混
+    assert round(out["total"], 6) == 4.5

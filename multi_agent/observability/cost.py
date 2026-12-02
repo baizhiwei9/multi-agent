@@ -196,6 +196,9 @@ class UsageLedger:
 
         混用两家端点时逐行按模型选价（`provider_of_model`），不拿 `chat` 档的端点
         一刀切——否则跑在官方的那一档会按硅基单价记，反过来也一样。
+
+        `providers` 只列**实际用到的**那几家（由 row 推出），不复读 `chat` 档端点：
+        否则只跑了一家的账也会被标成「混用端点」。
         """
         table = price_table() if table is None else table
         endpoint = endpoint_host()
@@ -203,7 +206,7 @@ class UsageLedger:
         rows: List[Dict[str, Any]] = []
         missing: List[str] = []
         total = 0.0
-        seen_providers = {provider} if provider else set()
+        seen_providers: set = set()
         for row in sorted(self.rows.values(),
                           key=lambda r: (-(r["prompt"] + r["completion"]), r["model"])):
             row_provider = provider_of_model(row["model"]) or provider
