@@ -25,11 +25,19 @@ def test_three_tiers_point_to_expected_models(monkeypatch):
 
 
 def test_endpoint_not_hardcoded_in_repo():
-    """端点写进仓库默认值会让「未配置」路径失效（CI 里变 401 Token invalid）。"""
+    """端点写进仓库默认值会让「未配置」路径失效（CI 里变 401 Token invalid）。
+
+    唯一例外是 `debate`：它有意跨到 DeepSeek 官方端点（url/token 都写在自己这一档），
+    其余档必须留空、由 `LLM_URL` 决定；这里把这个例外写进断言，防止别处再顺手写死。
+    """
     raw = Path("config/llm.json").read_text(encoding="utf-8")
     assert "api.siliconflow.cn" not in raw
     cfg = L.load_config()
     assert not (cfg.get("default") or {}).get("url")
+    for name, prof in (cfg.get("profiles") or {}).items():
+        if name == "debate" or not isinstance(prof, dict):
+            continue
+        assert not str(prof.get("url") or "").strip(), f"profiles.{name} 不应写死端点"
 
 
 def test_higher_tiers_never_silently_fall_back_to_cheap():

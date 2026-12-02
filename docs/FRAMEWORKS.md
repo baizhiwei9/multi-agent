@@ -143,6 +143,11 @@ Key 三种填法，按场景选：
 | 环境变量引用 | `"token": "${ENV:LLM_TOKEN}"` | 要提交仓库、CI 注入 |
 | 留空回落 | `"token": ""` | 沿用旧部署的 `LLM_TOKEN` / `AUDIT_LLM_TOKEN` |
 
+显式写了 `${ENV:X}` 而 X 没设时**不会**回退 `LLM_TOKEN`：这通常意味着这一档要跨到另一家端点
+（例如 `debate` 走 DeepSeek 官方），拿硅基 Key 过去只会 401，还可能把 Key 发给另一家；
+此时 `llm-status` 的 `token_missing_env` 会标出缺的变量名，该档直接降级。只有 `token: ""`
+（或根本没写）才走 `LLM_TOKEN` / `AUDIT_LLM_TOKEN` 回落。
+
 **不想让明文 Key 出现在主配置里**：复制 `config/llm.local.example.json` 成
 `config/llm.local.json`，把 Key 填进去。同名字段覆盖主配置，文件不进仓库，也不用 export。
 也可以只写需要覆盖的那一小段：
