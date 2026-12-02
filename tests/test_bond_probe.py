@@ -49,8 +49,14 @@ def test_probe_outputs_decision_and_self_proof():
     except Exception as exc:  # noqa: BLE001
         assert _missing_dep(exc), f"探针失败但没点名缺什么：{exc!r}"
         return
-    assert out["window"] == 250
+    assert out["window_requested"] == 250
     assert 0 <= out["pct_250d"] <= 1
+    if out["sufficient"]:
+        assert out["window"] == 250
+    else:
+        # 库内历史不足 250 日：不许静默把 N 日分位当 250 日算，必须在 note 里点名
+        assert 0 < out["window"] < 250
+        assert "样本不足" in out.get("note", ""), f"样本不足却没说：{out}"
     assert out["decision"] in ("做陡", "做平", "观察", "无信号")
     assert "data_home" in out and out["data_home"]
     if "fund_dir" in out:
