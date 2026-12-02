@@ -145,26 +145,35 @@ python examples/detective_panel/run_topic.py "今天有什么预定事件会影�
 |---|---|---|---|
 | `detective_fast` | `THUDM/GLM-4-9B-0414` | 新闻 triage 打分、关键词复核 | 判别/归并，不需要推理；硅基流动免费档 |
 | `detective_deep` | `deepseek-ai/DeepSeek-V4.1-Flash` | 行业分析师、经理（Supervisor） | 要判断与论证，必须能推理 |
-| `debate` | `deepseek-ai/DeepSeek-V4-Pro` | 正方/反方辩手、Debate 质询方 | 单独一档、单独一个模型：辩论要比判断席更会挑漏洞 |
+| `debate` | `deepseek-reasoner`（DeepSeek 官方，Pro 档） | 正方/反方辩手、Debate 质询方 | 单独一档、单独一个模型；这一档跨到官方端点，闲时单价约为硅基 Pro 的 1/2.7 |
 | `judge_pro` | `deepseek-ai/DeepSeek-V4.1-Flash` | 风控/审计裁决、终审 | 裁决要稳，Flash 够用且便宜 |
 
-模型映射放 `config/llm.json`（可提交），**Key 只放环境变量或 `config/llm.local.json`**（已 gitignore）；
-**端点也别写进仓库**（`url` 留空，由 `LLM_URL` 给），否则「未配置模型」这条降级路径就测不出来了：
+模型映射放 `config/llm.json`（可提交），**Key 只放环境变量或 `config/llm.local.json`**（已 gitignore）。
+**端点默认不写进仓库**（`url` 留空，由 `LLM_URL` 给），否则「未配置模型」这条降级路径就测不出来了；
+唯一例外是 `debate`：这一档要跨到 DeepSeek 官方端点，`url` 因此写死在配置里，是有意的跨端点档。
 
 ```json
 // config/llm.json
 {"profiles": {
   "detective_fast": {"model": "THUDM/GLM-4-9B-0414"},
   "detective_deep": {"model": "deepseek-ai/DeepSeek-V4.1-Flash"},
-  "debate":         {"model": "deepseek-ai/DeepSeek-V4-Pro"},
+  "debate":         {"url": "https://api.deepseek.com/v1",
+                     "model": "deepseek-reasoner",
+                     "token": "${ENV:DEEPSEEK_TOKEN}"},
   "judge_pro":      {"model": "deepseek-ai/DeepSeek-V4.1-Flash"}
 }}
 ```
 
 ```bash
-export LLM_URL=https://api.siliconflow.cn/v1
-export LLM_TOKEN=sk-...
+export LLM_URL=https://api.siliconflow.cn/v1   # 其余档：硅基
+export LLM_TOKEN=sk-...                        # 硅基 Key
+export DEEPSEEK_TOKEN=sk-...                   # 官方 Key（只有辩论档用）
 ```
+
+> 混用端点时，成本表逐行按该行模型实际所在的端点选价（两家各按自家单价），图脚注会标「混用端点」。
+> 不配 `DEEPSEEK_TOKEN` 时，`debate` 档会回落到 `LLM_TOKEN` 去打官方端点，鉴权失败后按 `degraded`
+> 降级（这一档不记账）；建议配专用 Key，别依赖回落。官方高峰（工作日 9-12 / 14-18）输出
+> 27 元/百万 token，比硅基的 24 还贵，长辩论尽量避开这段。
 
 > 三档是**三个模型**，不是「三档共用两个模型」。辩论换模型只改 `debate` 这一档，
 > 不动判断席；嫌 Pro 贵，把它改回 Flash 即可。
