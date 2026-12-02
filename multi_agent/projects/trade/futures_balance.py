@@ -101,6 +101,7 @@ BALANCE_PIPELINE: Dict[str, Any] = {
 
 DEBATE_PIPELINE: Dict[str, Any] = {
     "name": "futures_balance_debate",
+    "render_map": True,
     "description": ("多轮评议版：双路新闻 → 协调官初筛 → 采集官⇄审计官（默认 ≤10 轮）"
                     " → 报告 + 风控 → 审计 → 终审；无重大新闻时评议直接 SKIPPED"),
     "steps": [
@@ -151,9 +152,29 @@ DEBATE_PIPELINE: Dict[str, Any] = {
                     "pack": "${steps.supervisor_pack.result}"},
          "depends_on": ["debate"]},
 
+        # 经理台账之后、报告之前接日志官：把本轮失败/跳过/降级与显式遗憾
+        # 记进跨 run 台账，并顺手出调用框架图（零 token）。
+        {"name": "log", "capability": "logger", "action": "record",
+         "params": {"out_dir": "${params.out_dir}",
+                    "backlog": "${params.logger_backlog}",
+                    "project": "futures-balance",
+                    "pipeline": "futures_balance_debate",
+                    "regrets": "${params.regrets}",
+                    "resolved": "${params.resolved_regrets}",
+                    "parts": {"build": "${steps.build.result}",
+                              "news": "${steps.news_balance.result}",
+                              "events": "${steps.news_event.result}",
+                              "screen": "${steps.moderator_screen.result}",
+                              "debate": "${steps.debate.result}",
+                              "ledger": "${steps.supervisor_ledger.result}",
+                              "risk": "${steps.risk.result}"}},
+         "depends_on": ["supervisor_ledger"], "with_run_state": True,
+         "timeout_s": 120},
+
         {"name": "report", "capability": "E", "action": "report",
-         "params": {"commodity": "${params.commodity}"},
-         "depends_on": ["supervisor_ledger"]},
+         "params": {"commodity": "${params.commodity}",
+                    "log": "${steps.log.result}"},
+         "depends_on": ["supervisor_ledger", "log"]},
 
         {"name": "risk", "capability": "risk", "action": "brief",
          "params": {"data": "${params.market_data}", "asset_class": "futures"},
@@ -188,7 +209,9 @@ class FuturesBalanceProject(Project):
         """商品多空辩论流水线（延迟导入：PIPELINES 在 integrations 侧，避免模块环）。"""
         from ...integrations.adversary import PIPELINES
         return PIPELINES["commodity_debate"]
-    default_params = {"commodity": "copper", "hours": 24, "audit_level": "rule"}
+    default_params = {"commodity": "copper", "hours": 24, "audit_level": "rule",
+                      "out_dir": None, "logger_backlog": None,
+                      "regrets": [], "resolved_regrets": []}
 
     roles = [
         RoleSpec("A", ["build_sheet", "fetch_official", "inventory"],
@@ -214,6 +237,8 @@ class FuturesBalanceProject(Project):
                  "（LLM 优先、规则兜底），不绑定具体 Agent"),
         RoleSpec("supervisor", ["pack", "handoff", "ledger"],
                  "管理员/监理：把报告与采集稿压成送审件交给审计官，记送审台账"),
+        RoleSpec("logger", ["record", "status", "resolve"],
+                 "日志官：经理台账之后、报告之前记遗憾（缺口/可开发/可优化），出台账与调用框架图"),
     ]
 
     def __init__(self, executor: Optional[Executor] = None,
@@ -253,7 +278,7 @@ class FuturesBalanceProject(Project):
         `integrations.supervisor` 与 `integrations.debate` 注册；不能落到
         executor 桩上，否则 `project agent` 起出来的是空壳（动作永远 degraded）。
         """
-        builtin = {"supervisor", "moderator", "debate", "adversary"}
+        builtin = {"supervisor", "moderator", "debate", "adversary", "logger"}
         out = {r.name: {a: self._handler(r.name, a) for a in r.actions}
                for r in self.role_specs() if r.name not in builtin}
         # 新闻采集：没注入 executor 时用项目自己的采集官。
@@ -275,11 +300,13 @@ class FuturesBalanceProject(Project):
         client = getattr(runtime, "client", None)
         from ...integrations.adversary import register as register_adversary
         from ...integrations.debate import register as register_debate
+        from ...integrations.logger import register as register_logger
         from ...integrations.supervisor import register as register_supervisor
 
         register_supervisor(runtime, client=client)
         register_debate(runtime, client=client)
         register_adversary(runtime)
+        register_logger(runtime)      # logger/record|status|resolve（0 token）
 
     def news(self) -> Optional[NewsCollector]:
         if not self._enable_datahub:

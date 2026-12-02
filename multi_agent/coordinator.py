@@ -230,6 +230,11 @@ class Coordinator:
 
                 try:
                     params = _resolve(step.get("params") or {}, ctx)
+                    # 需要"看整轮运行成色"的步骤（日志官）由协调者注入只读快照：
+                    # 步骤名 / 角色 / 依赖 / 终态 / 错误 / 是否降级，不含结果正文。
+                    if step.get("with_run_state"):
+                        params = dict(params or {})
+                        params["_run"] = self._run_context(run_id, by_name)
                     task = self.client.submit(
                         step["capability"], step["action"], params,
                         timeout_s=float(step.get("timeout_s") or 300),
@@ -278,6 +283,11 @@ class Coordinator:
                 pending.clear()
                 failed = True
 
+        # 流水线声明了 render_map：跑完再用**最终**终态覆盖一次调用框架图。
+        # 日志官出图时 Reporter 还没跑，图上会写着"待跑"；这里补上真实结果。
+        # 必须在 _finish 之前：否则客户端看到终态就去读 manifest，会读到旧哈希。
+        if spec.get("render_map"):
+            self._render_pipeline_map(run_id, by_name, spec)
         self._finish(run_id, "failed" if failed else "succeeded")
 
     # ---------- 断点续跑（对应 LangGraph 的 checkpointer） ----------
@@ -611,6 +621,61 @@ class Coordinator:
     def _snapshot(self, run_id: str) -> Dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._runs[run_id])
+
+    def _render_pipeline_map(self, run_id: str, by_name: Dict[str, Dict[str, Any]],
+                             spec: Dict[str, Any]) -> None:
+        """把最终调用框架图写到 `<params.out_dir>/pipeline_map.png`。
+
+        图不是交付硬门槛：失败只记 warning，不影响 run 终态与报告。
+        """
+        try:
+            out_dir = (self._snapshot(run_id).get("params") or {}).get("out_dir")
+            if not out_dir:
+                return
+            from .observability.pipeline_map import refresh_manifest, render_run
+
+            render_run(self._run_context(run_id, by_name),
+                       os.path.join(str(out_dir), "pipeline_map.png"),
+                       title=f"调用框架图 · {spec.get('name') or ''}")
+            refresh_manifest(str(out_dir))   # 图重画后同步 manifest/checksums
+        except Exception as exc:  # noqa: BLE001 - 画图失败不能改 run 结论
+            with self._lock:
+                run = self._runs[run_id]
+                run.setdefault("warnings", []).append(
+                    {"step": "pipeline_map", "reason": f"{type(exc).__name__}: {exc}"})
+                snap = copy.deepcopy(run)
+            self._persist(snap)
+
+    def _run_context(self, run_id: str, by_name: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """给日志官一类步骤的只读运行快照（零 token、不含结果正文）。
+
+        为什么不把 `ctx["steps"]` 整个塞进 params：上游结果可能有几万字，
+        过 Hub 一次就翻倍；日志官只需要"哪一步失败/跳过/降级、为什么"。
+        """
+        with self._lock:
+            run = copy.deepcopy(self._runs[run_id])
+        steps: List[Dict[str, Any]] = []
+        for name, meta in by_name.items():
+            rec = run["steps"].get(name) or {}
+            result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+            steps.append({
+                "name": name,
+                "capability": meta.get("capability"),
+                "action": meta.get("action"),
+                "depends_on": list(meta.get("depends_on") or []),
+                "state": rec.get("state", "pending"),
+                "error": rec.get("error"),
+                "reason": rec.get("reason"),
+                "when_error": rec.get("when_error"),
+                "degraded": bool(result.get("degraded")),
+                "degraded_reason": result.get("reason"),
+            })
+        return {"run_id": run_id, "pipeline": run.get("pipeline"),
+                "state": run.get("state"),
+                "params": {k: v for k, v in (run.get("params") or {}).items()
+                           if not str(k).startswith("_")},
+                "steps": steps,
+                "warnings": run.get("warnings") or []}
 
 
 class CoordinatorAgent:

@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | **Manager** | `coordinator` + `rendezvous` | 编排 DAG、派任务、收结果；兼 NAT 打洞协调（观测公网地址、交换 endpoint、中继回退） |
 | **DBManager** | `db` | 唯一 SQLite 入口（WAL + `BEGIN IMMEDIATE` + 文件锁），所有读写都经它 |
-| **Worker** | `A/B/T/F/Q/E/J`、`macro/micro`、`mcp`… | 只做本地业务逻辑，执行完回 `result`；可多个、可一进程绑多角色 |
+| **Worker** | `A/B/T/F/Q/E/J`、`macro/micro`、`mcp`、`logger`… | 只做本地业务逻辑，执行完回 `result`；可多个、可一进程绑多角色。`logger` 是零 token 的日志官 |
 
 约束：Manager 不执行业务、DBManager 不编排、Worker 不直连数据库；三者都通过 Hub 的
 `capability/action` 协议说话。Worker 数量按负载加，Manager/DBManager 各一个即可。
@@ -387,7 +387,7 @@ SQLite BEGIN IMMEDIATE + WAL  ← 事务边界
 | 期货收支平衡表 | `FuturesBalanceProject` | A/B/T/F/Q/C/D/E/J | `balance_sheet` | DataHub `futures_news` | 7 段式 |
 | 股票 A 股日报 | `StockMattProject` | M1..M5 + news/J | `stock` | 正则规则（零 token） | 日报 |
 | 最小示例 | `MinimalReportProject` | collect/render | 无 | 无 | 最小模板 |
-| 游戏服务端 | `GameServerProject` | producer/dev/supervisor/auditor/server_risk/report | `game_server` | 无（工单驱动） | 发布评审 |
+| 游戏服务端 | `GameServerProject` | producer/dev/supervisor/auditor/server_risk/**logger**/report | `game_server` | 无（工单驱动） | 发布评审 + 调用框架图 + 日志 |
 
 ```bash
 multi-agent project list                      # 四个项目 + 角色/流水线/审计
@@ -435,8 +435,14 @@ verdict = Auditor().review(brief, proposal, market_data)    # 文本
    ─► coordinator 拆包 ─► dev×N（并行改代码）   ─► auditor/test_plan（按接口生成用例）
    ─► 经理 supervisor/pack ─► 审计官 auditor/code（读文档/协议/代码/迁移/配置）
    ─► 风控官 server_risk/gate（容量/确定性回放/回滚/灰度/经济）
+   ─► 日志官 logger/record（遗憾台账 + pipeline_map.png 调用框架图）
    ─► 报告官 report/build（release_report.md + manifest.json + checksums.sha256）
 ```
+
+> **三件产物**：报告、**调用框架图**、日志分开落盘，互不替代。日志官把
+> 「DataHub 取不到 / 步骤降级 / 送审被截断 / 还能再开发」记成跨 run 台账，
+> 下次运行先看未解决项。规则、命令契约与中档模型配置见
+> [docs/LOGGER.md](docs/LOGGER.md)。
 
 - 接口规范 `interface-spec/1.0`：字段（接口ID/调用方/方法/路径/鉴权/幂等/错误码）、
   命名、版本、重复、回调验签都要合规；**纯程序 0 token 校验**，不合格就停在报告阶段，

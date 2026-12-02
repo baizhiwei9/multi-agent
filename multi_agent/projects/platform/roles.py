@@ -69,6 +69,25 @@ class ServerRiskProject(RoleProject):
         register(runtime)
 
 
+class LoggerProject(RoleProject):
+    name = "logger"
+    title = "日志官"
+    description = ("记录本次运行的遗憾：数据/能力缺口、可继续开发、可继续优化；"
+                   "跨 run 台账 + 调用框架图（0 token）")
+    capability = "logger"
+    actions = ("record", "status", "resolve")
+    role_description = ("日志官：把上游失败/跳过/降级与显式遗憾记成可追溯台账，"
+                        "下次运行先看未解决项")
+
+    def handlers(self) -> Dict[str, Dict[str, Any]]:
+        return {}
+
+    def register_builtin(self, runtime: Any) -> None:
+        from ...integrations.logger import register
+
+        register(runtime)
+
+
 class LLMGatewayProject(RoleProject):
     name = "llm-gateway"
     title = "模型通道"

@@ -22,8 +22,8 @@ from .example_min import MinimalReportProject
 from .flows import check_capabilities, register_flow, required_capabilities
 from .netdev import (BugCollectProject, BugTriageProject, BugfixDevProject,
                      BugfixReportProject, GAME_SERVER_PIPELINE, GameServerProject)
-from .platform import (AuditorProject, LLMGatewayProject, ServerRiskProject,
-                       SupervisorProject)
+from .platform import (AuditorProject, LLMGatewayProject, LoggerProject,
+                       ServerRiskProject, SupervisorProject)
 from .reporter import (BalanceSheetReporter, MarkdownReporter, MattReporter,
                        Reporter)
 from .trade import (BALANCE_PIPELINE, MATT_PIPELINE, BalanceSheetProject,
@@ -43,6 +43,7 @@ BUILTIN = (
     BugCollectProject, BugTriageProject, BugfixDevProject, BugfixReportProject,
     # 平台角色
     AuditorProject, SupervisorProject, ServerRiskProject, LLMGatewayProject,
+    LoggerProject,
 )
 
 
@@ -69,6 +70,7 @@ __all__ = [
     "BugfixDevProject", "BugfixReportProject", "GAME_SERVER_PIPELINE",
     # 平台角色
     "AuditorProject", "SupervisorProject", "ServerRiskProject", "LLMGatewayProject",
+    "LoggerProject",
     # 编排
     "register_flow", "required_capabilities", "check_capabilities",
     # 最小示例

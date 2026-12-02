@@ -208,7 +208,10 @@ def test_debate_pipeline_and_roles():
     assert steps["supervisor_pack"]["capability"] == "supervisor"
     assert steps["debate"]["depends_on"] == ["supervisor_pack"]
     assert steps["supervisor_ledger"]["depends_on"] == ["debate"]
-    assert steps["report"]["depends_on"] == ["supervisor_ledger"]
+    assert steps["report"]["depends_on"] == ["supervisor_ledger", "log"]
+    assert steps["log"]["capability"] == "logger"
+    assert steps["log"]["with_run_state"] is True
+    assert steps["log"]["depends_on"] == ["supervisor_ledger"]
     assert steps["risk"]["depends_on"] == ["build"]
     assert set(steps["audit"]["depends_on"]) == {"report", "risk_review"}
     assert steps["final"]["depends_on"] == ["audit"]

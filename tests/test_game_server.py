@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 from multi_agent import pipelines as P
@@ -43,7 +44,7 @@ def test_profile_registered_and_project_consistent():
     assert p.validate() == []
     steps = [s["name"] for s in p.pipeline["steps"]]
     assert steps == ["intake", "spec_gate", "plan", "dev", "test_plan",
-                     "pack", "audit", "gate", "ledger", "report", "store"]
+                     "pack", "audit", "gate", "ledger", "log", "report", "store"]
     caps = {r["capability"] for r in p.describe()["roles"]}
     assert {"producer", "dev", "supervisor", "auditor", "server_risk", "report"} <= caps
 
@@ -232,6 +233,27 @@ def test_bundle_writes_manifest_and_checksums(tmp_path):
     assert len(checksums.read_text(encoding="utf-8").splitlines()) == manifest["count"]
 
 
+def test_run_demo_prefers_repo_copy_over_stale_install(tmp_path):
+    """机器上可能装着旧 clone 的 multi_agent（editable install）。
+
+    直接 `python examples/game_server/run_demo.py` 时，脚本应先把本仓根放到
+    sys.path[0]，否则会静默导入旧代码、看不到本仓改动（曾实际踩到：演示里没有
+    日志官步骤）。这里用一个一导入就抛错的假包模拟"旧副本"。
+    """
+    import subprocess
+
+    stale = tmp_path / "stale"
+    (stale / "multi_agent").mkdir(parents=True)
+    (stale / "multi_agent" / "__init__.py").write_text(
+        "raise ImportError('STALE-COPY')\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(stale))
+    proc = subprocess.run([sys.executable, str(ROOT / "examples/game_server/run_demo.py"),
+                           "--help"], cwd=str(ROOT), env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    assert "STALE-COPY" not in (proc.stderr or "")
+
+
 # ───────────────────────────────────────────── 端到端
 def test_game_server_pipeline_end_to_end():
     sys.modules.pop("examples.game_server.run_demo", None)
@@ -240,7 +262,7 @@ def test_game_server_pipeline_end_to_end():
     snap = run_demo.run(quiet=True)
     assert snap["state"] in ("succeeded", "degraded")
     for name in ("intake", "spec_gate", "plan", "dev", "test_plan",
-                 "pack", "audit", "gate", "ledger", "report"):
+                 "pack", "audit", "gate", "ledger", "log", "report"):
         assert snap["steps"][name]["state"] == "succeeded", snap["steps"][name]
 
     spec = snap["steps"]["spec_gate"]["result"]
@@ -268,6 +290,25 @@ def test_game_server_pipeline_end_to_end():
     assert out_dir.name == "gs-1042"
     assert "【未通过】" in report["markdown"]
     assert "release_report.md" in {f["path"] for f in report["files"]}
+
+    # 三件套：报告 + 调用框架图 + 日志，一起交给 Reporter
+    log = snap["steps"]["log"]["result"]
+    assert Path(log["files"]["log"]).exists()
+    assert "## 日志与调用框架图" in report["markdown"]
+    paths = {f["path"] for f in report["files"]}
+    assert {"logger_log.md", "logger_backlog.json"} <= paths
+    # 调用框架图依赖 Pillow（flow 可选依赖）+ 中文字体；两者都在才要求随包交付
+    from multi_agent.observability.flow import _font_path
+
+    try:
+        _font_path()
+        has_font = True
+    except Exception:  # noqa: BLE001
+        has_font = False
+    if find_spec("PIL") is not None and has_font:
+        assert Path(log["files"]["map"]).exists()
+        assert "pipeline_map.png" in paths
+    # 图在 run 结束时重画过，manifest 哈希必须跟着更新（下面循环会逐文件复算）
 
 
 # ───────────────────────────────────────────── 开发报告（Markdown）
