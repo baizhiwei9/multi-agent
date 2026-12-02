@@ -49,6 +49,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from multi_agent.observability.flow import FlowTrace
+from multi_agent.observability.cost import UsageLedger
+from multi_agent.integrations import llm as llm_layer
 from examples.detective_panel.panel_config import flow_mode, triage_cfg
 
 HERE = Path(__file__).resolve().parent
@@ -389,9 +391,15 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
     views: List[Dict[str, Any]] = []
     usage_total: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0,
                                    "cached_tokens": 0}
+    #: 按模型记账：流程图底部要显示「每个模型各烧了多少 token / 折合多少钱」。
+    ledger = UsageLedger()
 
-    def _use(res: Any) -> None:
-        """累加各层的 usage，用来核对前缀缓存是否真的命中。"""
+    def _use(res: Any, caller: str = "", profile: str = "") -> None:
+        """累加各层的 usage，用来核对前缀缓存是否真的命中。
+
+        debate/run 这类聚合回包只带 token 数、不带 model（`_add_usage` 没存），
+        所以带一个 profile 进来：缺 model 时按该档配置反查，记账才不会变成「未知模型」。
+        """
         usage = (res or {}).get("usage") if isinstance(res, dict) else None
         if not isinstance(usage, dict):
             return
@@ -400,13 +408,20 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
                 usage_total[key] += int(usage.get(key) or 0)
             except (TypeError, ValueError):
                 continue
+        model = ""
+        if not usage.get("model") and profile:
+            try:
+                model = str(llm_layer.profile_config(profile).get("model") or "")
+            except Exception:  # noqa: BLE001 - 反查失败就记未知模型，不阻断
+                model = ""
+        ledger.add(caller, usage, model=model)
     for i, seat in enumerate(seats, 1):
         print(f"④.a 研究员观点[{i}/{len(seats)}]：{seat['name']}…", flush=True)
         v = m.tool(f"{seat['capability']}__{seat['action']}",
                    {"topic": args.topic, "evidence": evidence, "round": 1,
                     "assigned_events": (routed or {}).get(seat["capability"], [])},
                    timeout=300)
-        _use(v)
+        _use(v, f"研究员·{seat['name']}", "detective_deep")
         text = str(v.get("text") or "")
         views.append({"speaker": seat["name"], "round": 1, "text": text,
                       "stance": v.get("stance"), "capability": seat["capability"]})
@@ -417,7 +432,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "topic": args.topic, "round": 0,
         "participants": [s["name"] for s in seats],
         "transcript": _summary_text(views), "evidence": evidence}, timeout=300)
-    _use(summary)
+    _use(summary, "经理汇总", "judge_pro")
     head = str(summary.get("text") or "").splitlines()
     print(f"   经理立场：{head[0][:60] if head else '（空）'}", flush=True)
 
@@ -431,7 +446,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "judge": None, "judge_every_round": False, "stop_on_consensus": False,
         "context": {"evidence": evidence, "prior": str(summary.get("text") or "")},
         "timeout_s": 600, "_timeout_s": 2400}, timeout=2500)
-    _use(debate)
+    _use(debate, "辩论", "debate")
     if isinstance(debate, dict) and debate.get("ok") is False:
         raise RuntimeError(f"debate/run 失败：{debate.get('error') or '未知错误'}")
     dt = debate.get("transcript") or []
@@ -445,7 +460,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
     audit = m.tool("audit__review", {"topic": args.topic, "evidence": evidence,
                                      "transcript": _summary_text(views + debate_t),
                                      "profile": "judge_pro"}, timeout=300)
-    _use(audit)
+    _use(audit, "审计/风控", "judge_pro")
     head_a = str(audit.get("text") or "").splitlines()
     print(f"   审计：{head_a[0][:60] if head_a else '（空）'}", flush=True)
 
@@ -454,7 +469,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "topic": args.topic, "round": 0,
         "participants": [s["name"] for s in seats],
         "transcript": _summary_text(views + debate_t), "evidence": evidence}, timeout=300)
-    _use(final)
+    _use(final, "经理终裁", "judge_pro")
 
     return {
         "mode": "panel", "flow_mode": "views_then_debate", "rounds": rounds,
@@ -463,6 +478,7 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
         "debate": {"rounds": debate.get("rounds"), "speeches": len(debate_t),
                    "transcript": debate_t, "decision": debate.get("decision")},
         "manager_summary": summary, "audit": audit, "usage": usage_total,
+        "cost": ledger.summary(),
         "routing": {"matched": {k: len(v) for k, v in (routed or {}).items() if v},
                     "unmatched": [str(it.get("title") or "") for it in (unmatched or [])]},
         "decision": final.get("decision") or "MODIFY", "judge": final,
@@ -762,9 +778,12 @@ def run(args: argparse.Namespace) -> int:
                 scan, market, result, report_chars=0, topic=args.topic,
                 brief_chars=len(brief),
                 brief_truncated=bool(sup.get("truncated")))
+            # 花费与通道都挂在 trace 上：画图时直接读，报告里也拿同一份口径
+            trace.cost = result.get("cost") or {}
             flow_payload = {"rows": trace.as_rows(), "actors": list(trace.actors),
                             "rounds": result.get("rounds"),
                             "speeches": len(result.get("transcript") or []),
+                            "cost": trace.cost,
                             "image": "flow.jpg"}
             print(f"   消息流：{len(flow_payload['rows'])} 条；"
                   f"{result.get('rounds')} 轮 × {len(seats)} 席", flush=True)
@@ -799,6 +818,20 @@ def run(args: argparse.Namespace) -> int:
                 print(f"消息传递图跳过：{exc}（pip install pillow / 设置 FLOW_FONT）",
                       flush=True)
         judge = (result.get("judge") or {})
+        # 日志官：把本次遗憾记成 Markdown（0 token，纯规则；失败只提示，不阻断交付）
+        try:
+            from multi_agent.integrations.logger import record as _logger_record
+            log_info = _logger_record({
+                "out_dir": str(out), "project": "detective-panel",
+                "run_id": out.name, "report_path": str(out / "trade_report.md"),
+                "parts": {"scan": scan, "market": market, "panel": result,
+                          "handoff": sup, "report": rep},
+            })
+            log_path = (log_info.get("files") or {}).get("log")
+            if log_path:
+                print(f"日志官：{log_path}（Markdown）", flush=True)
+        except Exception as exc:  # noqa: BLE001 - 日志失败不能让报告丢
+            print(f"日志官跳过：{type(exc).__name__}: {exc}", flush=True)
         print("裁决：", (judge.get("text") or "")[:500].replace("\n", " "), flush=True)
         return 0
     finally:

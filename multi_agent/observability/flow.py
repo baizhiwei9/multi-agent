@@ -123,6 +123,9 @@ class Msg:
     kind: str = "request"          # request / return / self / note
     seq: int = 0
     loop: str = ""                 # 非空表示属于某个 loop 框（如 "round"）
+    #: 这条线走的是什么通道：LLM（调模型，花钱）/ TCP（命令路由）/ 外网（抓取）/ 本地。
+    #: 留空时由 `_channel_of()` 按 src/dst/kind 推断，图上线旁会画一个小标签。
+    channel: str = ""
 
 
 @dataclass
@@ -133,6 +136,9 @@ class FlowTrace:
     messages: List[Msg]
     notes: List[str] = field(default_factory=list)
     meta: Dict[str, Any] = field(default_factory=dict)
+    #: 本局花费：UsageLedger.summary() 的结果（rows / total / missing / currency）。
+    #: 空表示端点没回 usage 或调用方没记账，图上就不画成本区块。
+    cost: Dict[str, Any] = field(default_factory=dict)
 
     # ---------- 构建（views 模式：研究员观点 → 经理汇总 → 经理×质询方辩论 → 报告） ----------
     @classmethod
@@ -561,7 +567,7 @@ class FlowTrace:
             "title": self.title, "subtitle": self.subtitle,
             "actors": self.actors,
             "messages": [m.__dict__ for m in self.messages],
-            "notes": self.notes, "meta": self.meta,
+            "notes": self.notes, "meta": self.meta, "cost": self.cost,
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1),
@@ -648,6 +654,137 @@ def _center_text(draw: ImageDraw.ImageDraw, box: Tuple[float, float, float, floa
 
 
 # ───────────────────────────────────────────── 主渲染
+# ───────────────────────────────────────────── 通道标签 / 成本区块
+#: 连线通道 → (底色, 字色)。LLM 用暖色，一眼认出"这几条在花钱"。
+CHANNEL_COLORS = {
+    "LLM": ("#fff7ed", "#c2410c"),
+    "TCP": ("#eff6ff", "#1d4ed8"),
+    "外网": ("#ecfdf5", "#047857"),
+    "本地": ("#f1f5f9", "#475569"),
+}
+#: 这些角色收到命令后会调模型，它们发回的结果算 LLM 通道
+_LLM_ROLES = {"supervisor", "debate", "challenger", "audit", "news"}
+
+
+def _is_llm_actor(aid: str) -> bool:
+    return str(aid).startswith("seat") or str(aid) in _LLM_ROLES
+
+
+def _channel_of(m: "Msg") -> str:
+    """推断一条线走什么通道。
+
+    口径：命令路由 = TCP；worker 把模型结果发回来 = LLM（真正烧 token 的那一段）；
+    抓外部数据源 = 外网；同一角色内部（规则/落盘）= 本地。
+    这样图上看 LLM 的线段就对应成本表里那一行，不用逐条猜。
+    """
+    if m.channel:
+        return m.channel
+    if m.src == m.dst or m.kind == "self":
+        return "本地"
+    if "sources" in (m.src, m.dst):
+        return "外网"
+    if m.kind == "return" and _is_llm_actor(m.src):
+        return "LLM"
+    if m.kind in ("request", "return"):
+        return "TCP"
+    return "本地"
+
+
+def _chip_w(d: ImageDraw.ImageDraw, text: str, font: Any) -> float:
+    return d.textlength(text, font=font) + 14
+
+
+def _chip(d: ImageDraw.ImageDraw, x: float, y: float, text: str, font: Any) -> float:
+    """画一个小圆角标签，返回宽度。y 是标签顶边。"""
+    bg, fg = CHANNEL_COLORS.get(text, ("#f1f5f9", "#475569"))
+    w = _chip_w(d, text, font)
+    d.rounded_rectangle([x, y, x + w, y + 17], radius=8, fill=bg, outline=fg, width=1)
+    d.text((x + 7, y + 1), text, font=font, fill=fg)
+    return w
+
+
+def _channel_legend(d: ImageDraw.ImageDraw, xy: Tuple[float, float], font: Any) -> None:
+    """标题下的通道图例：LLM=调模型（花钱）/ TCP=命令路由 / 外网=抓取 / 本地=进程内。"""
+    x, y = xy
+    d.text((x, y + 1), "连线通道：", font=font, fill=C_SUB)
+    x += d.textlength("连线通道：", font=font) + 6
+    for name in ("LLM", "TCP", "外网", "本地"):
+        x += _chip(d, x, y, name, font) + 8
+
+
+def _fmt_int(n: Any) -> str:
+    try:
+        return f"{int(n or 0):,}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _elide(text: str, font: Any, draw: Any, max_w: float) -> str:
+    text = str(text or "")
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    cut = text
+    while cut and draw.textlength(cut + "…", font=font) > max_w:
+        cut = cut[:-1]
+    return (cut or text[:1]) + "…"
+
+
+def _cost_panel(d: ImageDraw.ImageDraw, box: Tuple[float, float, float, float],
+                cost: Dict[str, Any], f_small: Any, f_tiny: Any) -> None:
+    """图底部画「本局花费」：逐模型 token、合计金额、未定价提示。"""
+    x1, y1, x2, y2 = box
+    w = x2 - x1
+    _box(d, x1, y1, w, y2 - y1, "#ffffff", C_BORDER, 12)
+
+    rows = list(cost.get("rows") or [])
+    total = float(cost.get("total") or 0.0)
+    missing = list(cost.get("missing") or [])
+    currency = str(cost.get("currency") or "CNY")
+    unit = "¥" if currency == "CNY" else f"{currency} "
+
+    head = (f"本次花费（按模型）：合计 {unit}{total:.4f}"
+            + (f" · {int(cost.get('calls') or 0)} 次调用" if cost.get("calls") else ""))
+    d.text((x1 + 18, y1 + 14), head, font=f_small, fill=C_TITLE)
+    d.text((x1 + 18, y1 + 40),
+           "模型 / 用它的环节 / 输入 / 缓存命中 / 输出 / 合计 token / 花费",
+           font=f_tiny, fill=C_SUB)
+
+    col = [x1 + 18, x1 + w * 0.30, x1 + w * 0.52, x1 + w * 0.62,
+           x1 + w * 0.72, x1 + w * 0.81, x1 + w * 0.91]
+    right = x1 + w - 18
+    y = y1 + 64
+    row_h = 30
+    for i, row in enumerate(rows):
+        if i % 2 == 0:
+            d.rectangle([x1 + 10, y - 3, x2 - 10, y + row_h - 8], fill="#f8fafc")
+        model = _elide(str(row.get("model") or "—"), f_tiny, d, w * 0.30 - 12)
+        callers = _elide("、".join(row.get("callers") or []) or "—", f_tiny, d, w * 0.22 - 12)
+        d.text((col[0], y), model, font=f_tiny, fill=C_TITLE)
+        d.text((col[1], y), callers, font=f_tiny, fill=C_SUB)
+        d.text((col[2], y), _fmt_int(row.get("prompt")), font=f_tiny, fill=C_TITLE)
+        d.text((col[3], y), _fmt_int(row.get("cached")), font=f_tiny, fill=C_SUB)
+        d.text((col[4], y), _fmt_int(row.get("completion")), font=f_tiny, fill=C_TITLE)
+        d.text((col[5], y), _fmt_int(row.get("total")), font=f_tiny, fill=C_TITLE)
+        price_txt = (f"{unit}{float(row.get('cost') or 0):.4f}"
+                     if row.get("priced", True) else "未定价")
+        tw = d.textlength(price_txt, font=f_tiny)
+        d.text((right - tw, y), price_txt, font=f_tiny, fill=C_TITLE)
+        y += row_h
+
+    d.line([(col[0], y - 4), (right, y - 4)], fill=C_BORDER, width=1)
+    d.text((col[0], y + 2), "合计", font=f_tiny, fill=C_TITLE)
+    tokens_total = sum(int(r.get("total") or 0) for r in rows)
+    d.text((col[5], y + 2), _fmt_int(tokens_total), font=f_tiny, fill=C_TITLE)
+    total_txt = f"{unit}{total:.4f}"
+    tw = d.textlength(total_txt, font=f_tiny)
+    d.text((right - tw, y + 2), total_txt, font=f_tiny, fill=C_TITLE)
+
+    note = "口径：端点回包 usage × config/llm.json 单价（每百万 token）；估算，不含高峰翻倍与重试"
+    if missing:
+        note += f"；未定价按 0 计：{_elide('、'.join(missing), f_tiny, d, w * 0.4)}"
+    d.text((x1 + 18, y + 26), note, font=f_tiny, fill=C_SUB)
+
+
 def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     if Image is None:
         raise RuntimeError("需要 Pillow 才能画图：pip install pillow")
@@ -663,7 +800,9 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     list_w, gap_x = 1010, 80
     Wc = int(lane_end + gap_x + list_w + 40)
     sub_h = 340
-    Hc = int(y_line1 + 50 + sub_h + 80)
+    cost_rows = list((trace.cost or {}).get("rows") or [])
+    cost_h = (96 + 30 * len(cost_rows)) if cost_rows else 0
+    Hc = int(y_line1 + 50 + sub_h + (cost_h + 30 if cost_h else 0) + 80)
 
     img = Image.new("RGB", (Wc, Hc), C_BG)
     d = ImageDraw.Draw(img)
@@ -677,6 +816,9 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     d.text((82, 102), trace.subtitle, font=f_sub, fill=C_SUB)
     d.text((Wc - 360, 48), datetime.now().strftime("%Y-%m-%d %H:%M"),
            font=f_small, fill=C_SUB)
+
+    # 通道图例：一眼看出哪条线在花钱（LLM）哪条只是命令路由（TCP）
+    _channel_legend(d, (82, 132), f_tiny)
 
     xs = [x0 + lane_gap * i for i in range(n_actor)]
     x_of = {aid: xs[i] for i, (aid, _) in enumerate(actors)}
@@ -751,6 +893,12 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
             d.ellipse([sx - 8, y - 8, sx + 8, y + 8], fill=color)
             d.text((sx - 5 if m.seq < 10 else sx - 7, y - 6), str(m.seq),
                    font=f_tiny, fill="#ffffff")
+            # 通道标签贴在线的下端、线的下方：上方的 label 已经占了 y-18，不抢位
+            ch = _channel_of(m)
+            if tx > sx:
+                _chip(d, tx - 4 - _chip_w(d, ch, f_tiny), y + 7, ch, f_tiny)
+            else:
+                _chip(d, tx + 4, y + 7, ch, f_tiny)
             # 辩论段（Debate ⇄ 席位/ Supervisor）的标签一律贴 Debate 一侧，
             # 集中在同一列；居中会被 6 条泳道切成互相压字
             if m.loop and ("debate" in (m.src, m.dst)):
@@ -803,8 +951,13 @@ def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:
     _subgraph_risk_audit(d, (int(Wc * 0.5) - 10, y_line1 + 50, Wc - 60,
                              y_line1 + 50 + sub_h), f_small, f_tiny)
 
+    # 底部成本区块：本局花了多少、每个模型各烧了多少 token
+    y_cost = y_line1 + 50 + sub_h + 16
+    if cost_rows:
+        _cost_panel(d, (80, y_cost, Wc - 60, y_cost + cost_h), trace.cost, f_small, f_tiny)
+
     # 注释
-    yy = y_line1 + 50 + sub_h + 20
+    yy = (y_cost + cost_h + 20) if cost_rows else (y_line1 + 50 + sub_h + 20)
     for note in trace.notes:
         d.text((82, yy), "· " + note, font=f_tiny, fill=C_SUB)
         yy += 18

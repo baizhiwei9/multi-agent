@@ -80,25 +80,37 @@
         "input": 1.0,
         "cached_input": 0.02,
         "output": 4.0,
-        "_doc": "DeepSeek 官方闲时价；高峰时段翻倍（工作日 9-12、14-18 点）"
+        "_doc": "硅基流动 · 闲时段(2:00-8:00)：输入1/输出4/缓存0.02；其余时段 2/8/0.04。2026-12-02 抄自 siliconflow.cn/pricing"
+      },
+      "deepseek-ai/DeepSeek-V4-Pro": {
+        "input": 12.0,
+        "cached_input": 1.0,
+        "output": 24.0,
+        "_doc": "硅基流动：输入12/输出24/缓存1.00（不分时段）。2026-12-02 抄自 siliconflow.cn/pricing"
+      },
+      "Qwen/Qwen3.5-9B": {
+        "input": 0.5,
+        "cached_input": 0.0,
+        "output": 4.0,
+        "_doc": "硅基流动：输入0.5/输出4（<128k）；≥128k 为 1.5/12；无缓存价。2026-12-02 抄自 siliconflow.cn/pricing"
       },
       "THUDM/GLM-4-9B-0414": {
         "input": 0.0,
         "cached_input": 0.0,
         "output": 0.0,
-        "_doc": "硅基流动免费档"
+        "_doc": "硅基流动免费档（该模型未出现在价格页，按免费记，待核）"
       },
-      "Qwen/Qwen3.5-9B": {
-        "input": 0.0,
-        "cached_input": 0.0,
-        "output": 0.0,
-        "_doc": "硅基流动免费档（较慢）"
+      "deepseek-chat": {
+        "input": 1.0,
+        "cached_input": 0.02,
+        "output": 4.0,
+        "_doc": "DeepSeek 官方 · V4.1-Flash 档 · 闲时；高峰(工作日9-12/14-18) 2/0.04/8。模型名以官方文档为准"
       },
-      "deepseek-ai/DeepSeek-V4-Pro": {
+      "deepseek-reasoner": {
         "input": 4.5,
         "cached_input": 0.15,
         "output": 13.5,
-        "_doc": "DeepSeek 官方闲时价的一半口径：高峰 9 / 0.3 / 27 元每百万，闲时减半；高峰时段（工作日 9-12、14-18 点）按 2 倍记"
+        "_doc": "DeepSeek 官方 · V4-Pro 档 · 闲时；高峰 9/0.3/27。模型名以官方文档为准"
       }
     }
   }
