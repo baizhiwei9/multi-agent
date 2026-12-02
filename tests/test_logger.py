@@ -23,9 +23,19 @@ from multi_agent.projects import REGISTRY
 from multi_agent.projects.trade.futures_balance import DEBATE_PIPELINE
 
 
-def _pillow_ok() -> bool:
+def _map_supported() -> bool:
+    """Pillow + 中文字体都在，才可能出调用框架图。"""
     import importlib.util
-    return importlib.util.find_spec("PIL") is not None
+
+    if importlib.util.find_spec("PIL") is None:
+        return False
+    try:
+        from multi_agent.observability.flow import _font_path
+
+        _font_path()
+    except Exception:  # noqa: BLE001 - 缺字体就是"画不了"，不是测试失败
+        return False
+    return True
 
 
 def _run(**over):
@@ -75,7 +85,7 @@ def test_record_harvests_explicit_parts_and_run(tmp_path):
                     "数据 / 能力缺口", "可继续开发", "可继续优化", "## 统计"):
         assert section in md
     assert Path(res["files"]["backlog"]).exists()
-    if _pillow_ok():
+    if _map_supported():
         assert Path(res["files"]["map"]).exists()
         assert Path(res["files"]["map"]).stat().st_size > 5000
     else:                      # CI 若没装 Pillow：不许假装画过，日志要明说
@@ -228,7 +238,7 @@ def test_record_command_works_over_tcp(tmp_path):
         assert snap["state"] == "succeeded", snap
         res = snap["result"]
         assert res["ok"] is True and Path(res["files"]["log"]).exists()
-        if _pillow_ok():
+        if _map_supported():
             assert Path(res["files"]["map"]).exists()
 
         st = router.submit("logger", "status", {"out_dir": str(tmp_path)},

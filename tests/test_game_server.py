@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 from multi_agent import pipelines as P
@@ -296,9 +297,15 @@ def test_game_server_pipeline_end_to_end():
     assert "## 日志与调用框架图" in report["markdown"]
     paths = {f["path"] for f in report["files"]}
     assert {"logger_log.md", "logger_backlog.json"} <= paths
-    # 调用框架图依赖 Pillow（可选依赖 flow）；装了就必须随包交付
-    from importlib.util import find_spec
-    if find_spec("PIL") is not None:
+    # 调用框架图依赖 Pillow（flow 可选依赖）+ 中文字体；两者都在才要求随包交付
+    from multi_agent.observability.flow import _font_path
+
+    try:
+        _font_path()
+        has_font = True
+    except Exception:  # noqa: BLE001
+        has_font = False
+    if find_spec("PIL") is not None and has_font:
         assert Path(log["files"]["map"]).exists()
         assert "pipeline_map.png" in paths
     # 图在 run 结束时重画过，manifest 哈希必须跟着更新（下面循环会逐文件复算）
