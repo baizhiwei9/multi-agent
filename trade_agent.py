@@ -395,26 +395,37 @@ def _views_then_debate(m, args, seats: List[Dict[str, Any]],
     ledger = UsageLedger()
 
     def _use(res: Any, caller: str = "", profile: str = "") -> None:
-        """累加各层的 usage，用来核对前缀缓存是否真的命中。
+        """累加各层的 usage，并按模型分桶记账。
 
-        debate/run 这类聚合回包只带 token 数、不带 model（`_add_usage` 没存），
-        所以带一个 profile 进来：缺 model 时按该档配置反查，记账才不会变成「未知模型」。
+        回包有三种形态，按优先级取：`usage_by_model`（debate/run 已按模型拆好）>
+        `usage.model` > 回包顶层 `model` > 按 profile 反查。聚合回包若整包记到一档，
+        经理（Flash）那半边会被按质询方（Pro）单价记，花费直接差一个数量级。
         """
-        usage = (res or {}).get("usage") if isinstance(res, dict) else None
-        if not isinstance(usage, dict):
+        payload = res if isinstance(res, dict) else {}
+        usage = payload.get("usage")
+        usage = usage if isinstance(usage, dict) else None
+        by_model = payload.get("usage_by_model")
+        by_model = by_model if isinstance(by_model, dict) else None
+        if usage is None and not by_model:
             return
-        for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
-            try:
-                usage_total[key] += int(usage.get(key) or 0)
-            except (TypeError, ValueError):
-                continue
-        model = ""
-        if not usage.get("model") and profile:
+        if usage is not None:
+            for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+                try:
+                    usage_total[key] += int(usage.get(key) or 0)
+                except (TypeError, ValueError):
+                    continue
+        if by_model:
+            for name, row in by_model.items():
+                if isinstance(row, dict):
+                    ledger.add(caller, row, model=str(name or ""))
+            return
+        model = str((usage or {}).get("model") or payload.get("model") or "")
+        if not model and profile:
             try:
                 model = str(llm_layer.profile_config(profile).get("model") or "")
             except Exception:  # noqa: BLE001 - 反查失败就记未知模型，不阻断
                 model = ""
-        ledger.add(caller, usage, model=model)
+        ledger.add(caller, usage or {}, model=model)
     for i, seat in enumerate(seats, 1):
         print(f"④.a 研究员观点[{i}/{len(seats)}]：{seat['name']}…", flush=True)
         v = m.tool(f"{seat['capability']}__{seat['action']}",
@@ -768,6 +779,25 @@ def run(args: argparse.Namespace) -> int:
                              "judge": str((p["result"].get("judge") or {}).get("text") or "")}
                             for p in panels],
             }
+            # 旧口径（analyst_debate）也要出成本表：按每场 debate 的分桶 usage 记账，
+            # 否则 trace.cost 为空、图上看起来这局没花钱。
+            _ledger_panels = UsageLedger()
+            for _p in panels:
+                _by_model = _p["result"].get("usage_by_model") or {}
+                if isinstance(_by_model, dict) and _by_model:
+                    for _name, _row in _by_model.items():
+                        if isinstance(_row, dict):
+                            _ledger_panels.add("辩论·%s" % _p["name"], _row,
+                                               model=str(_name or ""))
+                else:
+                    _ledger_panels.add("辩论·%s" % _p["name"],
+                                       _p["result"].get("usage") or {}, model="未知模型")
+            result["usage"] = {
+                "prompt_tokens": sum(r["prompt"] for r in _ledger_panels.rows.values()),
+                "completion_tokens": sum(r["completion"] for r in _ledger_panels.rows.values()),
+                "cached_tokens": sum(r["cached"] for r in _ledger_panels.rows.values()),
+            }
+            result["cost"] = _ledger_panels.summary()
 
         # 4.5) 先把消息流整理出来：它要交给 Reporter，报告里有一节，
         #      而不是等报告写完再补一张只落在硬盘上的图

@@ -19,13 +19,15 @@
 """
 from __future__ import annotations
 
+import os
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 UNIT_TOKENS = 1_000_000
 
-#: 没配 pricing 时的兜底：全部按 0 计，但保留 token 数字
-_EMPTY_TABLE: Dict[str, Any] = {}
+__all__ = ["UsageLedger", "cost_of", "price_table", "currency", "endpoint_host",
+           "from_usage", "UNIT_TOKENS"]
 
 
 def price_table() -> Dict[str, Any]:
@@ -55,11 +57,33 @@ def _int(value: Any) -> int:
         return 0
 
 
+def endpoint_host() -> str:
+    """实际调用的模型端点 host（同名模型两家都能用，单价可能差几倍，图里要标出来）。"""
+    url = ""
+    try:
+        from ..integrations import llm as llm_layer
+        url = str((llm_layer.load_config() or {}).get("url") or "")
+    except Exception:  # noqa: BLE001 - 记账不该弄崩主流程
+        url = ""
+    url = url or os.environ.get("LLM_URL") or os.environ.get("AUDIT_LLM_URL") or ""
+    try:
+        return urllib.parse.urlparse(url).hostname or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def cost_of(model: str, prompt: int, cached: int, completion: int,
-            table: Optional[Dict[str, Any]] = None) -> tuple[float, bool]:
-    """返回 `(金额, 是否已定价)`。未定价按 0 计并标记，不编一个价格出来。"""
+            table: Optional[Dict[str, Any]] = None,
+            provider: Optional[str] = None) -> tuple[float, bool]:
+    """返回 `(金额, 是否已定价)`。未定价按 0 计并标记，不编一个价格出来。
+
+    ``provider`` 给了就先查 ``provider:model`` 这类键（同一模型名硅基/官方单价不同），
+    查不到再退回裸 ``model``；两者都没有按 0 计并进 `missing`。
+    """
     table = price_table() if table is None else table
-    price = table.get(model)
+    price = table.get(f"{provider}:{model}") if provider else None
+    if not isinstance(price, dict):
+        price = table.get(model)
     if not isinstance(price, dict):
         return 0.0, False
     cached = min(max(cached, 0), max(prompt, 0))
@@ -115,13 +139,14 @@ class UsageLedger:
     def summary(self, table: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """给图/报告用的汇总：逐模型 token + 金额 + 合计。"""
         table = price_table() if table is None else table
+        endpoint = endpoint_host()
         rows: List[Dict[str, Any]] = []
         missing: List[str] = []
         total = 0.0
         for row in sorted(self.rows.values(),
                           key=lambda r: (-(r["prompt"] + r["completion"]), r["model"])):
             amount, priced = cost_of(row["model"], row["prompt"], row["cached"],
-                                     row["completion"], table)
+                                     row["completion"], table, provider=endpoint)
             if not priced:
                 missing.append(row["model"])
             total += amount
@@ -134,6 +159,7 @@ class UsageLedger:
             "missing": missing,
             "calls": self.calls,
             "unit_tokens": UNIT_TOKENS,
+            "endpoint": endpoint,
         }
 
 

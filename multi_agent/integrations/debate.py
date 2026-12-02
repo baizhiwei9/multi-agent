@@ -276,6 +276,27 @@ def _add_usage(total: Dict[str, int], raw: Any) -> None:
             continue
 
 
+def _add_usage_by_model(by_model: Dict[str, Dict[str, int]], raw: Any) -> None:
+    """按模型把一次发言的 usage 分桶。
+
+    一场辩论里经理（V4.1-Flash）与质询方（V4-Pro）单价差约 12 倍，
+    整包记到一档会直接把花费记错；这里按回包里的 model 拆开。
+    """
+    if not isinstance(raw, dict):
+        return
+    usage = raw.get("usage")
+    if not isinstance(usage, dict):
+        return
+    model = str(usage.get("model") or raw.get("model") or "").strip() or "unknown"
+    row = by_model.setdefault(model, {"prompt_tokens": 0, "completion_tokens": 0,
+                                      "cached_tokens": 0})
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        try:
+            row[key] = int(row.get(key) or 0) + int(usage.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+
+
 MODES = ("audit", "adversarial", "panel")
 
 #: 收敛判据默认阈值：新发言里"上一轮没出现过的字二元组"占比低于它，就算原地重复
@@ -542,6 +563,7 @@ class DebateRunner:
         chars, tokens_in, tokens_out = 0, 0, 0
         usage_total: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0,
                                        "cached_tokens": 0}
+        usage_by_model: Dict[str, Dict[str, int]] = {}
         decision, judge_info = "MODIFY", None
         rounds_done = 0
         last_review = ""      # 上一轮 Supervisor 的复核，回灌给下一轮四席
@@ -550,7 +572,8 @@ class DebateRunner:
             return self._panel_done(decision, reason, round_no, transcript, chars,
                                     people=people, judge=judge_info,
                                     tokens_in=tokens_in, tokens_out=tokens_out,
-                                    token_budget=token_budget, usage=usage_total)
+                                    token_budget=token_budget, usage=usage_total,
+                                    usage_by_model=usage_by_model)
 
         def _judge_once(round_no: int) -> Optional[Dict[str, Any]]:
             nonlocal decision, judge_info, chars, tokens_in, tokens_out
@@ -563,6 +586,7 @@ class DebateRunner:
             try:
                 raw = self._submit(judge, j_params, timeout_s)
                 _add_usage(usage_total, raw)
+                _add_usage_by_model(usage_by_model, raw)
                 text = truncate(_coerce_text(raw), lim.max_message_chars)
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "mode": "panel", "error": f"{type(e).__name__}: {e}",
@@ -599,6 +623,7 @@ class DebateRunner:
                 try:
                     raw = self._submit(person, speech_params, timeout_s)
                     _add_usage(usage_total, raw)
+                    _add_usage_by_model(usage_by_model, raw)
                     text = truncate(_coerce_text(raw), lim.max_message_chars)
                 except Exception as e:  # noqa: BLE001
                     return {"ok": False, "mode": "panel", "error": f"{type(e).__name__}: {e}",
@@ -658,12 +683,14 @@ class DebateRunner:
         裁决官看到的是**压缩稿**（每轮各方只留首段），不是全量 transcript：
         全量 transcripts 随轮数是平方级输入，一次裁决就能吃光整场预算。
         """
+        usage_by_model: Dict[str, Dict[str, int]] = {}
         digest = _digest(transcript, self.limits.debate.judge_round_chars)
         j_params = {"topic": topic, "transcript": digest, "rounds": len(transcript),
                     **context}
         tokens_in += int(_text_chars(j_params) * ratio)
         try:
             raw = self._submit(judge, j_params, timeout_s)
+            _add_usage_by_model(usage_by_model, raw)
             verdict = truncate(_coerce_text(raw), self.limits.debate.max_message_chars)
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "mode": "adversarial", "error": f"{type(e).__name__}: {e}",
@@ -675,12 +702,14 @@ class DebateRunner:
         stance = _stance(verdict)
         return self._done(stance, "judged", len(transcript), turns, transcript,
                           chars + len(verdict), "adversarial", tokens_in, tokens_out,
-                          token_budget, verdict=verdict)
+                          token_budget, verdict=verdict, usage_by_model=usage_by_model)
 
     def _done(self, decision: str, reason: str, rounds: int, turns: int,
               transcript: List[Dict[str, Any]], chars: int, mode: str,
               tokens_in: int = 0, tokens_out: int = 0,
-              token_budget: Optional[int] = None, verdict: str = "") -> Dict[str, Any]:
+              token_budget: Optional[int] = None, verdict: str = "",
+              usage_by_model: Optional[Dict[str, Dict[str, int]]] = None
+              ) -> Dict[str, Any]:
         lim = self.limits.debate
         out = {"ok": True, "mode": mode, "rounds": rounds, "turns": turns,
                "decision": decision, "stopped_reason": reason,
@@ -694,6 +723,7 @@ class DebateRunner:
                           "max_tokens": lim.max_tokens,
                           "max_participants": getattr(lim, "max_participants", 6),
                           "max_speeches": getattr(lim, "max_speeches", 24)}}
+        out["usage_by_model"] = usage_by_model or {}
         if verdict:
             out["verdict"] = verdict
         return out
@@ -704,7 +734,9 @@ class DebateRunner:
                     judge: Optional[Dict[str, Any]] = None,
                     tokens_in: int = 0, tokens_out: int = 0,
                     token_budget: Optional[int] = None,
-                    usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    usage: Optional[Dict[str, Any]] = None,
+                    usage_by_model: Optional[Dict[str, Dict[str, int]]] = None
+                    ) -> Dict[str, Any]:
         """panel 的收口回执：与 `_done` 同名字段 + `participants` / `speeches` / `judge`。"""
         lim = self.limits.debate
         out: Dict[str, Any] = {
@@ -716,6 +748,7 @@ class DebateRunner:
             "tokens_used": tokens_in + tokens_out,
             "tokens_in": tokens_in, "tokens_out": tokens_out,
             "token_budget": token_budget, "usage": usage or {},
+            "usage_by_model": usage_by_model or {},
             "limits": {"max_rounds": lim.max_rounds,
                        "max_message_chars": lim.max_message_chars,
                        "max_total_chars": lim.max_total_chars,
