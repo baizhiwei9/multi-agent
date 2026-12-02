@@ -91,16 +91,23 @@ def probe(window: int = 250) -> dict:
         data_home = str(resolve_db_path())
     except Exception:  # noqa: BLE001 - 取不到就退回目录，不编路径
         data_home = os.environ.get("DATAHUB_HOME") or str(root)
+    sample = int(len(df))
     out = {"date": str(last["date"])[:10], "spread_bp": round(value, 2),
-           "pct_250d": round(pct, 3), "window": int(len(df)),
+           "pct_250d": round(pct, 3), "window": sample,
+           "window_requested": int(window),
+           "sufficient": sample >= int(window),   # 样本不够就别把 N 日分位冒充 250 日
            "data_home": data_home,          # 自证：换数据源时这里会变，别装看不见
            "state": state, "decision": decision}
+    short = "" if sample >= int(window) else (
+        f"样本不足：库内只有 {sample} 个交易日（不足 {int(window)} 日），"
+        f"pct_250d 实为 {sample} 日分位，口径不等同 250 日")
     if fund:
         out.update({"dr007": fund["dr007"], "dr007_date": fund["date"],
                     "dr007_chg_5d_bp": fund["chg_5d_bp"], "dr007_ma20": fund["ma20"],
                     "fund_dir": fund["dir"]})
-    if fund_note:
-        out["note"] = fund_note
+    notes = [x for x in (short, fund_note) if x]
+    if notes:
+        out["note"] = "；".join(notes)
     return out
 
 
