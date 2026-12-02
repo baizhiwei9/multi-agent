@@ -32,7 +32,7 @@
 | GET | `/v1/tasks?limit=50&state=` | 是 | 任务列表 |
 | GET | `/v1/tasks/{id}` | 是 | 任务详情 |
 | POST | `/v1/tasks/{id}/result` | 是 | 回传结果 |
-| POST | `/v1/tasks/{id}/cancel` | 是 | 取消 |
+| POST | `/v1/tasks/{id}/cancel` | 是 | 取消（**body 可空**，不用 `-d '{}'`） |
 
 ## 3. register
 
@@ -117,7 +117,7 @@ succeeded / canceled / 重派给别人、或这条消息属于上一轮 `attempt
 ```
 
 错误码：`bad_request | unauthorized | forbidden | not_found | conflict | no_agent |
-timeout | handler_error | canceled | internal`。
+timeout | handler_error | canceled | recover_stale | internal`。
 
 ## 6. 任务状态机
 
@@ -133,12 +133,16 @@ queued ──► assigned ──► succeeded
 - 同一个任务同一时刻只会分给一个 Agent；
 - `failed` 若还有 `max_retries`，Hub 会重置为 `queued` 换人；
 - 超时后旧 Agent 的迟到结果会被丢弃（只接受 `assigned` 状态的结果）。
+- 审计/风控收到**空 `RISK_BRIEF`** 时直接失败（`handler_error`），不产出
+  `AUDIT_VERDICT`：空稿不代表「审过了判 MODIFY」，下游不能把它当结论用。
 
 ## 7. 幂等 / 重试 / 恢复
 
 - `idempotency_key` 在 SQLite 有唯一约束，重复提交返回同一任务（`created=false`）；
 - `timeout_s` 是**单个 Agent** 的等待上限，不是整条任务的总预算；
-- Hub 启动时扫描 `queued/assigned` 任务重新派发（进程重启不丢单）；
+- Hub 启动时扫描 `queued/assigned` 任务重新派发（进程重启不丢单），但有两道保护：
+  `assigned` 且超过 `2 × timeout_s` 没更新的，判 `timeout`（`error.code=recover_stale`）
+  不重派——旧进程的 handler 可能已产生副作用；单次最多重派 `max_dispatch`（默认 50）条；
 - Agent 结果 POST 失败会在客户端重试 3 次（指数退避）。
 
 ## 8. 内置能力

@@ -140,12 +140,28 @@ class CommodityMonitorProject(Project):
         commodities = params.get("commodities") or []
         high = [e for e in events if (e.get("impact") or "").lower() == "high"]
         signal = "danger" if len(high) >= 2 else ("warning" if high or events else "normal")
+        # 送审件（supervisor/pack）按文本字段摊平，审核官只吃 RISK_BRIEF 文本：
+        # 没有这段 `brief`，pack 出来的 payload 就是空串，审核会按「空稿」直接失败
+        # （issue #15 的口径），所以示例自己也渲染一份最小合规 brief。
+        brief = "\n".join([
+            "=== RISK_BRIEF v2.0 ===",
+            "sender: risk_manager",
+            "recipient: auditor",
+            "asset_class: futures",
+            "timestamp: 2026-11-22",
+            f"aggregate_signal: {signal}",
+            "regime: state: normal",
+            f"event_count: {len(events)}",
+            f"high_impact: {len(high)}",
+            "summary: action: flat_only",
+        ])
         return {
             "asset_class": "futures",
             "commodities": commodities,
             "aggregate_signal": signal,
             "event_count": len(events),
             "high_impact": [e.get("title") for e in high],
+            "brief": brief,
             "notes": [f"覆盖品种：{', '.join(commodities) or '—'}",
                       f"高影响事件：{len(high)} 条",
                       "口径：示例规则（2 条以上高影响 → danger）"],

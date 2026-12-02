@@ -245,13 +245,35 @@ class Hub:
         if ev:
             ev.set()
 
-    def recover(self) -> int:
-        """Hub 重启后把未完成任务重新派发（否则会永远卡在 queued/assigned）。"""
+    def recover(self, max_dispatch: int = 50) -> int:
+        """Hub 重启后把未完成任务重新派发（否则会永远卡在 queued/assigned）。
+
+        重启语义（issue #17）：
+        - `queued`：肯定没派出去过，直接重派；
+        - `assigned` 且 `updated` 还在 `2 × timeout_s` 内：可能只是刚派出去就重启，重派；
+        - `assigned` 且超过 `2 × timeout_s` 没更新：判 `timeout`，**不重派**——
+          旧进程里的 handler 可能已经产生了副作用（写库、落文件），重跑等于二次执行。
+        - 单次最多重派 `max_dispatch` 条，避免重启瞬间几十个线程一起抢 Agent。
+        """
         n = 0
         for task in self.store.non_terminal():
             with self._lock:
                 if task["id"] in self._waiters:
                     continue
+            if task["state"] == "assigned":
+                stale_after = max(float(task.get("timeout_s") or 60) * 2, 1.0)
+                if time.time() - float(task.get("updated") or 0) > stale_after:
+                    # 条件更新：这段时间里如果已经有结果落库，就别覆盖成功结果
+                    self.store.update_if(
+                        task["id"], {"state": "assigned"},
+                        state="timeout",
+                        error={"code": "recover_stale",
+                               "message": "Hub 重启时 assigned 已超过 2×timeout_s 未更新，"
+                                          "按超时收尾；可能已产生副作用，不重派"})
+                    continue
+            if n >= max(0, int(max_dispatch)):
+                break
+            with self._lock:
                 ev = threading.Event()
                 self._waiters[task["id"]] = ev
             self.store.update(task["id"], state="queued", agent_id=None)

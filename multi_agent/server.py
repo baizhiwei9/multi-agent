@@ -95,9 +95,12 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
         def _error(self, status: int, code: str, message: str) -> None:
             self._send(status, {"ok": False, "error": {"code": code, "message": message}})
 
-        def _body(self) -> Dict[str, Any]:
+        def _body(self, optional: bool = False) -> Dict[str, Any]:
+            """读 JSON 请求体。`optional=True` 时空 body 当 `{}`（取消这类无参动作）。"""
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
+                if optional:
+                    return {}
                 raise protocol.ProtocolError("请求体为空")
             if length > MAX_BODY:
                 raise protocol.ProtocolError("请求体过大")
@@ -175,7 +178,8 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
                 self._error(401, "unauthorized", "token 缺失或不匹配")
                 return
             try:
-                body = self._body()
+                # 取消任务本来就不需要参数：空 body 当 {}，别再逼运维塞 -d '{}'
+                body = self._body(optional=path.endswith("/cancel"))
                 if path == "/rpc":
                     self._handle_rpc(body)
                     return

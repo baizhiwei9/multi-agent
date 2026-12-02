@@ -783,7 +783,10 @@ class Auditor:
 
     def audit(self, risk_brief: str, modeler: Dict[str, Any],
               data: Dict[str, Any]) -> Dict[str, Any]:
-        b = parse_brief(risk_brief or "")
+        brief = coerce_brief(risk_brief)
+        if not brief.strip():
+            raise ValueError("RISK_BRIEF 为空：没有可复核的内容，不能产出 AUDIT_VERDICT")
+        b = parse_brief(brief)
         model = str(modeler.get("model") or "trend")
         side = str(modeler.get("side") or "long")
         positions = int(modeler.get("positions") or 1)

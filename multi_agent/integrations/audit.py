@@ -1116,7 +1116,13 @@ def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]
         raw = params.get("brief")
         if raw is None:
             raw = params.get("report")
-        return RiskAuditor().audit(coerce_brief(raw), params.get("modeler") or {},
+        brief = coerce_brief(raw)
+        if not brief.strip():
+            # 空稿不是「判决为空」，是「上游没交东西」：直接失败，别伪造一份
+            # MODIFY/flat_only 的审计结论（issue #15）。
+            raise ValueError("review_brief 需要非空 RISK_BRIEF：上游 risk/brief 是否成功？"
+                             "（空稿不产生 AUDIT_VERDICT）")
+        return RiskAuditor().audit(brief, params.get("modeler") or {},
                                    params.get("data") or {})
     if action == "projects":
         from .audit_profiles import PROFILES
