@@ -26,8 +26,12 @@ from typing import Any, Dict, List, Optional
 
 UNIT_TOKENS = 1_000_000
 
-__all__ = ["UsageLedger", "cost_of", "price_table", "currency", "endpoint_host",
-           "from_usage", "UNIT_TOKENS"]
+__all__ = ["UsageLedger", "cost_of", "price_table", "currency", "endpoint_url",
+           "endpoint_host", "provider_of", "from_usage", "UNIT_TOKENS"]
+
+#: 端点 host → 价格表 provider 前缀。同一模型名在两家都卖，单价能差几倍，
+#: 记账必须按**实际端点**选价；认不出就留空，退回裸模型名的老口径。
+_PROVIDER_HOSTS = (("siliconflow", "siliconflow"), ("deepseek", "deepseek"))
 
 
 def price_table() -> Dict[str, Any]:
@@ -57,19 +61,37 @@ def _int(value: Any) -> int:
         return 0
 
 
-def endpoint_host() -> str:
-    """实际调用的模型端点 host（同名模型两家都能用，单价可能差几倍，图里要标出来）。"""
+def endpoint_url() -> str:
+    """实际调用的端点 URL。
+
+    走 `llm.profile_config()` 而不是直接读 `load_config()["url"]`：url 在配置里是
+    `default.url` / `profiles.<name>.url`，还可能由 `LLM_URL` 环境变量兜底，
+    `profile_config()` 是仓库里唯一把这三种来源合并好的口径。
+    """
     url = ""
     try:
         from ..integrations import llm as llm_layer
-        url = str((llm_layer.load_config() or {}).get("url") or "")
+        url = str((llm_layer.profile_config("chat") or {}).get("url") or "")
     except Exception:  # noqa: BLE001 - 记账不该弄崩主流程
         url = ""
-    url = url or os.environ.get("LLM_URL") or os.environ.get("AUDIT_LLM_URL") or ""
+    return url or os.environ.get("LLM_URL") or os.environ.get("AUDIT_LLM_URL") or ""
+
+
+def endpoint_host() -> str:
+    """实际调用的模型端点 host（同名模型两家都能用，单价可能差几倍，图里要标出来）。"""
     try:
-        return urllib.parse.urlparse(url).hostname or ""
+        return urllib.parse.urlparse(endpoint_url()).hostname or ""
     except Exception:  # noqa: BLE001
         return ""
+
+
+def provider_of(host: str) -> str:
+    """把端点 host 映射成价格表前缀（`siliconflow` / `deepseek`）；认不出返回空串。"""
+    text = str(host or "").strip().lower()
+    for needle, name in _PROVIDER_HOSTS:
+        if needle in text:
+            return name
+    return ""
 
 
 def cost_of(model: str, prompt: int, cached: int, completion: int,
@@ -140,13 +162,14 @@ class UsageLedger:
         """给图/报告用的汇总：逐模型 token + 金额 + 合计。"""
         table = price_table() if table is None else table
         endpoint = endpoint_host()
+        provider = provider_of(endpoint)
         rows: List[Dict[str, Any]] = []
         missing: List[str] = []
         total = 0.0
         for row in sorted(self.rows.values(),
                           key=lambda r: (-(r["prompt"] + r["completion"]), r["model"])):
             amount, priced = cost_of(row["model"], row["prompt"], row["cached"],
-                                     row["completion"], table, provider=endpoint)
+                                     row["completion"], table, provider=provider or None)
             if not priced:
                 missing.append(row["model"])
             total += amount
@@ -160,6 +183,7 @@ class UsageLedger:
             "calls": self.calls,
             "unit_tokens": UNIT_TOKENS,
             "endpoint": endpoint,
+            "provider": provider,
         }
 
 
