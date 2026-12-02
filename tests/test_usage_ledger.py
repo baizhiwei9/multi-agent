@@ -14,7 +14,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from multi_agent.integrations.debate import _add_usage_by_model  # noqa: E402
-from multi_agent.observability.cost import UsageLedger, cost_of  # noqa: E402
+from multi_agent.observability import cost as cost_mod  # noqa: E402
+from multi_agent.observability.cost import UsageLedger, cost_of, provider_of  # noqa: E402
 
 TABLE = {
     "flash": {"input": 1.0, "cached_input": 0.02, "output": 4.0},
@@ -94,3 +95,42 @@ def test_usage_by_model_buckets_by_model_field():
     assert buckets["flash"]["prompt_tokens"] == 10
     assert buckets["pro"]["prompt_tokens"] == 10
     assert buckets["pro"]["completion_tokens"] == 0
+
+
+def test_provider_of_maps_known_hosts():
+    assert provider_of("api.siliconflow.cn") == "siliconflow"
+    assert provider_of("api.deepseek.com") == "deepseek"
+    assert provider_of("llm.internal.example") == ""
+    assert provider_of("") == ""
+
+
+def test_summary_prices_by_endpoint_provider():
+    """同一模型名两家单价不同：端点换家，成本表必须跟着换价，而不是永远按裸键记。"""
+    table = {
+        "deepseek-ai/DeepSeek-V4-Pro": {"input": 12.0, "cached_input": 1.0, "output": 24.0},
+        "siliconflow:deepseek-ai/DeepSeek-V4-Pro": {"input": 12.0, "cached_input": 1.0,
+                                                    "output": 24.0},
+        "deepseek:deepseek-ai/DeepSeek-V4-Pro": {"input": 4.5, "cached_input": 0.15,
+                                                 "output": 13.5},
+    }
+    led = UsageLedger()
+    led.add("辩论", {"prompt_tokens": 1_000_000, "completion_tokens": 0},
+            model="deepseek-ai/DeepSeek-V4-Pro")
+    original = cost_mod.endpoint_host
+    try:
+        cost_mod.endpoint_host = lambda: "api.deepseek.com"
+        official = led.summary(table)
+        cost_mod.endpoint_host = lambda: "api.siliconflow.cn"
+        silicon = led.summary(table)
+        cost_mod.endpoint_host = lambda: "llm.internal.example"
+        unknown = led.summary(table)
+    finally:
+        cost_mod.endpoint_host = original
+
+    assert official["provider"] == "deepseek"
+    assert round(official["total"], 6) == 4.5
+    assert silicon["provider"] == "siliconflow"
+    assert round(silicon["total"], 6) == 12.0
+    # 认不出的端点退回裸模型名，不因为查不到前缀就记 0
+    assert unknown["provider"] == ""
+    assert round(unknown["total"], 6) == 12.0

@@ -779,10 +779,14 @@ def _cost_panel(d: ImageDraw.ImageDraw, box: Tuple[float, float, float, float],
     tw = d.textlength(total_txt, font=f_tiny)
     d.text((right - tw, y + 2), total_txt, font=f_tiny, fill=C_TITLE)
 
+    endpoint = str(cost.get("endpoint") or "")
     note = "口径：端点回包 usage × config/llm.json 单价（每百万 token）；估算，不含高峰翻倍与重试"
+    if endpoint:
+        note += f" · 端点 {endpoint}"
     if missing:
         note += f"；未定价按 0 计：{_elide('、'.join(missing), f_tiny, d, w * 0.4)}"
-    d.text((x1 + 18, y + 26), note, font=f_tiny, fill=C_SUB)
+    d.text((x1 + 18, y + 26), _elide(note, f_tiny, d, right - (x1 + 18)),
+           font=f_tiny, fill=C_SUB)
 
 
 def render_sequence(trace: FlowTrace, out_path: str | Path) -> None:

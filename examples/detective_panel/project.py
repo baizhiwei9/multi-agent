@@ -608,9 +608,20 @@ def speak(person: Dict[str, Any], params: Dict[str, Any],
     """
     system = PANEL_SYSTEM
     profile = _profile_for(person, params)
+    usage: Dict[str, int] = {}
+
+    def _acc_usage(src: Any) -> None:
+        """把本次调用的 token 记进来（含证据重试）；上层的成本账要按模型折算。"""
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+            try:
+                usage[key] = int(usage.get(key) or 0) + int((src or {}).get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+
     res = _ask_llm(profile, system, _prompt_for(person, params))
     if res.get("degraded") or not str(res.get("text") or "").strip():
         return _simulated(person, str(res.get("reason") or ""))
+    _acc_usage(res.get("usage"))
 
     text = str(res["text"])
     if text.lstrip().startswith("{"):      # 模型偶尔回 JSON：取正文/立场，别把花括号甩进报告
@@ -632,10 +643,12 @@ def speak(person: Dict[str, Any], params: Dict[str, Any],
         if retry_text.strip() and not retry.get("degraded"):
             text = retry_text
             res = retry
+            _acc_usage(res.get("usage"))
             verdict = evidence.check(text)
     label = _pick_stance(text)
     out: Dict[str, Any] = {"text": text, "stance_raw": label,
-                           "profile": profile, "model": res.get("model") or ""}
+                           "profile": profile, "model": res.get("model") or "",
+                           "usage": usage}
     evidence.attach(out, text)
     if not verdict["ok"]:
         out["evidence_note"] = ("未达标：" + "；".join(verdict["missing"]))
@@ -686,7 +699,8 @@ def verdict(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dic
             "confidence": conf.group(1) if conf else "",
             "converged": False,          # 收敛交给引擎的 stop_on_consensus 判
             "profile": _profile_for(JUDGE, params),
-            "model": res.get("model") or ""}
+            "model": res.get("model") or "",
+            "usage": dict(res.get("usage") or {})}
 
 
 def _audit_prompt(params: Dict[str, Any]) -> str:
