@@ -292,10 +292,15 @@ def test_game_server_pipeline_end_to_end():
 
     # 三件套：报告 + 调用框架图 + 日志，一起交给 Reporter
     log = snap["steps"]["log"]["result"]
-    assert Path(log["files"]["log"]).exists() and Path(log["files"]["map"]).exists()
+    assert Path(log["files"]["log"]).exists()
     assert "## 日志与调用框架图" in report["markdown"]
     paths = {f["path"] for f in report["files"]}
-    assert {"logger_log.md", "pipeline_map.png", "logger_backlog.json"} <= paths
+    assert {"logger_log.md", "logger_backlog.json"} <= paths
+    # 调用框架图依赖 Pillow（可选依赖 flow）；装了就必须随包交付
+    from importlib.util import find_spec
+    if find_spec("PIL") is not None:
+        assert Path(log["files"]["map"]).exists()
+        assert "pipeline_map.png" in paths
     # 图在 run 结束时重画过，manifest 哈希必须跟着更新（下面循环会逐文件复算）
 
 

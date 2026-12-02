@@ -45,10 +45,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: 安装（包本身零依赖）
+      - name: 安装（包本身零依赖；flow 是可选依赖，测试要验调用框架图，所以装上）
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e .
+          python -m pip install -e ".[flow]"
           python -m pip install pytest
 
       - name: 跑测试

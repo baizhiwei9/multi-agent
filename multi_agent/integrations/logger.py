@@ -478,6 +478,8 @@ def _md_log(ctx: Dict[str, Any], items: List[Dict[str, Any]],
     ]
     if ctx.get("map_path"):
         lines += [f"- 调用框架图：`{ctx['map_path']}`", ""]
+    elif ctx.get("map_note"):
+        lines += [f"> {ctx['map_note']}", ""]
 
     lines += ["## 下次请优先补齐（跨运行未解决）", ""]
     if not open_items:
@@ -639,8 +641,12 @@ def record(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None,
     elif run.get("steps"):
         map_info = {"ok": False, "reason": "调用方关闭了 map"}
 
+    map_note = ""
+    if map_info and not map_info.get("ok"):
+        map_note = f"调用框架图未生成：{map_info.get('reason') or '画图失败'}"
     render_ctx = {**ctx, "project": params.get("project"), "pipeline": params.get("pipeline"),
-                  "run_id": run_id, "map_path": paths["map"] if map_info.get("ok") else ""}
+                  "run_id": run_id, "map_path": paths["map"] if map_info.get("ok") else "",
+                  "map_note": map_note}
     md = _md_log(render_ctx, items, merged, closed, paths)
 
     # 默认 0 token；显式 llm=true 才走中档模型，且模型只归纳、不改台账

@@ -23,6 +23,11 @@ from multi_agent.projects import REGISTRY
 from multi_agent.projects.trade.futures_balance import DEBATE_PIPELINE
 
 
+def _pillow_ok() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("PIL") is not None
+
+
 def _run(**over):
     run = {
         "run_id": "r_test1",
@@ -70,8 +75,12 @@ def test_record_harvests_explicit_parts_and_run(tmp_path):
                     "数据 / 能力缺口", "可继续开发", "可继续优化", "## 统计"):
         assert section in md
     assert Path(res["files"]["backlog"]).exists()
-    assert Path(res["files"]["map"]).exists()
-    assert Path(res["files"]["map"]).stat().st_size > 5000
+    if _pillow_ok():
+        assert Path(res["files"]["map"]).exists()
+        assert Path(res["files"]["map"]).stat().st_size > 5000
+    else:                      # CI 若没装 Pillow：不许假装画过，日志要明说
+        assert res["map"]["ok"] is False
+        assert "调用框架图未生成" in md
 
 
 def test_backlog_accumulates_across_runs_without_duplicates(tmp_path):
@@ -219,7 +228,8 @@ def test_record_command_works_over_tcp(tmp_path):
         assert snap["state"] == "succeeded", snap
         res = snap["result"]
         assert res["ok"] is True and Path(res["files"]["log"]).exists()
-        assert Path(res["files"]["map"]).exists()
+        if _pillow_ok():
+            assert Path(res["files"]["map"]).exists()
 
         st = router.submit("logger", "status", {"out_dir": str(tmp_path)},
                            wait=True, timeout_s=20)
@@ -229,6 +239,18 @@ def test_record_command_works_over_tcp(tmp_path):
         caller.close()
         agent.close()
         srv.stop()
+
+
+def test_missing_pillow_is_reported_not_faked(tmp_path, monkeypatch):
+    """没装 Pillow 时：图可以不画，但日志必须写清楚"未生成"，不能给个假路径。"""
+    from multi_agent.observability import pipeline_map as PM
+
+    monkeypatch.setattr(PM, "Image", None)
+    res = LOG.record({"out_dir": str(tmp_path), "regrets": ["缺 X"], "_run": _run()})
+    assert res["map"]["ok"] is False
+    md = Path(res["files"]["log"]).read_text(encoding="utf-8")
+    assert "调用框架图未生成" in md
+    assert not Path(res["files"]["map"]).exists()
 
 
 # ───────────────────────────────────────────── 角色与流水线接线
