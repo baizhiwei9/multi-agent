@@ -134,3 +134,46 @@ def test_summary_prices_by_endpoint_provider():
     # 认不出的端点退回裸模型名，不因为查不到前缀就记 0
     assert unknown["provider"] == ""
     assert round(unknown["total"], 6) == 12.0
+
+
+def test_provider_of_model_reads_each_profiles_url(monkeypatch):
+    """混用端点：按模型反查它所在的 profile 端点，不拿 chat 档一刀切。"""
+    from multi_agent.integrations import llm as llm_layer
+
+    profiles = {
+        "chat": {"model": "flash", "url": "https://api.siliconflow.cn/v1"},
+        "debate": {"model": "pro", "url": "https://api.deepseek.com/v1"},
+        "judge": {"model": "other", "url": ""},
+    }
+    monkeypatch.setattr(llm_layer, "load_config", lambda *a, **k: {"profiles": profiles})
+    monkeypatch.setattr(llm_layer, "profile_config",
+                        lambda name="chat": profiles.get(name) or {"model": "", "url": ""})
+
+    assert cost_mod.provider_of_model("pro") == "deepseek"
+    assert cost_mod.provider_of_model("flash") == "siliconflow"
+    assert cost_mod.provider_of_model("other") == ""      # 端点空：不猜
+    assert cost_mod.provider_of_model("没配过") == ""
+
+
+def test_summary_prices_each_row_by_its_own_endpoint(monkeypatch):
+    """两行跑在两家：各按自家单价记，合计等于逐行相加；providers 列出两家。"""
+    table = {
+        "pro": {"input": 12.0, "cached_input": 1.0, "output": 24.0},
+        "flash": {"input": 12.0, "cached_input": 1.0, "output": 24.0},
+        "deepseek:pro": {"input": 4.5, "cached_input": 0.15, "output": 13.5},
+    }
+    led = UsageLedger()
+    led.add("辩论", {"prompt_tokens": 1_000_000, "completion_tokens": 0}, model="pro")
+    led.add("经理汇总", {"prompt_tokens": 1_000_000, "completion_tokens": 0}, model="flash")
+    monkeypatch.setattr(cost_mod, "endpoint_host", lambda: "api.siliconflow.cn")
+    monkeypatch.setattr(cost_mod, "provider_of_model",
+                        lambda m: "deepseek" if m == "pro" else "")
+
+    out = led.summary(table)
+    by_model = {r["model"]: r for r in out["rows"]}
+    assert by_model["pro"]["provider"] == "deepseek"
+    assert round(by_model["pro"]["cost"], 6) == 4.5          # 官方价
+    assert by_model["flash"]["provider"] == "siliconflow"     # 没有行级映射就用全局端点
+    assert round(by_model["flash"]["cost"], 6) == 12.0
+    assert round(out["total"], 6) == 16.5
+    assert out["providers"] == ["deepseek", "siliconflow"]

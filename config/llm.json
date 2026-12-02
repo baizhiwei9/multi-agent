@@ -53,9 +53,10 @@
       "timeout_s": 90
     },
     "debate": {
-      "_doc": "辩论档（第三个模型）：正方/反方辩手与质询方。用 V4-Pro 而不是 think 的 Flash——辩论要比判断席更会找漏洞、更敢反驳；嫌贵改回 Flash 即可，只动这一档。",
-      "model": "deepseek-ai/DeepSeek-V4-Pro",
-      "token": "${ENV:LLM_TOKEN}"
+      "_doc": "辩论档（第三个模型）：正方/反方辩手与质询方。用 V4-Pro 而不是 think 的 Flash——辩论要比判断席更会找漏洞、更敢反驳；嫌贵改回 Flash 即可，只动这一档。**这一档默认走 DeepSeek 官方**（deepseek-reasoner：闲时输入 4.5 / 缓存 0.15 / 输出 13.5，约为硅基 12/1/24 的 1/2.7），是全仓唯一的跨端点档：url 在这里写死，其余档留空仍由 LLM_URL 决定 → 两家混用。要回硅基：把 url 删掉、model 改回 deepseek-ai/DeepSeek-V4-Pro、token 改回 ${ENV:LLM_TOKEN} 即可。",
+      "url": "https://api.deepseek.com/v1",
+      "model": "deepseek-reasoner",
+      "token": "${ENV:DEEPSEEK_TOKEN}"
     }
   },
   "mcp": {

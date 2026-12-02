@@ -100,12 +100,17 @@ def test_news_text_param_actually_reads_text():
 
 
 def test_debate_tier_is_separate_from_think():
-    """辩论单独一档，而且是第三个模型：辩手用 Pro，经理/分析师用 Flash，不挤在一起。"""
+    """辩论单独一档，而且是第三个模型：辩手用 Pro，经理/分析师用 Flash，不挤在一起。
+
+    辩论档默认走 DeepSeek 官方（模型名 `deepseek-reasoner`，即官方 Pro 档），
+    改回硅基时模型名是 `deepseek-ai/DeepSeek-V4-Pro`——两种都算「Pro 档」，所以这里
+    按档位语义判，不按某一家起的名字判。
+    """
     from examples.detective_panel import project as P
 
     debate = L.profile_config("debate")
     think = L.profile_config("detective_deep")
-    assert "Pro" in debate["model"]
+    assert ("Pro" in debate["model"]) or ("reasoner" in debate["model"]), debate["model"]
     assert debate["model"] != think["model"]
     assert P.CHALLENGER["profile"] == "debate"
     assert P.MANAGER["profile"] == "detective_deep"          # 经理是思考档
