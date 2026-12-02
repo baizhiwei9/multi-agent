@@ -111,7 +111,25 @@
         "cached_input": 0.15,
         "output": 13.5,
         "_doc": "DeepSeek 官方 · V4-Pro 档 · 闲时；高峰 9/0.3/27。模型名以官方文档为准"
-      }
+      },
+      "siliconflow:deepseek-ai/DeepSeek-V4-Pro": {
+        "input": 12.0,
+        "cached_input": 1.0,
+        "output": 24.0,
+        "_doc": "硅基流动：输入12/输出24/缓存1.00（不分时段）。2026-12-02 抄自 siliconflow.cn/pricing"
+      },
+      "deepseek:deepseek-ai/DeepSeek-V4-Pro": {
+        "input": 4.5,
+        "cached_input": 0.15,
+        "output": 13.5
+      },
+      "deepseek:deepseek-reasoner": {
+        "input": 4.5,
+        "cached_input": 0.15,
+        "output": 13.5,
+        "_doc": "DeepSeek 官方 · V4-Pro 档 · 闲时；高峰 9/0.3/27。模型名以官方文档为准"
+      },
+      "_note": "键可以是裸模型名，也可以是 provider:模型名；同名模型两家单价不同，cost_of(provider=...) 先查带前缀的键"
     }
   }
 }

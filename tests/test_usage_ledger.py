@@ -1,0 +1,96 @@
+# -*- coding: utf-8 -*-
+"""成本记账口径测试（issue #90）。
+
+价格表全部显式传入，不读真实 `config/llm.json`——断言只取决于本文件里的数字，
+换价格也不会让测试变红或变假绿。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from multi_agent.integrations.debate import _add_usage_by_model  # noqa: E402
+from multi_agent.observability.cost import UsageLedger, cost_of  # noqa: E402
+
+TABLE = {
+    "flash": {"input": 1.0, "cached_input": 0.02, "output": 4.0},
+    "pro": {"input": 12.0, "cached_input": 1.0, "output": 24.0},
+    "siliconflow:pro": {"input": 12.0, "cached_input": 1.0, "output": 24.0},
+    "deepseek:pro": {"input": 4.5, "cached_input": 0.15, "output": 13.5},
+}
+
+
+def test_cost_matches_hand_calculation():
+    # 1,000,000 prompt（其中 200,000 命中缓存）+ 1,000,000 completion，按 pro 价
+    amount, priced = cost_of("pro", 1_000_000, 200_000, 1_000_000, TABLE)
+    assert priced
+    expect = (800_000 * 12 + 200_000 * 1 + 1_000_000 * 24) / 1_000_000
+    assert round(amount, 6) == round(expect, 6)
+
+
+def test_cached_larger_than_prompt_is_trimmed():
+    a, _ = cost_of("pro", 100, 10_000, 0, TABLE)
+    b, _ = cost_of("pro", 100, 100, 0, TABLE)
+    assert a == b      # 剪到 prompt，不会算出负的未命中量
+
+
+def test_unpriced_model_is_zero_and_flagged():
+    amount, priced = cost_of("no-such-model", 1_000_000, 0, 0, TABLE)
+    assert amount == 0.0
+    assert priced is False
+
+
+def test_provider_key_wins_over_bare_model():
+    bare, _ = cost_of("pro", 1_000_000, 0, 0, TABLE)
+    silicon, _ = cost_of("pro", 1_000_000, 0, 0, TABLE, provider="siliconflow")
+    deepseek, _ = cost_of("pro", 1_000_000, 0, 0, TABLE, provider="deepseek")
+    assert silicon == bare == 12.0
+    assert round(deepseek, 6) == 4.5
+    # provider 认不出时退回裸 model，不因为找不到前缀就记 0
+    assert cost_of("pro", 1_000_000, 0, 0, TABLE, provider="unknown")[0] == 12.0
+
+
+def test_empty_usage_creates_no_row():
+    led = UsageLedger()
+    led.add("空调用", {})
+    led.add("零值", {"prompt_tokens": 0, "completion_tokens": 0})
+    assert led.rows == {}
+    assert led.calls == 0
+
+
+def test_merge_accumulates_rows_and_calls():
+    a, b = UsageLedger(), UsageLedger()
+    a.add("经理", {"prompt_tokens": 100, "completion_tokens": 10})
+    b.add("质询", {"prompt_tokens": 50, "completion_tokens": 5})
+    b.add("质询", {"prompt_tokens": 30, "completion_tokens": 3})
+    a.merge(b)
+    row = a.rows["未知模型"]
+    assert row["prompt"] == 180 and row["completion"] == 18
+    assert a.calls == 3
+
+
+def test_summary_total_equals_sum_of_rows():
+    led = UsageLedger()
+    led.add("经理", {"model": "flash", "prompt_tokens": 1_000_000, "completion_tokens": 0})
+    led.add("质询", {"model": "pro", "prompt_tokens": 1_000_000, "completion_tokens": 0})
+    s = led.summary(TABLE)
+    assert s["total"] == sum(r["cost"] for r in s["rows"])
+    assert round(s["total"], 6) == 13.0        # flash 1 + pro 12
+    assert s["missing"] == []
+    assert "endpoint" in s
+    assert s["calls"] == 2
+
+
+def test_usage_by_model_buckets_by_model_field():
+    buckets = {}
+    _add_usage_by_model(buckets, {"usage": {"model": "flash", "prompt_tokens": 10,
+                                            "completion_tokens": 1, "cached_tokens": 0}})
+    _add_usage_by_model(buckets, {"usage": {"prompt_tokens": 5}, "model": "pro"})
+    _add_usage_by_model(buckets, {"usage": {"prompt_tokens": 5}, "model": "pro"})
+    assert buckets["flash"]["prompt_tokens"] == 10
+    assert buckets["pro"]["prompt_tokens"] == 10
+    assert buckets["pro"]["completion_tokens"] == 0
