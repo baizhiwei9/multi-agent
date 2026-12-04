@@ -101,20 +101,59 @@ def _load_market(cmd: str) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _load_json_arg(path: Optional[str], what: str) -> Optional[Any]:
+def _load_json_arg(path: Optional[str], what: str,
+                   expect: Optional[str] = None) -> Optional[Any]:
     """CLI 里的 JSON 参数：给了就必须读得动，读不动当场退出。
 
     不这么做的后果很具体：先把 debate 跑完（花钱、花时间），最后才在工具席那步
     发现价格文件写错了——那属于流程设计的问题，不是数据的问题。
+
+    `expect` 再校验顶层形状（`"dict"` / `"list"`）：形状错一样在跑 debate 前退出，
+    而不是等工具席内部抛异常、最后被读成「0 个篮子」。
     """
     if not path:
         return None
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
     except OSError as exc:
         raise SystemExit(f"{what} 读不到：{path}（{exc}）") from exc
     except ValueError as exc:
         raise SystemExit(f"{what} 不是合法 JSON：{path}（{exc}）") from exc
+    if expect == "dict" and not isinstance(data, dict):
+        raise SystemExit(f"{what} 顶层必须是 JSON 对象 {{...}}：{path}")
+    if expect == "list" and not isinstance(data, list):
+        raise SystemExit(f"{what} 顶层必须是 JSON 数组 [...]：{path}")
+    return data
+
+
+def _seat(worker: Any, capability: str, action: str, payload: Dict[str, Any],
+          timeout_s: int, label: str) -> Dict[str, Any]:
+    """调一个工具席；**失败一律落成 degraded 结果，绝不返回空 dict 冒充成功**。
+
+    调用方（CLI / 报告）只认 `skipped` / `degraded` / `ok` 三个字段。以前任务失败或
+    抛异常时只往 stderr 打一行、返回值还是 `{}`，打印出来就成了「0 个篮子 × 0 个窗口」，
+    看起来像跑成功了。这里统一收敛成 `{"ok": False, "degraded": True, "reason": ...}`。
+    """
+    try:
+        task = worker.client.submit(capability, action, dict(payload),
+                                    wait=True, timeout_s=timeout_s)
+    except Exception as exc:  # noqa: BLE001 - 工具席失败不拦报告
+        reason = f"{label}失败：{type(exc).__name__}: {exc}"
+        print(reason, file=sys.stderr)
+        return {"ok": False, "degraded": True, "reason": reason}
+    if isinstance(task, dict) and task.get("state") == "succeeded":
+        out = task.get("result")
+        if not isinstance(out, dict):
+            reason = f"{label}返回 {type(out).__name__}，不是 dict"
+            print(reason, file=sys.stderr)
+            return {"ok": False, "degraded": True, "reason": reason}
+        if out.get("degraded") or out.get("ok") is False:
+            print(f"{label}未产出：{out.get('reason') or '原因未给'}", file=sys.stderr)
+        return out
+    err = (task or {}).get("error") if isinstance(task, dict) else "任务失败"
+    reason = f"{label}未产出：{err}"
+    print(reason, file=sys.stderr)
+    return {"ok": False, "degraded": True, "reason": reason}
 
 
 def _wrap_token_counter() -> Tuple[Dict[str, int], Any]:
@@ -260,50 +299,29 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
 
         # 事件研究官：算「事件发生后各篮子怎么走、超额多少」。价格与篮子由调用方注入，
         # 缺任何一项都不硬算——拿今天顶替事件日就是事后看图，不是事件研究。
-        study: Dict[str, Any] = {}
-        if event_study:
-            try:
-                estask = worker.client.submit(
-                    EVENT_STUDY["capability"], EVENT_STUDY["action"],
-                    dict(event_study), wait=True, timeout_s=180)
-                if isinstance(estask, dict) and estask.get("state") == "succeeded":
-                    study = estask.get("result") or {}
-                    if study.get("degraded"):
-                        print(f"事件研究未产出：{study.get('reason')}", file=sys.stderr)
-                    else:
-                        print(f"事件研究：{len(study.get('baskets') or [])} 个篮子 × "
-                              f"{len(study.get('windows') or [])} 个窗口")
-                else:
-                    err = (estask or {}).get("error") if isinstance(estask, dict) else "任务失败"
-                    print(f"事件研究官未产出：{err}", file=sys.stderr)
-            except Exception as exc:                  # noqa: BLE001 — 内容缺口不拦报告
-                print(f"事件研究官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
-        else:
-            study = {"skipped": True,
-                     "reason": "未给 --prices / --baskets / --event-day，事件研究不跑（不猜）"}
+        # 失败/异常由 `_seat` 收敛成 degraded 结果，别让空 dict 被打印成「0 个篮子」。
+        study: Dict[str, Any] = (
+            _seat(worker, EVENT_STUDY["capability"], EVENT_STUDY["action"],
+                  dict(event_study), 180, "事件研究官")
+            if event_study else
+            {"skipped": True,
+             "reason": "未给 --prices / --baskets / --event-day，事件研究不跑（不猜）"})
+        if not study.get("skipped") and not study.get("degraded") \
+                and study.get("ok") is not False:
+            print(f"事件研究：{len(study.get('baskets') or [])} 个篮子 × "
+                  f"{len(study.get('windows') or [])} 个窗口")
 
         # 情景合成官：情形概率 × 读法权重 → 合成 + 敏感性。纯算术，不取数、不调模型。
-        scen: Dict[str, Any] = {}
-        if scenario:
-            try:
-                sctask = worker.client.submit(
-                    SCENARIO["capability"], SCENARIO["action"],
-                    dict(scenario), wait=True, timeout_s=120)
-                if isinstance(sctask, dict) and sctask.get("state") == "succeeded":
-                    scen = sctask.get("result") or {}
-                    if scen.get("degraded"):
-                        print(f"情景合成有问题：{scen.get('reason')}", file=sys.stderr)
-                    else:
-                        dom = (scen.get("compose") or {}).get("dominant")
-                        print(f"情景合成：主导读法 {dom}"
-                              f"（{(scen.get('compose') or {}).get('dominant_share')}）")
-                else:
-                    err = (sctask or {}).get("error") if isinstance(sctask, dict) else "任务失败"
-                    print(f"情景合成官未产出：{err}", file=sys.stderr)
-            except Exception as exc:                  # noqa: BLE001
-                print(f"情景合成官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
-        else:
-            scen = {"skipped": True, "reason": "未给 --scenarios，情景合成不跑"}
+        scen: Dict[str, Any] = (
+            _seat(worker, SCENARIO["capability"], SCENARIO["action"],
+                  dict(scenario), 120, "情景合成官")
+            if scenario else
+            {"skipped": True, "reason": "未给 --scenarios，情景合成不跑"})
+        if not scen.get("skipped") and not scen.get("degraded") \
+                and scen.get("ok") is not False:
+            dom = (scen.get("compose") or {}).get("dominant")
+            print(f"情景合成：主导读法 {dom}"
+                  f"（{(scen.get('compose') or {}).get('dominant_share')}）")
 
         rep = worker.client.submit(REPORT_CAP, REPORT_ACTION,
                                    {"topic": topic, "panel": panel,
@@ -381,34 +399,34 @@ def main(argv=None) -> int:
             k, v = item.split("=", 1)
             models[k.strip()] = v.strip()
 
-    # 工具席入参：文件先读、读不动当场退出（别把 debate 跑完才发现路径写错）
+    # 工具席入参：文件先读、读不动/形状不对当场退出（别把 debate 跑完才发现路径写错）
     es_params: Dict[str, Any] = {}
-    prices = _load_json_arg(args.prices, "价格文件")
-    if prices:
+    prices = _load_json_arg(args.prices, "价格文件", expect="dict")
+    if prices is not None:
         es_params["prices"] = prices
-    baskets = _load_json_arg(args.baskets, "篮子文件")
-    if baskets:
+    baskets = _load_json_arg(args.baskets, "篮子文件", expect="dict")
+    if baskets is not None:
         es_params["baskets"] = baskets
     if args.event_day:
         es_params["event_day"] = args.event_day
     if args.benchmark:
         es_params["benchmark"] = args.benchmark
-    history = _load_json_arg(args.history_events, "历史事件文件")
-    if history:
+    history = _load_json_arg(args.history_events, "历史事件文件", expect="list")
+    if history is not None:
         es_params["history_events"] = history
-    factors = _load_json_arg(args.factors, "因子价格文件")
-    if factors:
+    factors = _load_json_arg(args.factors, "因子价格文件", expect="dict")
+    if factors is not None:
         es_params["factors"] = factors
     if args.decompose:
         es_params["decompose"] = True
 
     sc_params: Dict[str, Any] = {}
-    cases = _load_json_arg(args.scenarios, "情形文件")
-    if cases:
+    cases = _load_json_arg(args.scenarios, "情形文件", expect="list")
+    if cases is not None:
         sc_params["scenarios"] = cases
         sc_params["delta"] = args.scenario_delta
-        before = _load_json_arg(args.scenario_before, "起点权重文件")
-        if before:
+        before = _load_json_arg(args.scenario_before, "起点权重文件", expect="dict")
+        if before is not None:
             sc_params["before"] = before
 
     out = run(args.topic, args.news, args.news_file, args.evidence,
@@ -432,16 +450,16 @@ def main(argv=None) -> int:
     es = out.get("event_study") or {}
     if es.get("skipped"):
         print(f"事件研究：跳过（{es.get('reason')}）")
-    elif es.get("degraded"):
-        print(f"事件研究：未产出（{es.get('reason')}）")
+    elif es.get("degraded") or es.get("ok") is False:
+        print(f"事件研究：未产出（{es.get('reason') or '原因未给'}）")
     else:
         print(f"事件研究：{len(es.get('baskets') or [])} 个篮子 × "
               f"{len(es.get('windows') or [])} 个窗口（事件日 {es.get('event_day')}）")
     sc = out.get("scenario") or {}
     if sc.get("skipped"):
         print(f"情景合成：跳过（{sc.get('reason')}）")
-    elif sc.get("degraded"):
-        print(f"情景合成：有问题（{sc.get('reason')}）")
+    elif sc.get("degraded") or sc.get("ok") is False:
+        print(f"情景合成：未产出（{sc.get('reason') or '原因未给'}）")
     else:
         comp = sc.get("compose") or {}
         print(f"情景合成：主导读法 {comp.get('dominant')}"

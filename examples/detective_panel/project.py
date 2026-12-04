@@ -1110,6 +1110,61 @@ def _kb_role_lines() -> List[str]:
     return lines
 
 
+def _event_study_lines(es: Dict[str, Any]) -> List[str]:
+    """事件研究结果 → 报告行（没产出就写原因，不摆空表）。"""
+    if es.get("skipped"):
+        return [f"- 未产出：跳过（{es.get('reason') or '未给输入'}）"]
+    if es.get("degraded") or es.get("ok") is False:
+        return [f"- 未产出：{es.get('reason') or es.get('error') or '原因未给'}"]
+    bench = (es.get("benchmark") or {}).get("symbol") or "equal_weight"
+    lines = [f"- 事件日：{es.get('event_day') or '—'}；基准：{bench}"]
+    windows = [str(w.get("id") or f"t{w.get('end')}") for w in (es.get("windows") or [])]
+    if windows:
+        lines.append(f"- 窗口：{'、'.join(windows)}")
+    for b in (es.get("baskets") or [])[:12]:
+        excess = b.get("excess") or {}
+        pieces = []
+        for wid in windows:
+            v = excess.get(wid)
+            if isinstance(v, (int, float)):
+                pieces.append(f"{wid} {v * 100:+.2f}%")
+        lines.append(f"- 篮子 **{b.get('name')}**（{b.get('n') or 0} 只）超额："
+                     + ("、".join(pieces) if pieces else "—"))
+        missing = b.get("missing") or []
+        if missing:
+            lines.append(f"  - 缺数据：{'、'.join(missing[:6])}")
+    return lines
+
+
+def _scenario_lines(sc: Dict[str, Any]) -> List[str]:
+    """情景合成结果 → 报告行：情形概率、合成权重、主导读法、敏感性。"""
+    if sc.get("skipped"):
+        return [f"- 未产出：跳过（{sc.get('reason') or '未给输入'}）"]
+    comp = sc.get("compose") or {}
+    lines: List[str] = []
+    if sc.get("degraded") or sc.get("ok") is False:
+        lines.append(f"- 未产出：{sc.get('reason') or '原因未给'}")
+    probs = "、".join(
+        f"{s.get('id')}（{s.get('label') or '—'}）{float(s.get('prob') or 0):.0%}"
+        for s in (comp.get("scenarios") or []))
+    if probs:
+        lines.append(f"- 情形概率：{probs}")
+    ranked = comp.get("ranked") or []
+    if ranked:
+        lines.append("- 合成权重：" + "、".join(
+            f"{r.get('reading')} {float(r.get('weight') or 0):.2%}" for r in ranked))
+    if comp.get("dominant"):
+        lines.append(f"- 主导读法：**{comp.get('dominant')}**"
+                     f"（{float(comp.get('dominant_share') or 0):.2%}）")
+    sens = sc.get("sensitivity") or {}
+    if sens.get("note"):
+        lines.append(f"- 敏感性：{sens.get('note')}"
+                     f"（±{sens.get('delta') if sens.get('delta') is not None else '—'} 概率扰动）")
+    if sc.get("compare"):
+        lines.append("- 相对起点：见 `scenario.compare`（起点权重对比）")
+    return lines
+
+
 class DetectivePanelReporter(MarkdownReporter):
     """只实现 `sections()`：标题/时间由基类处理。"""
 
@@ -1264,6 +1319,14 @@ class DetectivePanelReporter(MarkdownReporter):
         elif vmeta:
             sections.append(("验证清单（何时看什么才算对错）",
                              [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"]))
+
+        # 工具席：事件研究 / 情景权重（0 token，算出来的；没产出就写清原因）
+        tool_es = context.get("event_study") or {}
+        if tool_es:
+            sections.append(("事件研究（事件研究官）", _event_study_lines(tool_es)))
+        tool_sc = context.get("scenario") or {}
+        if tool_sc:
+            sections.append(("情景权重（情景合成官）", _scenario_lines(tool_sc)))
 
         sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
@@ -1633,12 +1696,14 @@ class DetectivePanelProject(Project):
 
         book = ScenarioBook(rows, readings=params.get("readings"))
         compose = book.compose()
+        # 注意 `delta=0` 是合法入参（不挪概率），不能被 `or 0.1` 吞掉
+        delta = params.get("delta")
+        delta = 0.1 if delta is None else float(delta)
         out: Dict[str, Any] = {**base, "degraded": False,
                                "scenarios": compose.get("scenarios") or [],
                                "readings": list(book.readings),
                                "compose": compose,
-                               "sensitivity": book.sensitivity(
-                                   float(params.get("delta") or 0.1))}
+                               "sensitivity": book.sensitivity(delta)}
         if params.get("before"):
             out["compare"] = book.compare(params["before"])
         problems = compose.get("problems") or []
@@ -1659,6 +1724,9 @@ class DetectivePanelProject(Project):
             "flow": params.get("flow") or {},
             # 缓存用量：trade_agent 汇总后传进来，Reporter 用它算命中率
             "usage": params.get("usage") or (params.get("panel") or {}).get("usage") or {},
+            # 工具席结果：事件研究 / 情景权重。报告里必须有一节，不能只留在 stdout
+            "event_study": params.get("event_study") or {},
+            "scenario": params.get("scenario") or {},
         })
         return {"markdown": md, "chars": len(md)}
 

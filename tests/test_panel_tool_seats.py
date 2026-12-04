@@ -112,3 +112,34 @@ def test_scenario_reports_bad_probabilities(panel):
     out = panel._scenario({"scenarios": bad}, {})
     assert out["degraded"] is True
     assert any("概率" in p for p in out["compose"]["problems"])
+
+def test_scenario_delta_zero_is_kept(panel):
+    """`delta=0` 是合法入参（不挪概率），不能被 `or 0.1` 吞成 0.1。"""
+    out = panel._scenario({"scenarios": MATT, "delta": 0}, {})
+    assert out["sensitivity"]["delta"] == 0
+
+
+def test_report_renders_tool_seats(panel):
+    """两席结果必须进报告，而不是只留在 stdout / 返回值里。"""
+    es = panel._event_study({"prices": _prices(), "event_day": "2026-11-10",
+                             "baskets": {"甲": ["AAA"], "乙": ["BBB"]}}, {})
+    sc = panel._scenario({"scenarios": MATT}, {})
+    md = panel._build({"topic": "测试", "panel": {},
+                       "event_study": es, "scenario": sc}, {})["markdown"]
+    assert "## 事件研究（事件研究官）" in md
+    assert "## 情景权重（情景合成官）" in md
+    assert "事件日：2026-11-10" in md
+    assert "篮子 **甲**" in md
+    assert "41.75%" in md          # 特有折价合成权重
+    assert "特有折价" in md and "主导读法" in md
+
+
+def test_report_marks_missing_tool_seats(panel):
+    """没产出（跳过 / 降级）要在报告里写原因，不能留空节或写成空表。"""
+    md = panel._build({
+        "topic": "测试", "panel": {},
+        "event_study": {"skipped": True, "reason": "未给 --prices"},
+        "scenario": {"ok": False, "degraded": True, "reason": "情形概率合计 1.4"},
+    }, {})["markdown"]
+    assert "未产出：跳过（未给 --prices）" in md
+    assert "情形概率合计 1.4" in md
