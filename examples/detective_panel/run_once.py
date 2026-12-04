@@ -45,7 +45,8 @@ from multi_agent.mcp import MCPAgent                  # noqa: E402
 from multi_agent.server import HubServer              # noqa: E402
 
 from examples.detective_panel.project import (       # noqa: E402
-    NEWS_ACTION, NEWS_CAP, REPORT_ACTION, REPORT_CAP, VERIFIER,
+    EVENT_STUDY, NEWS_ACTION, NEWS_CAP, REPORT_ACTION, REPORT_CAP, SCENARIO,
+    VERIFIER,
     install, load_evidence, panel_params)
 
 TOKEN = "local-once"
@@ -100,6 +101,22 @@ def _load_market(cmd: str) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def _load_json_arg(path: Optional[str], what: str) -> Optional[Any]:
+    """CLI 里的 JSON 参数：给了就必须读得动，读不动当场退出。
+
+    不这么做的后果很具体：先把 debate 跑完（花钱、花时间），最后才在工具席那步
+    发现价格文件写错了——那属于流程设计的问题，不是数据的问题。
+    """
+    if not path:
+        return None
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SystemExit(f"{what} 读不到：{path}（{exc}）") from exc
+    except ValueError as exc:
+        raise SystemExit(f"{what} 不是合法 JSON：{path}（{exc}）") from exc
+
+
 def _wrap_token_counter() -> Tuple[Dict[str, int], Any]:
     """包一层 llm.chat，只为统计这一局用了多少 token（不改任何行为）。"""
     stats = {"calls": 0, "in": 0, "out": 0}
@@ -133,7 +150,9 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
         search_via: str = "search", search_action: str = "search",
         news_cmd: Optional[str] = None,
         market_cmd: Optional[str] = None,
-        today: Optional[str] = None, same_day: bool = True) -> Dict[str, Any]:
+        today: Optional[str] = None, same_day: bool = True,
+        event_study: Optional[Dict[str, Any]] = None,
+        scenario: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     text = news
     # 无关键词扫全池：run_topic --scan-all 会设 PANEL_SCAN_ALL=1（给不出关键词时用）
     scan_all = os.environ.get("PANEL_SCAN_ALL") == "1"
@@ -239,10 +258,59 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
         except Exception as exc:                      # noqa: BLE001 — 不让它拖垮报告
             print(f"验证官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
+        # 事件研究官：算「事件发生后各篮子怎么走、超额多少」。价格与篮子由调用方注入，
+        # 缺任何一项都不硬算——拿今天顶替事件日就是事后看图，不是事件研究。
+        study: Dict[str, Any] = {}
+        if event_study:
+            try:
+                estask = worker.client.submit(
+                    EVENT_STUDY["capability"], EVENT_STUDY["action"],
+                    dict(event_study), wait=True, timeout_s=180)
+                if isinstance(estask, dict) and estask.get("state") == "succeeded":
+                    study = estask.get("result") or {}
+                    if study.get("degraded"):
+                        print(f"事件研究未产出：{study.get('reason')}", file=sys.stderr)
+                    else:
+                        print(f"事件研究：{len(study.get('baskets') or [])} 个篮子 × "
+                              f"{len(study.get('windows') or [])} 个窗口")
+                else:
+                    err = (estask or {}).get("error") if isinstance(estask, dict) else "任务失败"
+                    print(f"事件研究官未产出：{err}", file=sys.stderr)
+            except Exception as exc:                  # noqa: BLE001 — 内容缺口不拦报告
+                print(f"事件研究官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        else:
+            study = {"skipped": True,
+                     "reason": "未给 --prices / --baskets / --event-day，事件研究不跑（不猜）"}
+
+        # 情景合成官：情形概率 × 读法权重 → 合成 + 敏感性。纯算术，不取数、不调模型。
+        scen: Dict[str, Any] = {}
+        if scenario:
+            try:
+                sctask = worker.client.submit(
+                    SCENARIO["capability"], SCENARIO["action"],
+                    dict(scenario), wait=True, timeout_s=120)
+                if isinstance(sctask, dict) and sctask.get("state") == "succeeded":
+                    scen = sctask.get("result") or {}
+                    if scen.get("degraded"):
+                        print(f"情景合成有问题：{scen.get('reason')}", file=sys.stderr)
+                    else:
+                        dom = (scen.get("compose") or {}).get("dominant")
+                        print(f"情景合成：主导读法 {dom}"
+                              f"（{(scen.get('compose') or {}).get('dominant_share')}）")
+                else:
+                    err = (sctask or {}).get("error") if isinstance(sctask, dict) else "任务失败"
+                    print(f"情景合成官未产出：{err}", file=sys.stderr)
+            except Exception as exc:                  # noqa: BLE001
+                print(f"情景合成官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        else:
+            scen = {"skipped": True, "reason": "未给 --scenarios，情景合成不跑"}
+
         rep = worker.client.submit(REPORT_CAP, REPORT_ACTION,
                                    {"topic": topic, "panel": panel,
                                     "evidence": evidence,
-                                    "verifications": verifications},
+                                    "verifications": verifications,
+                                    "event_study": study,
+                                    "scenario": scen},
                                    wait=True, timeout_s=120)
         if not isinstance(rep, dict) or rep.get("state") != "succeeded":
             raise RuntimeError(f"report/build 失败：{(rep or {}).get('error')}")
@@ -256,6 +324,7 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
 
     return {"panel": panel, "markdown": report.get("markdown") or "",
             "stats": stats, "news": news_info,
+            "event_study": study, "scenario": scen,
             "cost_off": _cost(stats, "off"), "cost_peak": _cost(stats, "peak"),
             "simulated": any(str(t.get("text") or "").startswith("【模拟")
                              for t in (panel.get("transcript") or []))}
@@ -286,6 +355,24 @@ def main(argv=None) -> int:
                     help="不按「必须当天公布」过滤宏观数据（默认过滤）")
     ap.add_argument("--models", action="append", default=[],
                     help="覆盖档位，形如 bear_memory=judge_pro，可重复")
+    # ── 两个工具席的输入：给了就跑，不给就跳过（跳过原因写进结果，不猜）
+    ap.add_argument("--prices", default=None,
+                    help="价格 JSON：{symbol: [{date, close}]}（事件研究用）")
+    ap.add_argument("--baskets", default=None,
+                    help="篮子 JSON：{篮子名: [symbol...]} 或 {篮子名: {symbols, weights}}")
+    ap.add_argument("--event-day", default=None,
+                    help="事件日 YYYY-MM-DD（交易日；不许省略成今天）")
+    ap.add_argument("--benchmark", default=None, help="基准代码；省略=篮子成分等权")
+    ap.add_argument("--history-events", default=None,
+                    help="历史同类事件日 JSON 数组（给了才算历史分位）")
+    ap.add_argument("--factors", default=None, help="因子价格 JSON（给了才能做残差分解）")
+    ap.add_argument("--decompose", action="store_true", help="对每个篮子做因子回归分解")
+    ap.add_argument("--scenarios", default=None,
+                    help="情形 JSON：[{id,label,prob,weights:{读法:权重}}]")
+    ap.add_argument("--scenario-delta", type=float, default=0.1,
+                    help="敏感性：情形概率 ±delta，默认 0.1")
+    ap.add_argument("--scenario-before", default=None,
+                    help="起点权重 JSON（给了就做「相对起点」对比）")
     args = ap.parse_args(argv)
 
     models = {}
@@ -294,10 +381,41 @@ def main(argv=None) -> int:
             k, v = item.split("=", 1)
             models[k.strip()] = v.strip()
 
+    # 工具席入参：文件先读、读不动当场退出（别把 debate 跑完才发现路径写错）
+    es_params: Dict[str, Any] = {}
+    prices = _load_json_arg(args.prices, "价格文件")
+    if prices:
+        es_params["prices"] = prices
+    baskets = _load_json_arg(args.baskets, "篮子文件")
+    if baskets:
+        es_params["baskets"] = baskets
+    if args.event_day:
+        es_params["event_day"] = args.event_day
+    if args.benchmark:
+        es_params["benchmark"] = args.benchmark
+    history = _load_json_arg(args.history_events, "历史事件文件")
+    if history:
+        es_params["history_events"] = history
+    factors = _load_json_arg(args.factors, "因子价格文件")
+    if factors:
+        es_params["factors"] = factors
+    if args.decompose:
+        es_params["decompose"] = True
+
+    sc_params: Dict[str, Any] = {}
+    cases = _load_json_arg(args.scenarios, "情形文件")
+    if cases:
+        sc_params["scenarios"] = cases
+        sc_params["delta"] = args.scenario_delta
+        before = _load_json_arg(args.scenario_before, "起点权重文件")
+        if before:
+            sc_params["before"] = before
+
     out = run(args.topic, args.news, args.news_file, args.evidence,
               args.rounds, models or None, args.keywords, args.search_mcp,
               args.search_via, args.search_action, args.news_cmd,
-              args.market_cmd, today=args.today, same_day=not args.no_same_day)
+              args.market_cmd, today=args.today, same_day=not args.no_same_day,
+              event_study=es_params or None, scenario=sc_params or None)
 
     p, s = out["panel"], out["stats"]
     print("=" * 60)
@@ -311,6 +429,23 @@ def main(argv=None) -> int:
     print(f"发言：{s['calls']} 次模型调用 / {p.get('rounds')} 轮 / "
           f"{len(p.get('transcript') or [])} 条发言")
     print(f"裁决：{p.get('decision')}（停止原因 {p.get('stopped_reason')}）")
+    es = out.get("event_study") or {}
+    if es.get("skipped"):
+        print(f"事件研究：跳过（{es.get('reason')}）")
+    elif es.get("degraded"):
+        print(f"事件研究：未产出（{es.get('reason')}）")
+    else:
+        print(f"事件研究：{len(es.get('baskets') or [])} 个篮子 × "
+              f"{len(es.get('windows') or [])} 个窗口（事件日 {es.get('event_day')}）")
+    sc = out.get("scenario") or {}
+    if sc.get("skipped"):
+        print(f"情景合成：跳过（{sc.get('reason')}）")
+    elif sc.get("degraded"):
+        print(f"情景合成：有问题（{sc.get('reason')}）")
+    else:
+        comp = sc.get("compose") or {}
+        print(f"情景合成：主导读法 {comp.get('dominant')}"
+              f"（权重 {comp.get('dominant_share')}）")
     if out["simulated"]:
         print("⚠ 本轮含【模拟·未配模型】发言，结论不作数；把这些 Key 填好再跑：")
         print("   config/llm.local.json 的 detective_fast / detective_deep / judge_pro")
