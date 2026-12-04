@@ -1114,28 +1114,41 @@ def _kb_role_lines() -> List[str]:
 EVENT_STUDY_MAX_BASKETS = 8
 
 
+#: 表格里窗口 id 的显示名（其它 id 原样出）
+_WIN_LABEL = {"t0": "t0", "t1_t3": "t1–t3", "t3_t20": "t3–t20"}
+
+#: 事件研究表下口径注（#112 方案 C）：报告层不重算、可复算、0 token、缺值不补 0
+ES_TABLE_NOTE = ("口径：表内百分比来自同一次 `EventStudy.run`，报告层不重算、不补数；"
+                 "`—` 表示样本不足（历史分位 < 5）或事件后交易日不够（窗口越界截到最近交易日），"
+                 "不补 0；同一组输入重跑可得同一张表（0 token）。")
+
+
+def _fmt_pct(value: Any, signed: bool = True) -> str:
+    """百分比渲染：非数字一律「—」。缺失不是 0（0% 会被读成「史上最弱」）。"""
+    if not isinstance(value, (int, float)):
+        return "—"
+    return f"{value * 100:+.2f}%" if signed else f"{value * 100:.2f}%"
+
+
 def _event_study_lines(es: Dict[str, Any]) -> List[str]:
-    """事件研究结果 → 报告行（没产出就写原因，不摆空表）。
+    """事件研究结果 → 表格（#112 方案 C）：篮子 × 窗口，横向可比，缺值写「—」。
 
-    每个窗口给「收益/超额」两个数：只看超额会丢掉「涨了多少」这个前提 ——
-    跌 3% 的篮子和涨 15% 的篮子，超额都可能是 -1%，意义完全不同。
-
-    `pctile` 为 None 是「历史同类事件样本 < 5」，写「—」并注明，绝不补成 0：
-    0% 会被读成「这次是史上最弱」，意思正好反。
+    三态分开写：跳过是「未运行」，降级是「未产出」且**不出表、不出数**，
+    只有正常才摆表。表前表后各留一个空行——GFM 会把紧贴列表项的表格
+    渲染成普通文字（#108 踩过）。
     """
     if es.get("skipped"):
-        return [f"- 未产出：跳过（{es.get('reason') or '未给输入'}）"]
+        return [f"- 未运行：{es.get('reason') or '未给输入'}"]
     if es.get("degraded") or es.get("ok") is False:
-        return [f"- 未产出：{es.get('reason') or es.get('error') or '原因未给'}"]
-    bench = (es.get("benchmark") or {}).get("symbol") or "equal_weight"
-    lines = [f"- 事件日：{es.get('event_day') or '—'}；基准：{bench}"]
-    windows = [str(w.get("id") or f"t{w.get('end')}") for w in (es.get("windows") or [])]
-    if windows:
-        lines.append(f"- 窗口：{'、'.join(windows)}（每格「收益/超额」）")
+        return [f"- 未产出：{es.get('reason') or es.get('error') or '原因未给'}",
+                "- 口径：缺价格/篮子/事件日之一就不出表——半套输入算出来的数会被当结论读"]
+    windows = [str(w.get("id") or f"t{w.get('end')}")
+               for w in (es.get("windows") or [])]
     baskets = es.get("baskets") or []
-    if len(baskets) > EVENT_STUDY_MAX_BASKETS:
-        lines.append(f"- 篮子共 {len(baskets)} 个，下面只列前 "
-                     f"{EVENT_STUDY_MAX_BASKETS} 个")
+    labels = [_WIN_LABEL.get(w, w) for w in windows]
+    lines: List[str] = [""]                       # 表前空行（GFM）
+    lines.append("| 篮子 | 成分 | " + " | ".join(labels) + " | 历史分位 |")
+    lines.append("| --- | --- | " + " | ".join(["---"] * len(windows)) + " | --- |")
     for b in baskets[:EVENT_STUDY_MAX_BASKETS]:
         ret = b.get("returns") or {}
         excess = b.get("excess") or {}
@@ -1143,55 +1156,80 @@ def _event_study_lines(es: Dict[str, Any]) -> List[str]:
         cells = []
         for wid in windows:
             r, e = ret.get(wid), excess.get(wid)
-            cells.append("%s %s/%s" % (
-                wid,
-                ("%+.2f%%" % (r * 100)) if isinstance(r, (int, float)) else "—",
-                ("%+.2f%%" % (e * 100)) if isinstance(e, (int, float)) else "—"))
-        lines.append(f"- 篮子 **{b.get('name')}**（{b.get('n') or 0} 只）："
-                     + ("、".join(cells) if cells else "—"))
-        got = [(wid, pct.get(wid)) for wid in windows
-               if isinstance(pct.get(wid), (int, float))]
-        if got:
-            lines.append("  - 历史分位：" + "、".join(
-                "%s %.0f%%" % (wid, v * 100) for wid, v in got))
-        elif windows:
-            lines.append("  - 历史分位：—（历史样本 < 5，不给分位）")
-        missing = b.get("missing") or []
-        if missing:
-            lines.append(f"  - 缺数据：{'、'.join(missing[:6])}")
+            cells.append("—" if r is None and e is None
+                         else f"{_fmt_pct(r)} / {_fmt_pct(e)}")
+        got = [f"{_WIN_LABEL.get(w, w)} {pct[w] * 100:.0f}%"
+               for w in windows if isinstance(pct.get(w), (int, float))]
+        lines.append(f"| {b.get('name') or '—'} | {b.get('n') or 0} 只 | "
+                     + " | ".join(cells) + f" | {'、'.join(got) if got else '—'} |")
+    lines.append("")                              # 表后空行（GFM）
+    bench = (es.get("benchmark") or {}).get("symbol") or "equal_weight"
+    lines.append(f"事件日 {es.get('event_day') or '—'} · 基准 {bench} · "
+                 f"{len(baskets)} 个篮子 / {len(windows)} 个窗口")
+    if len(baskets) > EVENT_STUDY_MAX_BASKETS:
+        lines.append(f"篮子共 {len(baskets)} 个，下面只列前 "
+                     f"{EVENT_STUDY_MAX_BASKETS} 个")
+    missing = sorted({m for b in baskets for m in (b.get("missing") or [])})
+    if missing:
+        lines.append(f"缺数据：{'、'.join(missing[:6])}")
+    lines.append(ES_TABLE_NOTE)
     return lines
 
 
+#: 情景表下口径注（#112 方案 C）
+SC_TABLE_NOTE = ("口径：合成权重 = Σ 情形概率 × 该情形下权重，报告层不重算；"
+                 "概率与权重不合计 100% 时整表不出现（只留原因）；"
+                 "同一组输入重跑可得同一张表（0 token）。")
+
+
 def _scenario_lines(sc: Dict[str, Any]) -> List[str]:
-    """情景合成结果 → 报告行：情形概率、合成权重、主导读法、敏感性。"""
+    """情景合成结果 → 表格（#112 方案 C）：情形 × 读法 + 合成行。
+
+    降级时**整表不出现**：概率/权重不合计 100% 时算出来的权重表是错的，
+    摆出来就会被当结论读。跳过（未运行）与降级（未产出）分开写。
+    """
     if sc.get("skipped"):
-        return [f"- 未产出：跳过（{sc.get('reason') or '未给输入'}）"]
+        return [f"- 未运行：{sc.get('reason') or '未给输入'}"]
     comp = sc.get("compose") or {}
     if sc.get("degraded") or sc.get("ok") is False:
-        # 降级：一个数都不出（#106「三态口径」）。概率/权重不合计 100% 时
-        # 算出来的权重表是错的，摆出来就会被当成结论读 —— 只写问题在哪。
         reason = sc.get("reason") or "；".join(comp.get("problems") or []) or "原因未给"
         return [f"- 未产出：{reason}",
-                "- 口径：概率/权重不合计 100% 时照算并标问题，但不摆合成表"]
-    lines: List[str] = []
-    probs = "、".join(
-        f"{s.get('id')}（{s.get('label') or '—'}）{float(s.get('prob') or 0):.0%}"
-        for s in (comp.get("scenarios") or []))
-    if probs:
-        lines.append(f"- 情形概率：{probs}")
-    ranked = comp.get("ranked") or []
-    if ranked:
-        lines.append("- 合成权重：" + "、".join(
-            f"{r.get('reading')} {float(r.get('weight') or 0):.2%}" for r in ranked))
+                "- 口径：概率/权重不合计 100% 时照算并标问题，但不摆合成表"
+                "（一个百分比都不出）"]
+    rows = comp.get("scenarios") or []
+    composite = comp.get("composite") or {}
+    readings = [str(r.get("reading")) for r in (comp.get("ranked") or [])] \
+        or list(composite)
+    lines: List[str] = [""]                       # 表前空行（GFM）
+    lines.append("| 情形 | 概率 | " + " | ".join(readings) + " |")
+    lines.append("| --- | --- | " + " | ".join(["---"] * len(readings)) + " |")
+    no_weights = False
+    for s in rows:
+        w = s.get("weights") or {}
+        if not w:
+            no_weights = True
+        cells = [_fmt_pct(w.get(r), signed=False) for r in readings]
+        lines.append(f"| {s.get('id')}（{s.get('label') or '—'}） | "
+                     f"{float(s.get('prob') or 0):.0%} | "
+                     + " | ".join(cells) + " |")
+    lines.append("| **合成** | 100% | "
+                 + " | ".join(f"**{_fmt_pct(composite.get(r), signed=False)}**"
+                              for r in readings) + " |")
+    lines.append("")                              # 表后空行（GFM）
     if comp.get("dominant"):
-        lines.append(f"- 主导读法：**{comp.get('dominant')}**"
-                     f"（{float(comp.get('dominant_share') or 0):.2%}）")
+        lines.append(f"主导读法 **{comp.get('dominant')}**"
+                     f"（{float(comp.get('dominant_share') or 0) * 100:.2f}%）")
     sens = sc.get("sensitivity") or {}
     if sens.get("note"):
-        lines.append(f"- 敏感性：{sens.get('note')}"
-                     f"（±{sens.get('delta') if sens.get('delta') is not None else '—'} 概率扰动）")
+        delta = sens.get("delta")
+        lines.append(f"敏感性：{sens.get('note')}"
+                     f"（±{delta if delta is not None else '—'} 概率扰动，"
+                     f"翻转 {len(sens.get('flips') or [])} 次）")
+    if no_weights:
+        lines.append("权重未回传：该情形只有概率，表内按 `—` 出（`compose()` 需带上 weights）")
     if sc.get("compare"):
-        lines.append("- 相对起点：见 `scenario.compare`（起点权重对比）")
+        lines.append("相对起点：见 `scenario.compare`（起点权重对比）")
+    lines.append(SC_TABLE_NOTE)
     return lines
 
 
