@@ -128,8 +128,8 @@ def test_report_renders_tool_seats(panel):
                        "event_study": es, "scenario": sc}, {})["markdown"]
     assert "## 事件研究（事件研究官）" in md
     assert "## 情景权重（情景合成官）" in md
-    assert "事件日：2026-11-10" in md
-    assert "篮子 **甲**" in md
+    assert "事件日 2026-11-10" in md          # 表下行（不再是「事件日：」）
+    assert "| 甲 | 1 只 |" in md              # 表格里篮子占一行
     assert "41.75%" in md          # 特有折价合成权重
     assert "特有折价" in md and "主导读法" in md
 
@@ -141,5 +141,13 @@ def test_report_marks_missing_tool_seats(panel):
         "event_study": {"skipped": True, "reason": "未给 --prices"},
         "scenario": {"ok": False, "degraded": True, "reason": "情形概率合计 1.4"},
     }, {})["markdown"]
-    assert "未产出：跳过（未给 --prices）" in md
+    assert "未运行：未给 --prices" in md
     assert "情形概率合计 1.4" in md
+
+
+def test_verifier_reports_switch_state(panel):
+    """验证官和另两席同一口径：结果里带 llm / path，默认关、走规则路。"""
+    out = panel._verify({"evidence": {}, "panel": {}}, {})
+    assert out["name"] == "验证官"
+    assert out["llm"] is False
+    assert out["path"] == "rule"

@@ -76,7 +76,8 @@ def test_event_study_shows_returns_and_excess() -> None:
     body = "\n".join(P._event_study_lines(study))
     assert "AAA 篮子" in body and "BBB 篮子" in body
     for win in study.get("windows") or []:
-        assert "%s " % win["id"] in body
+        # 表头用显示名（t1_t3 → t1–t3），断言跟着走
+        assert "%s " % P._WIN_LABEL.get(win["id"], win["id"]) in body
     assert "/" in body                      # 每格「收益/超额」
     assert "%" in body
     assert "## 事件研究（事件研究官）" in _build(event_study=study)
@@ -96,7 +97,7 @@ def test_event_study_skipped_is_one_line() -> None:
     lines = P._event_study_lines(
         {"skipped": True, "reason": "未给 --prices，事件研究不跑"})
     assert len(lines) == 1
-    assert "跳过" in lines[0]
+    assert "未运行" in lines[0]                 # 跳过与降级分两个词（#112 硬约束）
 
 
 def test_event_study_pctile_none_is_dash_not_zero() -> None:
@@ -106,8 +107,8 @@ def test_event_study_pctile_none_is_dash_not_zero() -> None:
                         "excess": {"t0": 0.004}, "pctile": {"t0": None},
                         "missing": []}]}
     body = "\n".join(P._event_study_lines(raw))
-    assert "t0 +1.20%/+0.40%" in body
-    assert "历史分位：—（历史样本 < 5，不给分位）" in body
+    assert "| 甲 | 0 只 | +1.20% / +0.40% | — |" in body   # 表格式单元格
+    assert "历史分位 < 5" in body                          # 表下口径注
     assert "0%" not in body.replace("+1.20%", "").replace("+0.40%", "")
 
 
@@ -127,10 +128,13 @@ def test_scenario_renders_weights() -> None:
     scen = P.DetectivePanelProject()._scenario({"scenarios": MATT}, {})
     assert scen.get("degraded") is False
     body = "\n".join(P._scenario_lines(scen))
-    assert "情形概率" in body and "A（书面不利结论）55%" in body
-    assert "合成权重" in body and "特有折价" in body
-    assert "主导读法：**特有折价**" in body
+    # 表格形态：情形为行、读法为列，末行是合成（#112 方案 C）
+    assert "| 情形 | 概率 | 特有折价 | 竞争重排 | 总量冲击 |" in body
+    assert "| A（书面不利结论） | 55% | 35.00% | 30.00% | 35.00% |" in body
+    assert "| **合成** | 100% | **41.75%** | **30.00%** | **28.25%** |" in body
+    assert "主导读法 **特有折价**（41.75%）" in body
     assert "敏感性" in body
+    assert "不重算" in body                    # 口径注（C 的差别就在这）
     assert "## 情景权重（情景合成官）" in _build(scenario=scen)
 
 
@@ -151,7 +155,7 @@ def test_scenario_degraded_has_no_weights() -> None:
 def test_scenario_skipped_is_one_line() -> None:
     lines = P._scenario_lines(
         {"skipped": True, "reason": "未给 --scenarios，情景合成不跑"})
-    assert len(lines) == 1 and "跳过" in lines[0]
+    assert len(lines) == 1 and "未运行" in lines[0]
 
 
 # ── 4. 没传就不出节，且必须排在裁决之前

@@ -110,8 +110,13 @@ class ScenarioBook:
         return {
             "ok": not problems,
             "problems": problems,
+            #: 各情形自己的权重也一并回传：报告要出「情形 × 读法」表，
+            #: 没有 weights 就只能让报告层反过来猜输入结构（issue #112 实测踩到）。
             "scenarios": [{"id": s["id"], "label": s["label"],
-                           "prob": round(s["prob"] / norm, 4)} for s in self.scenarios],
+                           "prob": round(s["prob"] / norm, 4),
+                           "weights": {k: round(float(v), 6)
+                                       for k, v in s["weights"].items()}}
+                          for s in self.scenarios],
             "composite": composite,
             "ranked": [{"reading": k, "weight": v} for k, v in ordered],
             "dominant": ordered[0][0] if ordered else "",
