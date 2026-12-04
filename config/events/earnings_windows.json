@@ -1,0 +1,101 @@
+{
+  "_doc": "财报披露的季节窗口规则。这里只给**区间**，不给确定日期：具体披露日必须来自财务日历数据源（DataHub 的 calendar.earnings_us / calendar.earnings_cn）或公司公告。窗口的用途是让裁决在两个月前就能写「1 月底看云厂商 capex 指引」，而不是等日历扫到才想起来。months/day_from/day_to：day_to 小于 day_from 表示跨月（到次月 day_to）。**窗口日期按历史季节性归纳，每年会有几天漂移，verify 指向官方入口。**",
+  "windows": [
+    {
+      "id": "us_cloud_q4",
+      "market": "US",
+      "label": "北美四大云厂商 Q4 财报与 capex 指引（MSFT/GOOGL/AMZN/META）",
+      "symbols": ["MSFT", "GOOGL", "AMZN", "META"],
+      "months": [1],
+      "day_from": 20,
+      "day_to": 10,
+      "fiscal_period": "Q4",
+      "basis": "四大云厂商历年 Q4 财报集中在 1 月下旬至 2 月上旬披露，capex 指引常在同场电话会给出；这是 AI 资本开支斜率的最直接读数",
+      "verify": "查各公司 Investor Relations 的财报公告（8-K / earnings release）与电话会时间"
+    },
+    {
+      "id": "us_nvda_fy4",
+      "market": "US",
+      "label": "英伟达 FY 四季报（AI 算力链上游验证点）",
+      "symbols": ["NVDA"],
+      "months": [2],
+      "day_from": 15,
+      "day_to": 28,
+      "fiscal_period": "FYQ4",
+      "basis": "英伟达历年 2 月中下旬披露 FY 四季报，是云厂商 capex 的订单侧回声",
+      "verify": "查 NVIDIA Investor Relations 的季度财报日程"
+    },
+    {
+      "id": "us_cloud_q3",
+      "market": "US",
+      "label": "北美四大云厂商 Q3 财报与 capex 指引",
+      "symbols": ["MSFT", "GOOGL", "AMZN", "META"],
+      "months": [10],
+      "day_from": 20,
+      "day_to": 10,
+      "fiscal_period": "Q3",
+      "basis": "四大云厂商历年 Q3 财报集中在 10 月下旬至 11 月上旬",
+      "verify": "查各公司 Investor Relations 的财报公告"
+    },
+    {
+      "id": "cn_annual_forecast",
+      "market": "CN",
+      "label": "A 股年报业绩预告集中披露（1 月底前）",
+      "symbols": [],
+      "months": [1],
+      "day_from": 15,
+      "day_to": 31,
+      "fiscal_period": "年报预告",
+      "basis": "按交易所规则，触及预告条件的公司须在 1 月底前披露年度业绩预告，是全年盈利预期最密集的修正窗口",
+      "verify": "查巨潮资讯「预约披露」与交易所业绩预告规则"
+    },
+    {
+      "id": "cn_annual_report",
+      "market": "CN",
+      "label": "A 股年报正式披露（3—4 月）",
+      "symbols": [],
+      "months": [3, 4],
+      "day_from": 1,
+      "day_to": 30,
+      "fiscal_period": "年报",
+      "basis": "A 股年报在 4 月 30 日前披露完毕，3—4 月为集中期",
+      "verify": "查巨潮资讯预约披露时间表（calendar.earnings_cn）"
+    },
+    {
+      "id": "cn_q1",
+      "market": "CN",
+      "label": "A 股一季报披露（4 月下旬）",
+      "symbols": [],
+      "months": [4],
+      "day_from": 20,
+      "day_to": 30,
+      "fiscal_period": "一季报",
+      "basis": "一季报须在 4 月 30 日前披露，月末集中",
+      "verify": "查巨潮资讯预约披露时间表"
+    },
+    {
+      "id": "cn_half",
+      "market": "CN",
+      "label": "A 股半年报披露（8 月）",
+      "symbols": [],
+      "months": [8],
+      "day_from": 20,
+      "day_to": 31,
+      "fiscal_period": "半年报",
+      "basis": "半年报须在 8 月 31 日前披露，下旬集中",
+      "verify": "查巨潮资讯预约披露时间表"
+    },
+    {
+      "id": "cn_q3",
+      "market": "CN",
+      "label": "A 股三季报披露（10 月下旬）",
+      "symbols": [],
+      "months": [10],
+      "day_from": 20,
+      "day_to": 31,
+      "fiscal_period": "三季报",
+      "basis": "三季报须在 10 月 31 日前披露，下旬集中",
+      "verify": "查巨潮资讯预约披露时间表"
+    }
+  ]
+}

@@ -161,6 +161,12 @@ AUDIT: Dict[str, Any] = {
     "profile": "judge_pro",
 }
 
+#: 验证官：**不投票**，只把各席的证伪条件排成「什么时候、看什么、什么阈值」。
+#: 单独一步、不进 participants——进了辩论席它会被迫表态，排期就变成预测了。
+VERIFIER: Dict[str, Any] = {
+    "capability": "verifier", "action": "verify", "name": "验证官",
+}
+
 #: Supervisor（经理/终审）：每轮复核 + 最后收口；profile 仍叫 judge_pro（模型档位）
 JUDGE: Dict[str, Any] = {
     "capability": "supervisor", "action": "verdict", "name": "Supervisor（经理/终审）",
@@ -677,6 +683,13 @@ def _judge_prompt(params: Dict[str, Any]) -> str:
         "关键依据：（≤3 条，指名哪一席、并写出那条证据的字段与数值；"
         "某席只表态没给证据就写明“该席无证据”，其意见不得作为主要依据）",
         "证伪触发：（1-3 个可观测阈值，触发即推翻本次裁决）",
+        "时间窗矩阵（三行，不许合并）：T+1 至 T+3：方向/置信度/依据；"
+        "2 至 4 周：方向/置信度/依据；下一财报或政策窗口（不超过 90 天）：方向/置信度/依据。"
+        "三档可以相反（例如短空长多），但要说清转折靠什么信号确认",
+        "决策有效期：本次裁决在哪个事件或指标出现后自动失效（一句话，"
+        "指向证据包日历里的日期或字段，不许写“视情况而定”）",
+        "下一验证点：（1-3 条，格式 date / metric / threshold / verify；"
+        "日期只能来自证据包的日历（含财报日历），没有就写“无”，不许凭记忆补）",
     ]
     return "\n".join(parts)
 
@@ -1214,6 +1227,31 @@ class DetectivePanelReporter(MarkdownReporter):
                       if line.strip()][:8] or ["- （审计未给出内容）"]
             sections.append(("审计/风控意见", alines))
 
+        # 验证清单：验证官排出的「何时看什么才算对错」，放在裁决前
+        raw_v = context.get("verifications") or panel.get("verifications") or {}
+        if isinstance(raw_v, dict):
+            vrows = raw_v.get("verifications") or []
+            vmeta = raw_v.get("meta") or {}
+        else:
+            vrows, vmeta = list(raw_v or []), {}
+        if vrows:
+            vlines: List[str] = []
+            for item in vrows[:12]:
+                tag = "事实" if item.get("kind") == "fact" else "窗口"
+                vlines.append(
+                    f"- `{item.get('date')}` **{item.get('event') or '—'}**"
+                    f"｜指标 {item.get('metric') or '—'}"
+                    f"｜阈值 {item.get('threshold') or '待定'}｜{tag}"
+                    + (f"｜来自：{str(item.get('from_which_claim') or '')[:60]}"
+                       if item.get("from_which_claim") else ""))
+            if vmeta.get("unverified"):
+                vlines.append(f"- 另有 {vmeta['unverified']} 条判断找不到可挂的验证时点，"
+                              "未排期（不硬凑日期）")
+            sections.append(("验证清单（何时看什么才算对错）", vlines))
+        elif vmeta:
+            sections.append(("验证清单（何时看什么才算对错）",
+                             [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"))
+
         sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
                       f"（引擎口径 `{decision}`）",
@@ -1319,6 +1357,10 @@ class DetectivePanelProject(Project):
                RoleSpec(AUDIT["capability"], [AUDIT["action"]],
                         "审计/风控：辩论后独立复核经理结论（通过/有条件通过/驳回）",
                         instances=1),
+               RoleSpec(VERIFIER["capability"], [VERIFIER["action"]],
+                        "验证官：不投票，只把各席的证伪条件排成「何时、看什么、什么阈值」"
+                        "（财务日历 + 发言阈值，见 frameworks/verification.py）",
+                        instances=1),
                RoleSpec(REPORT_CAP, [REPORT_ACTION],
                         "报告官：把发言与裁决拼成 Markdown", instances=1),
                RoleSpec("debate", ["run"],
@@ -1342,6 +1384,7 @@ class DetectivePanelProject(Project):
                                   "argue": lambda p, c: speak(MANAGER, p, c)},
             "challenger": {"argue": lambda p, c: speak(CHALLENGER, p, c)},
             AUDIT["capability"]: {AUDIT["action"]: audit_review},
+            VERIFIER["capability"]: {VERIFIER["action"]: self._verify},
             REPORT_CAP: {REPORT_ACTION: self._build},
             "roundtable": {"post": roundtable.post,
                            "read": roundtable.read,
@@ -1478,6 +1521,32 @@ class DetectivePanelProject(Project):
         out = scout.scan(horizon_days=int(params.get("horizon_days") or 5),
                          pages=int(params.get("pages") or 2))
         out["calendar"] = scout.as_calendar(out)
+        return out
+
+    def _verify(self, params: Dict[str, Any],
+                ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """验证官：把发言里的证伪条件排到财务日历上；不投票、不改裁决。
+
+        只吃**财报类**事件（source 为数据源或窗口规则，或条目自带 symbols）。
+        机制类日历（期权到期、指数再平衡）不是验证点，硬挂上去会得到一个
+        看着精确、实际无关的日期——那比不排更糟。
+        """
+        from multi_agent.frameworks.verification import Verifier
+
+        evidence = params.get("evidence") or {}
+        panel = params.get("panel") or {}
+        pool: List[Dict[str, Any]] = []
+        for item in (evidence.get("earnings") or []) + (evidence.get("calendar") or []):
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("source") or "")
+            if item.get("symbols") or src in ("nasdaq", "baidu", "cninfo", "window-rule"):
+                pool.append(item)
+        verifier = Verifier(today=params.get("today") or None, events=pool)
+        out = verifier.run(list(params.get("transcript")
+                                or panel.get("transcript") or []),
+                           str((panel.get("judge") or {}).get("text") or ""))
+        out["name"] = VERIFIER["name"]
         return out
 
     def _build(self, params: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:

@@ -45,7 +45,7 @@ from multi_agent.mcp import MCPAgent                  # noqa: E402
 from multi_agent.server import HubServer              # noqa: E402
 
 from examples.detective_panel.project import (       # noqa: E402
-    NEWS_ACTION, NEWS_CAP, REPORT_ACTION, REPORT_CAP,
+    NEWS_ACTION, NEWS_CAP, REPORT_ACTION, REPORT_CAP, VERIFIER,
     install, load_evidence, panel_params)
 
 TOKEN = "local-once"
@@ -222,9 +222,27 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
         if isinstance(panel, dict) and panel.get("ok") is False:
             raise RuntimeError(f"debate/run 失败：{panel.get('error') or '未知错误'}")
 
+        # 验证官：不进 debate 席位，只把发言里的证伪条件排到财务日历上。
+        # 它坏了不该拦报告——排不出验证点属于内容缺口，不是流程失败。
+        verifications: Dict[str, Any] = {}
+        try:
+            vtask = worker.client.submit(
+                VERIFIER["capability"], VERIFIER["action"],
+                {"evidence": evidence, "panel": panel, "today": today or ""},
+                wait=True, timeout_s=120)
+            if isinstance(vtask, dict) and vtask.get("state") == "succeeded":
+                verifications = vtask.get("result") or {}
+                print(f"验证点：{len((verifications or {}).get('verifications') or [])} 条")
+            else:
+                err = (vtask or {}).get("error") if isinstance(vtask, dict) else "任务失败"
+                print(f"验证官未产出：{err}", file=sys.stderr)
+        except Exception as exc:                      # noqa: BLE001 — 不让它拖垮报告
+            print(f"验证官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+
         rep = worker.client.submit(REPORT_CAP, REPORT_ACTION,
                                    {"topic": topic, "panel": panel,
-                                    "evidence": evidence},
+                                    "evidence": evidence,
+                                    "verifications": verifications},
                                    wait=True, timeout_s=120)
         if not isinstance(rep, dict) or rep.get("state") != "succeeded":
             raise RuntimeError(f"report/build 失败：{(rep or {}).get('error')}")

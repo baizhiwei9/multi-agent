@@ -15,6 +15,9 @@ from __future__ import annotations
 
 from .officer import (EventOfficer, from_facts, from_inference, from_rules,
                       last_business_day, load_rules, nth_weekday, parse_day)
+from .earnings import (DEFAULT_WINDOWS, EarningsCalendar, from_windows,
+                       load_windows)
 
 __all__ = ["EventOfficer", "from_rules", "from_facts", "from_inference",
-           "last_business_day", "nth_weekday", "parse_day", "load_rules"]
+           "last_business_day", "nth_weekday", "parse_day", "load_rules",
+           "EarningsCalendar", "from_windows", "load_windows", "DEFAULT_WINDOWS"]
