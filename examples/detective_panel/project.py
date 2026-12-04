@@ -1647,6 +1647,7 @@ class DetectivePanelProject(Project):
         机制类日历（期权到期、指数再平衡）不是验证点，硬挂上去会得到一个
         看着精确、实际无关的日期——那比不排更糟。
         """
+        from multi_agent.frameworks import tool_roles
         from multi_agent.frameworks.verification import Verifier
 
         evidence = params.get("evidence") or {}
@@ -1662,7 +1663,10 @@ class DetectivePanelProject(Project):
         out = verifier.run(list(params.get("transcript")
                                 or panel.get("transcript") or []),
                            str((panel.get("judge") or {}).get("text") or ""))
+        # 与另两个工具席同一口径：这条结论走哪条路、会不会烧 token，写进结果
         out["name"] = VERIFIER["name"]
+        out["llm"] = tool_roles.llm_enabled(VERIFIER["capability"])
+        out["path"] = tool_roles.role(VERIFIER["capability"]).get("path")
         return out
 
     # —— 事件研究官：算分篮子超额。价格由调用方注入，本角色不取数、不联网

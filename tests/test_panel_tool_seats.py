@@ -143,3 +143,11 @@ def test_report_marks_missing_tool_seats(panel):
     }, {})["markdown"]
     assert "未产出：跳过（未给 --prices）" in md
     assert "情形概率合计 1.4" in md
+
+
+def test_verifier_reports_switch_state(panel):
+    """验证官和另两席同一口径：结果里带 llm / path，默认关、走规则路。"""
+    out = panel._verify({"evidence": {}, "panel": {}}, {})
+    assert out["name"] == "验证官"
+    assert out["llm"] is False
+    assert out["path"] == "rule"
