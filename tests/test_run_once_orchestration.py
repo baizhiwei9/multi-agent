@@ -144,3 +144,67 @@ def test_main_prints_skipped_reason(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "事件研究：跳过" in out
     assert "情景合成：跳过" in out
+
+class _FakeClient:
+    def __init__(self, task=None, exc=None):
+        self.task, self.exc = task, exc
+
+    def submit(self, *args, **kwargs):
+        if self.exc:
+            raise self.exc
+        return self.task
+
+
+class _FakeWorker:
+    def __init__(self, task=None, exc=None):
+        self.client = _FakeClient(task=task, exc=exc)
+
+
+def test_seat_failure_becomes_degraded_not_empty_dict():
+    """任务失败 / 抛异常 / 返回非 dict：都要落成 degraded，不能返回 `{}` 冒充成功。"""
+    failed = RO._seat(_FakeWorker(task={"state": "failed", "error": "boom"}),
+                      "cap", "act", {}, 1, "事件研究官")
+    assert failed["ok"] is False and failed["degraded"] is True
+    assert "boom" in failed["reason"]
+
+    crashed = RO._seat(_FakeWorker(exc=RuntimeError("端点炸了")),
+                       "cap", "act", {}, 1, "事件研究官")
+    assert crashed["ok"] is False and crashed["degraded"] is True
+    assert "RuntimeError" in crashed["reason"]
+
+    weird = RO._seat(_FakeWorker(task={"state": "succeeded", "result": None}),
+                     "cap", "act", {}, 1, "情景合成官")
+    assert weird["ok"] is False and weird["degraded"] is True
+
+
+def test_seat_success_passes_result_through():
+    ok = {"ok": True, "baskets": [{"name": "甲"}]}
+    out = RO._seat(_FakeWorker(task={"state": "succeeded", "result": ok}),
+                   "cap", "act", {}, 1, "事件研究官")
+    assert out == ok
+
+
+def test_load_json_arg_validates_shape(tmp_path):
+    """形状不对也在跑 debate 前退出：--prices 给成数组、--scenarios 给成对象都算错。"""
+    arr = _write(tmp_path, "arr.json", [1, 2])
+    with pytest.raises(SystemExit) as exc:
+        RO._load_json_arg(arr, "价格文件", expect="dict")
+    assert "顶层必须是 JSON 对象" in str(exc.value)
+
+    obj = _write(tmp_path, "obj.json", {"a": 1})
+    with pytest.raises(SystemExit) as exc2:
+        RO._load_json_arg(obj, "情形文件", expect="list")
+    assert "顶层必须是 JSON 数组" in str(exc2.value)
+
+
+def test_main_prints_unproduced_for_failed_seats(monkeypatch, capsys):
+    """失败路径打印「未产出」，不能打印成「0 个篮子 × 0 个窗口」。"""
+    fake = dict(_OUT_KEYS)
+    fake["event_study"] = {"ok": False, "degraded": True, "reason": "任务失败"}
+    fake["scenario"] = {"ok": False, "degraded": True, "reason": "情形概率合计 1.4"}
+    monkeypatch.setattr(RO, "run", lambda *a, **k: dict(fake))
+    RO.main(["--topic", "测试"])
+    out = capsys.readouterr().out
+    assert "事件研究：未产出（任务失败）" in out
+    assert "情景合成：未产出（情形概率合计 1.4）" in out
+    assert "0 个篮子" not in out
