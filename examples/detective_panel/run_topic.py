@@ -126,8 +126,18 @@ def main(argv=None) -> int:
     ap.add_argument("--events", action="store_true",
                     help="就地跑事件官（EventOfficer）：按日期规则推出未来几天的预定事件，"
                          "标 fact / inferred 并并进日历；0 token")
-    ap.add_argument("--horizon", type=int, default=7,
-                    help="事件官往后看几天，默认 7")
+    ap.add_argument("--horizon", type=int, default=30,
+                    help="事件官往后看几天，默认 30（一个月：财报窗口要能扫到）")
+    ap.add_argument("--earnings", dest="earnings", action="store_true", default=True,
+                    help="默认开：财报日历（美股 / A 股两路，前后各一个月）")
+    ap.add_argument("--no-earnings", dest="earnings", action="store_false",
+                    help="关掉财报日历（只跑机制类事件官）")
+    ap.add_argument("--datahub-path", default=None,
+                    help="datahub-multi-tier 仓库路径：财报日历走它的 api.py query")
+    ap.add_argument("--earnings-back", type=int, default=30,
+                    help="财报日历往前看几天，默认 30")
+    ap.add_argument("--earnings-ahead", type=int, default=30,
+                    help="财报日历往后看几天，默认 30（云厂商 capex 窗口在 1 月底—2 月初）")
     ap.add_argument("--today", default=None,
                     help="基准日 YYYY-MM-DD：事件官按它推日历，新闻的「当天公布」也按它判（回放过去用）")
     ap.add_argument("--no-same-day", dest="no_same_day", action="store_true",
@@ -216,6 +226,46 @@ def main(argv=None) -> int:
             events_note = f"失败（{type(exc).__name__}: {exc}），按无日历继续"
             print(f"事件官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
+    # 财报日历：默认开。美东披露日与 A 股预约披露日各走一路，
+    # 前后各一个月——云厂商 capex 窗口在 1 月底—2 月初，视野短了扫不到。
+    earnings_note = "未开（--no-earnings）"
+    if args.earnings:
+        fetcher = PANEL_DIR / "fetch_earnings.py"
+        base_day = args.today or datetime.now().strftime("%Y-%m-%d")
+        cmd = (f'"{sys.executable}" "{fetcher}" --today "{base_day}" '
+               f"--back {args.earnings_back} --ahead {args.earnings_ahead} "
+               f"--market all")
+        if args.datahub_path:
+            cmd += f' --source datahub --datahub-path "{args.datahub_path}"'
+        else:
+            cmd += " --source akshare"
+        got: Any = None
+        try:
+            got = _cmd_json(cmd, "财报日历")
+        except Exception as exc:                  # noqa: BLE001 - 取不到不该拦报告
+            earnings_note = f"失败（{type(exc).__name__}: {exc}）"
+            print(f"财报日历失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        if isinstance(got, dict):
+            evs = [e for e in (got.get("events") or []) if isinstance(e, dict)]
+            meta = got.get("meta") or {}
+            counts = meta.get("counts") or {}
+            earnings_note = (f"{len(evs)} 条（{meta.get('today') or base_day} 基准，"
+                             f"前后各 {args.earnings_back}/{args.earnings_ahead} 天；"
+                             f"事实 {counts.get('fact', 0)} / 窗口 {counts.get('window', 0)}）")
+            if meta.get("degraded"):
+                earnings_note += f"　⚠ 数据源未通（{'; '.join(meta.get('errors') or [])[:80]}）"
+            if evs:
+                head = calendar if isinstance(calendar, list) else (
+                    [calendar] if calendar else [])
+                calendar = head + [{
+                    "date": e.get("date"),
+                    "event": e.get("event"),
+                    "note": f"{e.get('kind')}｜{e.get('market')}｜"
+                            f"{str(e.get('verify') or '')[:60]}",
+                } for e in evs]
+            evidence_obj["earnings"] = evs
+            evidence_obj["verifications"] = got.get("verifications") or []
+
     if calendar:
         evidence_obj["calendar"] = calendar
     ev_path = args.evidence
@@ -239,6 +289,7 @@ def main(argv=None) -> int:
     print(f"行情：{('命令注入 ' + args.market_cmd) if args.market_cmd else '未提供（纯新闻判断）'}")
     print(f"日历：{cal_count} 条" if cal_count else "日历：未提供（不凭记忆补日期）")
     print(f"事件官：{events_note}")
+    print(f"财报日历：{earnings_note}")
 
     result = run(sentence, news=args.news, evidence_path=ev_path,
                  rounds=args.rounds, keywords=keywords, news_cmd=news_cmd,
@@ -264,6 +315,7 @@ def main(argv=None) -> int:
               f"     行情：{market_note}\n"
               f"     日历：{calendar_note}\n"
               f"     事件官：{events_note}\n"
+              f"     财报日历：{earnings_note}\n"
               f"     模型：{model_note}（三档：detective_fast / detective_deep / judge_pro）\n"
               f"     模拟：{'是（未配端点，结论不作数）' if result['simulated'] else '否'} -->\n\n")
     path.write_text(header + (result["markdown"] or "（未生成报告）"), encoding="utf-8")
