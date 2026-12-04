@@ -167,6 +167,19 @@ VERIFIER: Dict[str, Any] = {
     "capability": "verifier", "action": "verify", "name": "验证官",
 }
 
+#: 事件研究官：**不投票**，只算「事件发生后，各篮子分别怎么走、超额多少」。
+#: 价格与篮子由调用方注入（DataHub / CSV），本角色不取数、不联网；
+#: 结论是算出来的，模型开关关着也不影响（见 frameworks/event_study.py）。
+EVENT_STUDY: Dict[str, Any] = {
+    "capability": "event_study", "action": "study", "name": "事件研究官",
+}
+
+#: 情景合成官：**不投票**，只把「互斥情形 × 概率 × 读法权重」合成成一张权重表。
+#: 它替代的是「拍一个权重」——合成、敏感性、起点对比都是算术（见 frameworks/scenario.py）。
+SCENARIO: Dict[str, Any] = {
+    "capability": "scenario", "action": "compose", "name": "情景合成官",
+}
+
 #: Supervisor（经理/终审）：每轮复核 + 最后收口；profile 仍叫 judge_pro（模型档位）
 JUDGE: Dict[str, Any] = {
     "capability": "supervisor", "action": "verdict", "name": "Supervisor（经理/终审）",
@@ -1361,6 +1374,14 @@ class DetectivePanelProject(Project):
                         "验证官：不投票，只把各席的证伪条件排成「何时、看什么、什么阈值」"
                         "（财务日历 + 发言阈值，见 frameworks/verification.py）",
                         instances=1),
+               RoleSpec(EVENT_STUDY["capability"], [EVENT_STUDY["action"]],
+                        "事件研究官：不投票，只算「事件发生后各篮子怎么走、超额多少」"
+                        "（价格与篮子由调用方注入，见 frameworks/event_study.py）",
+                        instances=1),
+               RoleSpec(SCENARIO["capability"], [SCENARIO["action"]],
+                        "情景合成官：不投票，只把「互斥情形 × 概率 × 读法权重」合成成权重表"
+                        "（含敏感性，见 frameworks/scenario.py）",
+                        instances=1),
                RoleSpec(REPORT_CAP, [REPORT_ACTION],
                         "报告官：把发言与裁决拼成 Markdown", instances=1),
                RoleSpec("debate", ["run"],
@@ -1385,6 +1406,8 @@ class DetectivePanelProject(Project):
             "challenger": {"argue": lambda p, c: speak(CHALLENGER, p, c)},
             AUDIT["capability"]: {AUDIT["action"]: audit_review},
             VERIFIER["capability"]: {VERIFIER["action"]: self._verify},
+            EVENT_STUDY["capability"]: {EVENT_STUDY["action"]: self._event_study},
+            SCENARIO["capability"]: {SCENARIO["action"]: self._scenario},
             REPORT_CAP: {REPORT_ACTION: self._build},
             "roundtable": {"post": roundtable.post,
                            "read": roundtable.read,
@@ -1547,6 +1570,80 @@ class DetectivePanelProject(Project):
                                 or panel.get("transcript") or []),
                            str((panel.get("judge") or {}).get("text") or ""))
         out["name"] = VERIFIER["name"]
+        return out
+
+    # —— 事件研究官：算分篮子超额。价格由调用方注入，本角色不取数、不联网
+    def _event_study(self, params: Dict[str, Any],
+                     ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """事件研究官：**不投票**，只算事件窗里的收益与超额。
+
+        缺价格、缺篮子、缺事件日一律 `degraded` 并写清缺什么：
+        **不许拿今天顶替事件日**，那是事后看图，不是事件研究。
+        """
+        from multi_agent.frameworks import tool_roles
+        from multi_agent.frameworks.event_study import EventStudy
+
+        evidence = params.get("evidence") or {}
+        prices = params.get("prices") or evidence.get("prices") or {}
+        baskets = params.get("baskets") or evidence.get("baskets") or {}
+        event_day = params.get("event_day") or evidence.get("event_day")
+        base = {"name": EVENT_STUDY["name"],
+                "llm": tool_roles.llm_enabled(EVENT_STUDY["capability"]),
+                "path": tool_roles.role(EVENT_STUDY["capability"]).get("path")}
+        if not prices:
+            return {**base, "ok": False, "degraded": True,
+                    "reason": "没有价格数据：事件研究要由调用方注入 prices（DataHub/CSV），"
+                              "本角色不取数、不联网"}
+        if not baskets:
+            return {**base, "ok": False, "degraded": True,
+                    "reason": "没有篮子定义：需要 {篮子名: [symbol...]} 或 "
+                              "{篮子名: {symbols:[...], weights:[...]}}"}
+        if not event_day:
+            return {**base, "ok": False, "degraded": True,
+                    "reason": "没有 event_day：事件研究必须有事件日，不许用今天顶替"}
+
+        study = EventStudy(prices, benchmark=params.get("benchmark"),
+                           windows=params.get("windows"),
+                           history_events=params.get("history_events"),
+                           base=str(params.get("base") or "prev"),
+                           factors=params.get("factors"))
+        out = study.run(event_day, baskets, decompose=bool(params.get("decompose")))
+        return {**base, "degraded": False, **out}
+
+    # —— 情景合成官：情形概率 × 读法权重 → 合成 + 敏感性（+ 起点对比）
+    def _scenario(self, params: Dict[str, Any],
+                  ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """情景合成官：**不投票**，只把互斥情形合成成一张权重表。
+
+        概率不合计 100%、权重不合计 100%、情形少于两个 —— 都照算并**把问题写在
+        `problems` 里**，同时置 `degraded`；不假装算出了一个干净结果。
+        """
+        from multi_agent.frameworks import tool_roles
+        from multi_agent.frameworks.scenario import ScenarioBook
+
+        evidence = params.get("evidence") or {}
+        rows = params.get("scenarios") or evidence.get("scenarios") or []
+        base = {"name": SCENARIO["name"],
+                "llm": tool_roles.llm_enabled(SCENARIO["capability"]),
+                "path": tool_roles.role(SCENARIO["capability"]).get("path")}
+        if not rows:
+            return {**base, "ok": False, "degraded": True,
+                    "reason": "没有情形：需要 [{id, label, prob, weights:{读法: 权重}}...]，"
+                              "至少两个互斥情形"}
+
+        book = ScenarioBook(rows, readings=params.get("readings"))
+        compose = book.compose()
+        out: Dict[str, Any] = {**base, "degraded": False,
+                               "scenarios": compose.get("scenarios") or [],
+                               "readings": list(book.readings),
+                               "compose": compose,
+                               "sensitivity": book.sensitivity(
+                                   float(params.get("delta") or 0.1))}
+        if params.get("before"):
+            out["compare"] = book.compare(params["before"])
+        problems = compose.get("problems") or []
+        if problems:
+            out.update({"ok": False, "degraded": True, "reason": "；".join(problems)})
         return out
 
     def _build(self, params: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
