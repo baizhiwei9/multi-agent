@@ -45,8 +45,8 @@ from multi_agent.mcp import MCPAgent                  # noqa: E402
 from multi_agent.server import HubServer              # noqa: E402
 
 from examples.detective_panel.project import (       # noqa: E402
-    NEWS_ACTION, NEWS_CAP, REPORT_ACTION, REPORT_CAP, VERIFIER,
-    install, load_evidence, panel_params)
+    EVENT_STUDY, NEWS_ACTION, NEWS_CAP, REPORT_ACTION, REPORT_CAP, SCENARIO,
+    VERIFIER, install, load_evidence, panel_params)
 
 TOKEN = "local-once"
 
@@ -239,10 +239,40 @@ def run(topic: str, news: str = "", news_file: Optional[str] = None,
         except Exception as exc:                      # noqa: BLE001 — 不让它拖垮报告
             print(f"验证官失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
+        # 事件研究 / 情景合成：证据包里有输入才跑，缺就跳过（不阻塞报告）
+        study_res: Dict[str, Any] = {}
+        scen_res: Dict[str, Any] = {}
+        if evidence.get("prices") and evidence.get("baskets") and evidence.get("event_day"):
+            try:
+                stask = worker.client.submit(
+                    EVENT_STUDY["capability"], EVENT_STUDY["action"],
+                    {"evidence": evidence}, wait=True, timeout_s=180)
+                if isinstance(stask, dict) and stask.get("state") == "succeeded":
+                    study_res = stask.get("result") or {}
+                    print(f"事件研究：{len(study_res.get('baskets') or [])} 个篮子")
+                else:
+                    print(f"事件研究未产出：{(stask or {}).get('error')}", file=sys.stderr)
+            except Exception as exc:                  # noqa: BLE001 — 不让它拖垮报告
+                print(f"事件研究失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        if evidence.get("scenarios"):
+            try:
+                ctask = worker.client.submit(
+                    SCENARIO["capability"], SCENARIO["action"],
+                    {"evidence": evidence}, wait=True, timeout_s=120)
+                if isinstance(ctask, dict) and ctask.get("state") == "succeeded":
+                    scen_res = ctask.get("result") or {}
+                    print(f"情景合成：{(scen_res.get('compose') or {}).get('dominant')}")
+                else:
+                    print(f"情景合成未产出：{(ctask or {}).get('error')}", file=sys.stderr)
+            except Exception as exc:                  # noqa: BLE001
+                print(f"情景合成失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+
         rep = worker.client.submit(REPORT_CAP, REPORT_ACTION,
                                    {"topic": topic, "panel": panel,
                                     "evidence": evidence,
-                                    "verifications": verifications},
+                                    "verifications": verifications,
+                                    "event_study": study_res,
+                                    "scenario": scen_res},
                                    wait=True, timeout_s=120)
         if not isinstance(rep, dict) or rep.get("state") != "succeeded":
             raise RuntimeError(f"report/build 失败：{(rep or {}).get('error')}")

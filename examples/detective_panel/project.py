@@ -167,6 +167,18 @@ VERIFIER: Dict[str, Any] = {
     "capability": "verifier", "action": "verify", "name": "验证官",
 }
 
+#: 事件研究官：不投票，只算「事件后谁跌得多」——多窗口、分篮子、超额、分位。
+#: 价格由证据包注入（本模块不取数），见 frameworks/event_study.py。
+EVENT_STUDY: Dict[str, Any] = {
+    "capability": "event_study", "action": "run", "name": "事件研究官",
+}
+
+#: 情景合成官：不投票，只做「情形概率 × 读法权重 → 合成权重 + 敏感性」。
+#: 纯算术，见 frameworks/scenario.py。
+SCENARIO: Dict[str, Any] = {
+    "capability": "scenario", "action": "compose", "name": "情景合成官",
+}
+
 #: Supervisor（经理/终审）：每轮复核 + 最后收口；profile 仍叫 judge_pro（模型档位）
 JUDGE: Dict[str, Any] = {
     "capability": "supervisor", "action": "verdict", "name": "Supervisor（经理/终审）",
@@ -1252,6 +1264,50 @@ class DetectivePanelReporter(MarkdownReporter):
             sections.append(("验证清单（何时看什么才算对错）",
                              [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"]))
 
+        # 事件研究：事件日锚定的分篮子超额（证据包里有 prices/baskets 才有）
+        es = context.get("event_study") or {}
+        if es.get("ok"):
+            wids = [w["id"] for w in (es.get("windows") or [])]
+            lines = [f"- 事件日 `{es.get('event_day')}`；基准 {es.get('benchmark', {}).get('symbol') or '—'}；"
+                     f"窗口 {' / '.join(wids)}"]
+            for row in es.get("baskets") or []:
+                parts: List[str] = []
+                for wid in wids:
+                    ret = (row.get("returns") or {}).get(wid)
+                    exc = (row.get("excess") or {}).get(wid)
+                    if ret is None:
+                        continue
+                    piece = f"{wid} {ret:+.2%}"
+                    if isinstance(exc, float):
+                        piece += f"（超额 {exc:+.2%}）"
+                    parts.append(piece)
+                line = f"- **{row.get('name')}**（n={row.get('n')}）：" + "；".join(parts)
+                if row.get("missing"):
+                    line += "｜缺：" + ",".join(row["missing"])
+                lines.append(line)
+            sections.append(("事件研究（事件后谁跌得多）", lines))
+        elif es:
+            sections.append(("事件研究（事件后谁跌得多）",
+                             [f"- 未产出：{es.get('error') or '缺输入'}"]))
+
+        # 情景权重：情形概率 × 读法权重 → 合成
+        sc = context.get("scenario") or {}
+        if sc.get("compose"):
+            comp = sc["compose"]
+            scen_txt = "、".join(f"{s.get('id')} {float(s.get('prob') or 0):.0%}"
+                                for s in comp.get("scenarios") or [])
+            lines = [f"- 主导读法 **{comp.get('dominant')}**"
+                     f"（{comp.get('dominant_share')}）；情形 {scen_txt}"]
+            for item in comp.get("ranked") or []:
+                lines.append(f"- {item.get('reading')}：{float(item.get('weight') or 0):.2%}")
+            sens = sc.get("sensitivity") or {}
+            if sens:
+                tail = "主导不翻转" if sens.get("robust") else "主导会翻转，结论对情形判断敏感"
+                lines.append(f"- 敏感性：概率 ±{float(sens.get('delta') or 0):.0%} → {tail}")
+            if comp.get("problems"):
+                lines.append("- 输入问题：" + "；".join(comp["problems"]))
+            sections.append(("情景权重（情形概率 × 读法权重）", lines))
+
         sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
                       f"（引擎口径 `{decision}`）",
@@ -1361,6 +1417,12 @@ class DetectivePanelProject(Project):
                         "验证官：不投票，只把各席的证伪条件排成「何时、看什么、什么阈值」"
                         "（财务日历 + 发言阈值，见 frameworks/verification.py）",
                         instances=1),
+               RoleSpec(EVENT_STUDY["capability"], [EVENT_STUDY["action"]],
+                        "事件研究官：不投票，只算「事件后谁跌得多」（多窗口/分篮子/超额/分位）",
+                        instances=1),
+               RoleSpec(SCENARIO["capability"], [SCENARIO["action"]],
+                        "情景合成官：不投票，只做「情形概率 × 读法权重 → 合成权重 + 敏感性」",
+                        instances=1),
                RoleSpec(REPORT_CAP, [REPORT_ACTION],
                         "报告官：把发言与裁决拼成 Markdown", instances=1),
                RoleSpec("debate", ["run"],
@@ -1385,6 +1447,8 @@ class DetectivePanelProject(Project):
             "challenger": {"argue": lambda p, c: speak(CHALLENGER, p, c)},
             AUDIT["capability"]: {AUDIT["action"]: audit_review},
             VERIFIER["capability"]: {VERIFIER["action"]: self._verify},
+            EVENT_STUDY["capability"]: {EVENT_STUDY["action"]: self._event_study},
+            SCENARIO["capability"]: {SCENARIO["action"]: self._scenario},
             REPORT_CAP: {REPORT_ACTION: self._build},
             "roundtable": {"post": roundtable.post,
                            "read": roundtable.read,
@@ -1522,6 +1586,48 @@ class DetectivePanelProject(Project):
                          pages=int(params.get("pages") or 2))
         out["calendar"] = scout.as_calendar(out)
         return out
+
+    def _event_study(self, params: Dict[str, Any],
+                     ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """事件研究官：只算「事件后谁跌得多」，不判断多空、不自己取数。
+
+        价格、篮子、事件日必须由调用方注入（证据包或参数）。缺一件就明确拒绝，
+        而不是用行情字段凑一个看着像样的超额。
+        """
+        from multi_agent.frameworks.event_study import EventStudy
+
+        ev = params.get("evidence") or {}
+        prices = params.get("prices") or ev.get("prices") or {}
+        baskets = params.get("baskets") or ev.get("baskets") or {}
+        event_day = params.get("event_day") or ev.get("event_day")
+        if not prices or not baskets or not event_day:
+            return {"ok": False,
+                    "error": "缺 prices / baskets / event_day：本模块不取数，"
+                             "价格与篮子需由调用方注入（DataHub / CSV / --prices）"}
+        study = EventStudy(
+            prices,
+            benchmark=params.get("benchmark") or ev.get("benchmark"),
+            history_events=params.get("history_events") or ev.get("history_events"),
+            factors=params.get("factors") or ev.get("factors"),
+        )
+        return study.run(event_day, baskets, decompose=bool(params.get("decompose")))
+
+    def _scenario(self, params: Dict[str, Any],
+                  ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """情景合成官：情形概率 × 读法权重 → 合成权重 + 敏感性；不投票。"""
+        from multi_agent.frameworks.scenario import ScenarioBook
+
+        ev = params.get("evidence") or {}
+        rows: Any = params.get("scenarios") or ev.get("scenarios") or []
+        if isinstance(rows, dict):
+            rows = rows.get("scenarios") or []
+        if not rows:
+            return {"ok": False,
+                    "error": "缺 scenarios：需要 [{id,label,prob,weights}]，"
+                             "不允许用「各有优劣」代替概率"}
+        book = ScenarioBook(rows, readings=params.get("readings") or ev.get("readings"))
+        return {"compose": book.compose(),
+                "sensitivity": book.sensitivity(float(params.get("delta") or 0.1))}
 
     def _verify(self, params: Dict[str, Any],
                 ctx: Dict[str, Any]) -> Dict[str, Any]:

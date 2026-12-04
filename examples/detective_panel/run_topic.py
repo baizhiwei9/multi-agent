@@ -138,6 +138,14 @@ def main(argv=None) -> int:
                     help="财报日历往前看几天，默认 30")
     ap.add_argument("--earnings-ahead", type=int, default=30,
                     help="财报日历往后看几天，默认 30（云厂商 capex 窗口在 1 月底—2 月初）")
+    ap.add_argument("--prices", default=None,
+                    help="事件研究：价格 JSON（{symbol: [[date, close], ...]}）")
+    ap.add_argument("--baskets", default=None,
+                    help="事件研究：篮子 JSON（{篮子名: [符号...]}）")
+    ap.add_argument("--event-day", default=None,
+                    help="事件研究：事件日 YYYY-MM-DD")
+    ap.add_argument("--scenarios", default=None,
+                    help="情景合成：情形 JSON（{scenarios:[{id,label,prob,weights}]}）")
     ap.add_argument("--today", default=None,
                     help="基准日 YYYY-MM-DD：事件官按它推日历，新闻的「当天公布」也按它判（回放过去用）")
     ap.add_argument("--no-same-day", dest="no_same_day", action="store_true",
@@ -265,6 +273,18 @@ def main(argv=None) -> int:
                 } for e in evs]
             evidence_obj["earnings"] = evs
             evidence_obj["verifications"] = got.get("verifications") or []
+
+    # 事件研究 / 情景合成：价格、篮子、情形都由文件注入（这两个模块不取数）
+    for key, flag in (("prices", args.prices), ("baskets", args.baskets),
+                      ("scenarios", args.scenarios)):
+        if not flag:
+            continue
+        try:
+            evidence_obj[key] = json.loads(Path(flag).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"{key} 读不了（{exc}），忽略 --{key}", file=sys.stderr)
+    if args.event_day:
+        evidence_obj["event_day"] = args.event_day
 
     if calendar:
         evidence_obj["calendar"] = calendar
