@@ -1110,8 +1110,19 @@ def _kb_role_lines() -> List[str]:
     return lines
 
 
+#: 事件研究最多列几个篮子：每篮子一行 × 3 个窗口 + 一行分位，再多就把别的节淹掉。
+EVENT_STUDY_MAX_BASKETS = 8
+
+
 def _event_study_lines(es: Dict[str, Any]) -> List[str]:
-    """事件研究结果 → 报告行（没产出就写原因，不摆空表）。"""
+    """事件研究结果 → 报告行（没产出就写原因，不摆空表）。
+
+    每个窗口给「收益/超额」两个数：只看超额会丢掉「涨了多少」这个前提 ——
+    跌 3% 的篮子和涨 15% 的篮子，超额都可能是 -1%，意义完全不同。
+
+    `pctile` 为 None 是「历史同类事件样本 < 5」，写「—」并注明，绝不补成 0：
+    0% 会被读成「这次是史上最弱」，意思正好反。
+    """
     if es.get("skipped"):
         return [f"- 未产出：跳过（{es.get('reason') or '未给输入'}）"]
     if es.get("degraded") or es.get("ok") is False:
@@ -1120,16 +1131,31 @@ def _event_study_lines(es: Dict[str, Any]) -> List[str]:
     lines = [f"- 事件日：{es.get('event_day') or '—'}；基准：{bench}"]
     windows = [str(w.get("id") or f"t{w.get('end')}") for w in (es.get("windows") or [])]
     if windows:
-        lines.append(f"- 窗口：{'、'.join(windows)}")
-    for b in (es.get("baskets") or [])[:12]:
+        lines.append(f"- 窗口：{'、'.join(windows)}（每格「收益/超额」）")
+    baskets = es.get("baskets") or []
+    if len(baskets) > EVENT_STUDY_MAX_BASKETS:
+        lines.append(f"- 篮子共 {len(baskets)} 个，下面只列前 "
+                     f"{EVENT_STUDY_MAX_BASKETS} 个")
+    for b in baskets[:EVENT_STUDY_MAX_BASKETS]:
+        ret = b.get("returns") or {}
         excess = b.get("excess") or {}
-        pieces = []
+        pct = b.get("pctile") or {}
+        cells = []
         for wid in windows:
-            v = excess.get(wid)
-            if isinstance(v, (int, float)):
-                pieces.append(f"{wid} {v * 100:+.2f}%")
-        lines.append(f"- 篮子 **{b.get('name')}**（{b.get('n') or 0} 只）超额："
-                     + ("、".join(pieces) if pieces else "—"))
+            r, e = ret.get(wid), excess.get(wid)
+            cells.append("%s %s/%s" % (
+                wid,
+                ("%+.2f%%" % (r * 100)) if isinstance(r, (int, float)) else "—",
+                ("%+.2f%%" % (e * 100)) if isinstance(e, (int, float)) else "—"))
+        lines.append(f"- 篮子 **{b.get('name')}**（{b.get('n') or 0} 只）："
+                     + ("、".join(cells) if cells else "—"))
+        got = [(wid, pct.get(wid)) for wid in windows
+               if isinstance(pct.get(wid), (int, float))]
+        if got:
+            lines.append("  - 历史分位：" + "、".join(
+                "%s %.0f%%" % (wid, v * 100) for wid, v in got))
+        elif windows:
+            lines.append("  - 历史分位：—（历史样本 < 5，不给分位）")
         missing = b.get("missing") or []
         if missing:
             lines.append(f"  - 缺数据：{'、'.join(missing[:6])}")
@@ -1141,9 +1167,13 @@ def _scenario_lines(sc: Dict[str, Any]) -> List[str]:
     if sc.get("skipped"):
         return [f"- 未产出：跳过（{sc.get('reason') or '未给输入'}）"]
     comp = sc.get("compose") or {}
-    lines: List[str] = []
     if sc.get("degraded") or sc.get("ok") is False:
-        lines.append(f"- 未产出：{sc.get('reason') or '原因未给'}")
+        # 降级：一个数都不出（#106「三态口径」）。概率/权重不合计 100% 时
+        # 算出来的权重表是错的，摆出来就会被当成结论读 —— 只写问题在哪。
+        reason = sc.get("reason") or "；".join(comp.get("problems") or []) or "原因未给"
+        return [f"- 未产出：{reason}",
+                "- 口径：概率/权重不合计 100% 时照算并标问题，但不摆合成表"]
+    lines: List[str] = []
     probs = "、".join(
         f"{s.get('id')}（{s.get('label') or '—'}）{float(s.get('prob') or 0):.0%}"
         for s in (comp.get("scenarios") or []))
@@ -1724,6 +1754,10 @@ class DetectivePanelProject(Project):
             "flow": params.get("flow") or {},
             # 缓存用量：trade_agent 汇总后传进来，Reporter 用它算命中率
             "usage": params.get("usage") or (params.get("panel") or {}).get("usage") or {},
+            #: 验证官的「何时看什么才算对错」：sections() 一直在读它
+            # （`context.get("verifications") or panel.get(...)`），但 run_once 路径下
+            # 这一节从来没渲染过 —— 数据就在这个白名单里被丢掉（#106）
+            "verifications": params.get("verifications") or {},
             # 工具席结果：事件研究 / 情景权重。报告里必须有一节，不能只留在 stdout
             "event_study": params.get("event_study") or {},
             "scenario": params.get("scenario") or {},
