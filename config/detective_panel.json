@@ -88,6 +88,27 @@
     "action": "review",
     "name": "审计/风控"
   },
+  "tool_roles": {
+    "_doc": "工具席的模型开关（读取器见 multi_agent/frameworks/tool_roles.py）。工具席靠规则、取数、算术出结论，不靠论证，所以 llm 一律 false=0 token：verifier 把证伪条件排到财务日历；event_study 算事件窗超额；scenario 按概率加权合成。llm:true 才允许再调一档模型做增强（默认关）。profile 是「哪天要开用哪档」的占位，关着不产生调用。未登记的角色按关处理。",
+    "verifier": {
+      "name": "验证官",
+      "path": "rule",
+      "profile": "chat",
+      "llm": false
+    },
+    "event_study": {
+      "name": "事件研究官",
+      "path": "algo",
+      "profile": "chat",
+      "llm": false
+    },
+    "scenario": {
+      "name": "情景合成官",
+      "path": "algo",
+      "profile": "chat",
+      "llm": false
+    }
+  },
   "kb": {
     "_doc": "每个角色一个知识库目录（RAG 语料）。dirs: 角色 capability → 目录（相对仓库根）。rag.cmd 为空=本地关键词检索兜底；配了命令=外部 RAG 程序（stdin 收 JSON，stdout 回 JSON，契约见 kb/README.md）。chunk_chars/top_k/max_chars 控制切块与注入长度。",
     "enabled": true,

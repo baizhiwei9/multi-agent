@@ -83,6 +83,12 @@
   裁判用强模型（角色可分开配置，见 `RoleSpec`）。
 - 不存在"并行辩论"：每个发言者要读前一位的稿子，只能顺序来；要并行的是**跨标的**
   （DAG 的 `foreach`），不是同一场辩论内部。
+- **工具席默认 0 token**：验证官（`verifier`）、事件研究官（`event_study`）、情景合成官
+  （`scenario`）不靠论证、靠规则/取数/算术出结论，开关在 `config/detective_panel.json`
+  的 `tool_roles`，一律 `llm: false`。读取器 `multi_agent/frameworks/tool_roles.py`：
+  `llm_enabled(name)` 决定要不要调模型，`maybe_chat(name, ...)` 在关着时直接返回
+  `skipped=True` 不碰模型。缺省关、未登记也关，只有明确真值（`true`/`1`/`"yes"`）才开——
+  漏配一个角色不会悄悄产生账单。`profile` 只是「哪天要开用哪档」的占位。
 
 ## 6. 与流水线衔接
 
@@ -107,3 +113,4 @@ intake → analyst×N（parallel）→ debate(research: bull/bear + judge)
 | `tests/test_debate.py` | 老两方路径：无新闻短路、逐轮 critique、轮数/字数上限、截断、缺 client 报错 |
 | `tests/test_debate_panel.py` | 顺序发言与上下文传递、judge 收敛早停、consensus 早停、`max_speeches` 闸、judge 异常、`judge_every_round=false`、participants 优先于两方、限额交叉校验 |
 | `tests/test_limits.py` | 新字段的默认值与边界（`max_participants` / `max_speeches`） |
+| `tests/test_tool_roles.py` | 工具席开关：仓库配置三席全关、未登记按关、坏/缺配置不抛、`"false"` 字符串不算开、关着时 `maybe_chat` 一次都不调模型、开着按 profile 调并记账 |
