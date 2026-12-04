@@ -105,6 +105,13 @@ def _slug(sentence: str, limit: int = 20) -> str:
 
 
 def main(argv=None) -> int:
+    # 先把仓库根放进 sys.path，再拿 run_once 的共用参数/装配函数：
+    # 两条 CLI 对同一份 JSON 必须给出同一种判断（读不动就停下，不静默跳过）。
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from examples.detective_panel.run_once import (   # noqa: E402
+        add_tool_seat_args, print_tool_seat_state, run, tool_seat_params)
+
     ap = argparse.ArgumentParser(description="一句话跑一局侦探团，报告落到 out/")
     ap.add_argument("sentence", nargs="+", help="一句话议题，例：\"国常会后A股是否开始构筑底部\"")
     ap.add_argument("--keywords", default="", help="可选：手工关键词（逗号分隔），给了就不再自动切")
@@ -148,6 +155,9 @@ def main(argv=None) -> int:
                     help="不调 fetch_news（用 --evidence 或 --news）")
     ap.add_argument("--news", default="", help="直接给新闻正文")
     ap.add_argument("--out-dir", default=str(OUT_DIR), help="报告目录，默认 examples/detective_panel/out")
+    # 两个工具席的输入与 run_once 完全同参：--prices / --baskets / --event-day / --scenarios
+    # （外加 --benchmark / --history-events / --factors / --decompose / --scenario-*）
+    add_tool_seat_args(ap)
     args = ap.parse_args(argv)
 
     sentence = " ".join(args.sentence).strip()
@@ -163,9 +173,6 @@ def main(argv=None) -> int:
                     f"--hours {args.hours:g} --pages {args.pages}")
         if args.since:
             news_cmd += f' --since "{args.since}"'
-
-    sys.path.insert(0, str(ROOT))
-    from examples.detective_panel.run_once import run        # noqa: E402
 
     # 证据包：--evidence 打底，日历（--calendar / --calendar-cmd）并进去
     evidence_obj: Dict[str, Any] = {}
@@ -291,10 +298,13 @@ def main(argv=None) -> int:
     print(f"事件官：{events_note}")
     print(f"财报日历：{earnings_note}")
 
+    # 工具席入参：文件先读、读不动/形状不对当场退出（与 run_once 共用同一份装配）
+    event_study, scenario = tool_seat_params(args)
     result = run(sentence, news=args.news, evidence_path=ev_path,
                  rounds=args.rounds, keywords=keywords, news_cmd=news_cmd,
                  market_cmd=args.market_cmd, today=args.today,
-                 same_day=not args.no_same_day)
+                 same_day=not args.no_same_day,
+                 event_study=event_study, scenario=scenario)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -324,6 +334,7 @@ def main(argv=None) -> int:
     print("=" * 60)
     print(f"发言：{s['calls']} 次模型调用 / {p.get('rounds')} 轮 / "
           f"{len(p.get('transcript') or [])} 条")
+    print_tool_seat_state(result)
     print(f"裁决：{p.get('decision')}（{p.get('stopped_reason')}）"
           + ("  ⚠ 含模拟发言，不作数" if result["simulated"] else ""))
     print(f"token：输入 ≈{s['in']:,} / 输出 ≈{s['out']:,}")

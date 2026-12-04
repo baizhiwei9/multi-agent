@@ -126,6 +126,91 @@ def _load_json_arg(path: Optional[str], what: str,
     return data
 
 
+def add_tool_seat_args(ap: argparse.ArgumentParser) -> None:
+    """注册两个工具席的输入参数（run_once / run_topic 共用同一份定义）。
+
+    共用不是为了省几行代码：两条 CLI 若各自解析同一份 JSON，最容易出现
+    「run_once 报错、run_topic 静默跳过」这种同一份数据两种结果的分叉。
+    """
+    ap.add_argument("--prices", default=None,
+                    help="价格 JSON：{symbol: [{date, close}]}（事件研究用）")
+    ap.add_argument("--baskets", default=None,
+                    help="篮子 JSON：{篮子名: [symbol...]} 或 {篮子名: {symbols, weights}}")
+    ap.add_argument("--event-day", default=None,
+                    help="事件日 YYYY-MM-DD（交易日；不许省略成今天）")
+    ap.add_argument("--benchmark", default=None, help="基准代码；省略=篮子成分等权")
+    ap.add_argument("--history-events", default=None,
+                    help="历史同类事件日 JSON 数组（给了才算历史分位）")
+    ap.add_argument("--factors", default=None, help="因子价格 JSON（给了才能做残差分解）")
+    ap.add_argument("--decompose", action="store_true", help="对每个篮子做因子回归分解")
+    ap.add_argument("--scenarios", default=None,
+                    help="情形 JSON：[{id,label,prob,weights:{读法:权重}}]")
+    ap.add_argument("--scenario-delta", type=float, default=0.1,
+                    help="敏感性：情形概率 ±delta，默认 0.1")
+    ap.add_argument("--scenario-before", default=None,
+                    help="起点权重 JSON（给了就做「相对起点」对比）")
+
+
+def tool_seat_params(args: argparse.Namespace
+                     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """CLI 参数 → 两个席位要的 payload；文件读不动/形状不对当场 SystemExit。
+
+    返回 `(event_study, scenario)`：没给就是 `None`（run() 里落成 skipped，
+    报告写「未运行」）。只给部分事件研究输入时，情景合成仍是 `None`——
+    不给半套参数，也不拿默认值替调用方补。
+    """
+    es_params: Dict[str, Any] = {}
+    prices = _load_json_arg(args.prices, "价格文件", expect="dict")
+    if prices is not None:
+        es_params["prices"] = prices
+    baskets = _load_json_arg(args.baskets, "篮子文件", expect="dict")
+    if baskets is not None:
+        es_params["baskets"] = baskets
+    if getattr(args, "event_day", None):
+        es_params["event_day"] = args.event_day
+    if getattr(args, "benchmark", None):
+        es_params["benchmark"] = args.benchmark
+    history = _load_json_arg(args.history_events, "历史事件文件", expect="list")
+    if history is not None:
+        es_params["history_events"] = history
+    factors = _load_json_arg(args.factors, "因子价格文件", expect="dict")
+    if factors is not None:
+        es_params["factors"] = factors
+    if getattr(args, "decompose", False):
+        es_params["decompose"] = True
+
+    sc_params: Dict[str, Any] = {}
+    cases = _load_json_arg(args.scenarios, "情形文件", expect="list")
+    if cases is not None:
+        sc_params["scenarios"] = cases
+        sc_params["delta"] = args.scenario_delta
+        before = _load_json_arg(args.scenario_before, "起点权重文件", expect="dict")
+        if before is not None:
+            sc_params["before"] = before
+    return (es_params or None, sc_params or None)
+
+
+def print_tool_seat_state(out: Dict[str, Any]) -> None:
+    """终端摘要：跳过 / 未产出 / 产出，三种状态分开打印（报告里也分开）。"""
+    es = (out or {}).get("event_study") or {}
+    if es.get("skipped"):
+        print(f"事件研究：跳过（{es.get('reason')}）")
+    elif es.get("degraded") or es.get("ok") is False:
+        print(f"事件研究：未产出（{es.get('reason') or '原因未给'}）")
+    else:
+        print(f"事件研究：{len(es.get('baskets') or [])} 个篮子 × "
+              f"{len(es.get('windows') or [])} 个窗口（事件日 {es.get('event_day')}）")
+    sc = (out or {}).get("scenario") or {}
+    if sc.get("skipped"):
+        print(f"情景合成：跳过（{sc.get('reason')}）")
+    elif sc.get("degraded") or sc.get("ok") is False:
+        print(f"情景合成：未产出（{sc.get('reason') or '原因未给'}）")
+    else:
+        comp = sc.get("compose") or {}
+        print(f"情景合成：主导读法 {comp.get('dominant')}"
+              f"（权重 {comp.get('dominant_share')}）")
+
+
 def _seat(worker: Any, capability: str, action: str, payload: Dict[str, Any],
           timeout_s: int, label: str) -> Dict[str, Any]:
     """调一个工具席；**失败一律落成 degraded 结果，绝不返回空 dict 冒充成功**。
@@ -374,23 +459,7 @@ def main(argv=None) -> int:
     ap.add_argument("--models", action="append", default=[],
                     help="覆盖档位，形如 bear_memory=judge_pro，可重复")
     # ── 两个工具席的输入：给了就跑，不给就跳过（跳过原因写进结果，不猜）
-    ap.add_argument("--prices", default=None,
-                    help="价格 JSON：{symbol: [{date, close}]}（事件研究用）")
-    ap.add_argument("--baskets", default=None,
-                    help="篮子 JSON：{篮子名: [symbol...]} 或 {篮子名: {symbols, weights}}")
-    ap.add_argument("--event-day", default=None,
-                    help="事件日 YYYY-MM-DD（交易日；不许省略成今天）")
-    ap.add_argument("--benchmark", default=None, help="基准代码；省略=篮子成分等权")
-    ap.add_argument("--history-events", default=None,
-                    help="历史同类事件日 JSON 数组（给了才算历史分位）")
-    ap.add_argument("--factors", default=None, help="因子价格 JSON（给了才能做残差分解）")
-    ap.add_argument("--decompose", action="store_true", help="对每个篮子做因子回归分解")
-    ap.add_argument("--scenarios", default=None,
-                    help="情形 JSON：[{id,label,prob,weights:{读法:权重}}]")
-    ap.add_argument("--scenario-delta", type=float, default=0.1,
-                    help="敏感性：情形概率 ±delta，默认 0.1")
-    ap.add_argument("--scenario-before", default=None,
-                    help="起点权重 JSON（给了就做「相对起点」对比）")
+    add_tool_seat_args(ap)
     args = ap.parse_args(argv)
 
     models = {}
@@ -400,40 +469,13 @@ def main(argv=None) -> int:
             models[k.strip()] = v.strip()
 
     # 工具席入参：文件先读、读不动/形状不对当场退出（别把 debate 跑完才发现路径写错）
-    es_params: Dict[str, Any] = {}
-    prices = _load_json_arg(args.prices, "价格文件", expect="dict")
-    if prices is not None:
-        es_params["prices"] = prices
-    baskets = _load_json_arg(args.baskets, "篮子文件", expect="dict")
-    if baskets is not None:
-        es_params["baskets"] = baskets
-    if args.event_day:
-        es_params["event_day"] = args.event_day
-    if args.benchmark:
-        es_params["benchmark"] = args.benchmark
-    history = _load_json_arg(args.history_events, "历史事件文件", expect="list")
-    if history is not None:
-        es_params["history_events"] = history
-    factors = _load_json_arg(args.factors, "因子价格文件", expect="dict")
-    if factors is not None:
-        es_params["factors"] = factors
-    if args.decompose:
-        es_params["decompose"] = True
-
-    sc_params: Dict[str, Any] = {}
-    cases = _load_json_arg(args.scenarios, "情形文件", expect="list")
-    if cases is not None:
-        sc_params["scenarios"] = cases
-        sc_params["delta"] = args.scenario_delta
-        before = _load_json_arg(args.scenario_before, "起点权重文件", expect="dict")
-        if before is not None:
-            sc_params["before"] = before
+    event_study, scenario = tool_seat_params(args)
 
     out = run(args.topic, args.news, args.news_file, args.evidence,
               args.rounds, models or None, args.keywords, args.search_mcp,
               args.search_via, args.search_action, args.news_cmd,
               args.market_cmd, today=args.today, same_day=not args.no_same_day,
-              event_study=es_params or None, scenario=sc_params or None)
+              event_study=event_study, scenario=scenario)
 
     p, s = out["panel"], out["stats"]
     print("=" * 60)
@@ -447,23 +489,7 @@ def main(argv=None) -> int:
     print(f"发言：{s['calls']} 次模型调用 / {p.get('rounds')} 轮 / "
           f"{len(p.get('transcript') or [])} 条发言")
     print(f"裁决：{p.get('decision')}（停止原因 {p.get('stopped_reason')}）")
-    es = out.get("event_study") or {}
-    if es.get("skipped"):
-        print(f"事件研究：跳过（{es.get('reason')}）")
-    elif es.get("degraded") or es.get("ok") is False:
-        print(f"事件研究：未产出（{es.get('reason') or '原因未给'}）")
-    else:
-        print(f"事件研究：{len(es.get('baskets') or [])} 个篮子 × "
-              f"{len(es.get('windows') or [])} 个窗口（事件日 {es.get('event_day')}）")
-    sc = out.get("scenario") or {}
-    if sc.get("skipped"):
-        print(f"情景合成：跳过（{sc.get('reason')}）")
-    elif sc.get("degraded") or sc.get("ok") is False:
-        print(f"情景合成：未产出（{sc.get('reason') or '原因未给'}）")
-    else:
-        comp = sc.get("compose") or {}
-        print(f"情景合成：主导读法 {comp.get('dominant')}"
-              f"（权重 {comp.get('dominant_share')}）")
+    print_tool_seat_state(out)
     if out["simulated"]:
         print("⚠ 本轮含【模拟·未配模型】发言，结论不作数；把这些 Key 填好再跑：")
         print("   config/llm.local.json 的 detective_fast / detective_deep / judge_pro")
