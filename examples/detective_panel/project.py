@@ -1265,6 +1265,14 @@ class DetectivePanelReporter(MarkdownReporter):
             sections.append(("验证清单（何时看什么才算对错）",
                              [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"]))
 
+        # 两个工具席：算出来的东西要各占一节，且必须排在裁决之前
+        # ——裁决是结论，事件研究与情景合成是支撑结论的证据，顺序反了就变成
+        # 「先下判断、再摆理由」。没传就整节省略，不留空壳。
+        for extra in (render_event_study(context.get("event_study")),
+                      render_scenario(context.get("scenario"))):
+            if extra:
+                sections.append(extra)
+
         sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
                       f"（引擎口径 `{decision}`）",
@@ -1330,6 +1338,180 @@ class DetectivePanelReporter(MarkdownReporter):
             sections.insert(at, (f"消息流程图（Debate ⇄ 每个 Worker × {rds} 轮 → "
                                  f"Reporter）", flow_lines))
         return sections
+
+
+# ───────────────────────────────────────────── 6.9 工具席报告节（纯函数）
+#: 事件研究最多列几个篮子：表是「篮子 × 窗口 × 收益/超额」，3 个窗口就 7 列，
+#: 篮子再多横向就爆掉，宁可截断并注明，也不让报告变成一行读不完的宽表。
+EVENT_STUDY_MAX_BASKETS = 8
+
+
+def _as_pct(value: Any, digits: int = 2, sign: bool = True) -> str:
+    """小数 → 百分数；None/非数一律「—」。
+
+    缺失不能写成 0：`pctile=None` 的语义是「历史同类事件样本 < 5」，
+    写成 0% 会被读成「这次是史上最弱」，意思正好反了。
+    """
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return ("%+.*f%%" if sign else "%.*f%%") % (digits, num * 100)
+
+
+def render_event_study(raw: Any) -> Optional[Tuple[str, List[str]]]:
+    """事件研究一节：只消费 `EventStudy.run()` 的结果，不重算、不补数。
+
+    三种状态分开写，因为读者要做的事完全不同：
+
+        · 没传（None / {}）→ 不出一节，报告不该凭空多一段；
+        · skipped / degraded → 出一节但**一个数字都不出**，只写清缺什么；
+        · 正常 → 事件日 + 篮子 × 窗口的收益与超额 + 历史分位。
+
+    `pctile` 为 None 是「历史样本 < 5」，不是 0 分位，单独注明而不补数。
+    """
+    title = "事件研究（分篮子超额）"
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if raw.get("skipped"):
+        return title, ["- 未运行：%s" % (raw.get("reason") or "调用方未给价格与篮子")]
+    if raw.get("ok") is False or raw.get("degraded"):
+        reason = raw.get("reason") or raw.get("error") or "degraded"
+        return title, ["- 未产出：%s" % reason,
+                       "- 口径：缺价格/篮子/事件日就不出数，不拿今天顶替事件日"]
+
+    baskets = raw.get("baskets") or []
+    windows = [str(w.get("id")) for w in (raw.get("windows") or []) if w.get("id")]
+    if not baskets or not windows:
+        return title, ["- 结果里没有篮子或窗口，排不出表"]
+
+    shown = baskets[:EVENT_STUDY_MAX_BASKETS]
+    bench = (raw.get("benchmark") or {}).get("symbol") or "成分等权"
+    lines: List[str] = [
+        "- 事件日：**%s**｜基准：%s｜窗口：%s｜篮子 %d 个%s" % (
+            raw.get("event_day") or "—", bench, " / ".join(windows), len(baskets),
+            ("（下表只列前 %d 个）" % len(shown)) if len(baskets) > len(shown) else ""),
+        "| 篮子 | " + " | ".join("%s 收益 | %s 超额" % (w, w) for w in windows) + " |",
+        "| --- |" + " --- |" * (2 * len(windows)),
+    ]
+    for item in shown:
+        name = str(item.get("name") or "—")
+        missing = item.get("missing") or []
+        if missing:
+            name += "（缺 %d 只）" % len(missing)
+        cells: List[str] = []
+        for w in windows:
+            cells.append(_as_pct((item.get("returns") or {}).get(w)))
+            cells.append(_as_pct((item.get("excess") or {}).get(w)))
+        lines.append("| %s | %s |" % (name, " | ".join(cells)))
+
+    pcts: List[str] = []
+    for item in shown:
+        got = [(w, (item.get("pctile") or {}).get(w)) for w in windows]
+        got = [(w, v) for w, v in got if v is not None]
+        name = str(item.get("name") or "—")
+        if got:
+            bits = "、".join("%s %s" % (w, _as_pct(v, digits=0, sign=False))
+                            for w, v in got)
+            pcts.append("%s：%s" % (name, bits))
+        else:
+            pcts.append("%s：—（历史样本 < 5，不给分位）" % name)
+    lines.append("- 历史分位（越低说明历史上多数同类事件比这次更弱）：")
+    lines.extend("  - %s" % p for p in pcts)
+
+    note = str((raw.get("meta") or {}).get("note") or "").strip()
+    if note:
+        lines.append("- 口径：%s" % note)
+    return title, lines
+
+
+def render_scenario(raw: Any) -> Optional[Tuple[str, List[str]]]:
+    """情景合成一节：情形概率 × 读法权重 → 合成权重 + 敏感性（+ 起点对比）。
+
+    这里最容易出的假象是「概率不合计 100% 也照算一张漂亮权重表」，
+    所以只要情景侧降级（`degraded` / `compose.ok=False`），就只写 `problems`、
+    不摆合成表——有问题的算术不该以「结论」的样子出现。
+    """
+    title = "情景合成（概率 × 权重）"
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if raw.get("skipped"):
+        return title, ["- 未运行：%s" % (raw.get("reason") or "调用方未给情形")]
+
+    compose = raw.get("compose") or {}
+    problems = [str(p) for p in (compose.get("problems") or [])]
+    if raw.get("degraded") or compose.get("ok") is False:
+        reason = str(raw.get("reason") or "；".join(problems) or "degraded")
+        lines = ["- 未产出：%s" % reason]
+        for p in problems[:6]:
+            if p not in reason:
+                lines.append("- 问题：%s" % p)
+        lines.append("- 口径：概率/权重不合计 100% 时照算但标问题，"
+                     "不假装算出了干净结果")
+        return title, lines
+
+    ranked = compose.get("ranked") or []
+    if not ranked:
+        return title, ["- 没有合成出任何读法权重"]
+
+    lines: List[str] = []
+    scen = compose.get("scenarios") or raw.get("scenarios") or []
+    if scen:
+        parts: List[str] = []
+        for s in scen:
+            label = str(s.get("label") or "").strip()
+            share = _as_pct(s.get("prob"), digits=0, sign=False)
+            sid = s.get("id") or "—"
+            parts.append("%s %s（%s）" % (sid, share, label) if label
+                         else "%s %s" % (sid, share))
+        lines.append("- 情形：" + "；".join(parts))
+
+    dom = compose.get("dominant") or ""
+    dom_line = "- 主导读法：**%s**" % (dom or "—")
+    share = compose.get("dominant_share")
+    if share is not None:
+        dom_line += "（%s）" % _as_pct(share, digits=1, sign=False)
+    lines.append(dom_line)
+
+    lines.append("| 读法 | 合成权重 |")
+    lines.append("| --- | --- |")
+    for row in ranked:
+        lines.append("| %s | %s |" % (row.get("reading") or "—",
+                                     _as_pct(row.get("weight"), digits=1, sign=False)))
+    note = str(compose.get("note") or "").strip()
+    if note:
+        lines.append("- 归一：%s" % note)
+
+    sens = raw.get("sensitivity") or {}
+    if sens:
+        delta = sens.get("delta")
+        flips = sens.get("flips") or []
+        moves = sens.get("moves") or []
+        tail = "不翻转" if not flips else "翻转 %d/%d 次" % (len(flips), len(moves))
+        lines.append("- 敏感性：情形概率挪动 %s，主导读法%s" % (
+            _as_pct(delta, digits=0, sign=True) if delta is not None else "—", tail))
+        for f in flips[:3]:
+            lines.append("  - 情形 %s %s：主导读法变 **%s**" % (
+                f.get("scenario") or "—", _as_pct(f.get("delta"), digits=0),
+                f.get("dominant") or "—"))
+        s_note = str(sens.get("note") or "").strip()
+        if s_note:
+            lines.append("- 稳健性：%s" % s_note)
+
+    cmp_ = raw.get("compare") or {}
+    rows = [r for r in (cmp_.get("rows") or [])
+            if abs(float(r.get("change") or 0)) >= 0.02]
+    if rows:
+        lines.append("- 起点 → 修正（只列变化 ≥2pp 的读法）：")
+        for r in rows[:6]:
+            lines.append("  - %s：%s → %s（%s）" % (
+                r.get("reading") or "—",
+                _as_pct(r.get("before"), digits=1, sign=False),
+                _as_pct(r.get("after"), digits=1, sign=False),
+                _as_pct(r.get("change"), digits=1, sign=True)))
+    return title, lines
 
 
 # ───────────────────────────────────────────── 7. 项目（继承 Project）
@@ -1659,6 +1841,13 @@ class DetectivePanelProject(Project):
             "flow": params.get("flow") or {},
             # 缓存用量：trade_agent 汇总后传进来，Reporter 用它算命中率
             "usage": params.get("usage") or (params.get("panel") or {}).get("usage") or {},
+            # 验证官的「何时看什么才算对错」：sections() 一直在读它
+            # （`context.get("verifications") or panel.get(...)`），可 run_once 路径
+            # 下这一节从来没渲染过 —— 因为这里不放行，数据在门口就被丢了。
+            "verifications": params.get("verifications") or {},
+            # 两个工具席的结果（不投票、只算数）：报告里各占一节
+            "event_study": params.get("event_study") or {},
+            "scenario": params.get("scenario") or {},
         })
         return {"markdown": md, "chars": len(md)}
 
