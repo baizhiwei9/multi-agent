@@ -1393,6 +1393,8 @@ def render_event_study(raw: Any) -> Optional[Tuple[str, List[str]]]:
         "- 事件日：**%s**｜基准：%s｜窗口：%s｜篮子 %d 个%s" % (
             raw.get("event_day") or "—", bench, " / ".join(windows), len(baskets),
             ("（下表只列前 %d 个）" % len(shown)) if len(baskets) > len(shown) else ""),
+        # 表格前必须留一行空：紧贴列表项的表格在 GFM 里会被当成段落吞掉，渲染不出表
+        "",
         "| 篮子 | " + " | ".join("%s 收益 | %s 超额" % (w, w) for w in windows) + " |",
         "| --- |" + " --- |" * (2 * len(windows)),
     ]
@@ -1406,6 +1408,7 @@ def render_event_study(raw: Any) -> Optional[Tuple[str, List[str]]]:
             cells.append(_as_pct((item.get("returns") or {}).get(w)))
             cells.append(_as_pct((item.get("excess") or {}).get(w)))
         lines.append("| %s | %s |" % (name, " | ".join(cells)))
+    lines.append("")
 
     pcts: List[str] = []
     for item in shown:
@@ -1475,11 +1478,14 @@ def render_scenario(raw: Any) -> Optional[Tuple[str, List[str]]]:
         dom_line += "（%s）" % _as_pct(share, digits=1, sign=False)
     lines.append(dom_line)
 
+    # 表格前后各留一行空：GFM 里表格不打断段落，紧贴列表项会被渲染成普通文字
+    lines.append("")
     lines.append("| 读法 | 合成权重 |")
     lines.append("| --- | --- |")
     for row in ranked:
         lines.append("| %s | %s |" % (row.get("reading") or "—",
                                      _as_pct(row.get("weight"), digits=1, sign=False)))
+    lines.append("")
     note = str(compose.get("note") or "").strip()
     if note:
         lines.append("- 归一：%s" % note)
