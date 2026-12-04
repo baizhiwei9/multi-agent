@@ -59,14 +59,38 @@ def test_missing_and_broken_config_do_not_raise(tmp_path):
 
 
 def test_only_explicit_truthy_opens(tmp_path):
-    """`"false"` 字符串、0、空串都不算开；只有明确的真值才算开。"""
-    cases = {True: True, 1: True, "true": True, "TRUE": True, "1": True, "yes": True,
-             False: False, 0: False, "0": False, "false": False, "no": False,
-             "": False, None: False, "maybe": False}
-    for raw, want in cases.items():
+    """`"false"` 字符串、0、空串都不算开；只有明确的真值才算开。
+
+    注意用**列表**而不是 dict：`{True: ..., 1: ...}` 在 Python 里键会碰撞
+    （`True == 1` 且 hash 相同），会把 int 分支的用例悄悄吞掉。
+    """
+    cases = [
+        (True, True), (1, True), (1.0, True), ("true", True), ("TRUE", True),
+        ("1", True), ("yes", True), ("on", True), ("y", True), (" yes ", True),
+        (False, False), (0, False), (0.0, False), ("0", False), ("false", False),
+        ("no", False), ("", False), (None, False), ("maybe", False),
+    ]
+    for raw, want in cases:
         path = _cfg(tmp_path, {"verifier": {"llm": raw}})
         got = TR.llm_enabled("verifier", TR.load(path))
         assert got is want, f"llm={raw!r} 应该是 {want}，实际 {got}"
+
+
+def test_direct_cfg_is_normalized_too():
+    """绕过 load() 直接传已解析的 tool_roles 段，也必须归一化——否则 `"false"` 会烧 token。"""
+    assert TR.llm_enabled("verifier", {"verifier": {"llm": "false"}}) is False
+    assert TR.llm_enabled("verifier", {"verifier": {"llm": 0}}) is False
+    assert TR.llm_enabled("verifier", {"verifier": {"llm": "yes"}}) is True
+
+    calls = []
+
+    def chat_fn(payload):
+        calls.append(payload)
+        return {"text": "不该出现"}
+
+    out = TR.maybe_chat("verifier", "sys", "prompt", chat_fn=chat_fn,
+                        cfg={"verifier": {"llm": "false"}})
+    assert calls == [] and out["skipped"] is True
 
 
 def test_underscore_keys_are_skipped(tmp_path):
@@ -109,6 +133,50 @@ def test_maybe_chat_calls_model_when_on(tmp_path):
     assert out["text"] == "增强结果"
     assert out["llm"] is True and out["profile"] == "detective_fast"
     assert "skipped" not in out
+
+
+def test_unregistered_reason_says_so():
+    """未登记不是「配置写了 false」：原因要写明未登记，便于报告解释。"""
+    out = TR.maybe_chat("ghost", "sys", "prompt", chat_fn=lambda p: {"text": "x"}, cfg={})
+    assert out["skipped"] is True and out["registered"] is False
+    assert "未在 tool_roles 里登记" in out["reason"]
+
+    spec = TR.role("ghost", {})
+    assert spec["registered"] is False and spec["llm"] is False
+
+
+def test_result_shape_is_same_on_and_off(tmp_path):
+    """开/关两侧都带 llm / profile / role / path，调用方不用分支取字段。"""
+    off = TR.maybe_chat("verifier", "s", "p", chat_fn=lambda p: {"text": "x"},
+                        cfg=TR.load(_cfg(tmp_path, {"verifier": {"llm": False}})))
+    for key in ("llm", "profile", "role", "path"):
+        assert key in off, key
+    on = TR.maybe_chat("verifier", "s", "p", chat_fn=lambda p: {"text": "x"},
+                       cfg=TR.load(_cfg(tmp_path, {"verifier": {"llm": True}})))
+    for key in ("llm", "profile", "role", "path"):
+        assert key in on, key
+    assert on["role"] == "verifier"
+
+
+def test_chat_fn_exception_becomes_degraded(tmp_path):
+    """模型调用抛错不能把报告链路炸掉：转成 degraded 回传。"""
+    def boom(payload):
+        raise RuntimeError("端点炸了")
+
+    path = _cfg(tmp_path, {"verifier": {"llm": True}})
+    out = TR.maybe_chat("verifier", "sys", "prompt", chat_fn=boom, cfg=TR.load(path))
+    assert out["ok"] is False and out["degraded"] is True
+    assert "RuntimeError" in out["error"] and "端点炸了" in out["error"]
+    assert out["llm"] is True and out["role"] == "verifier"
+
+
+def test_chat_fn_returning_non_dict_is_degraded(tmp_path):
+    """自定义 chat_fn 返回 None/字符串时按 degraded 处理，不让 `**out` 抛 TypeError。"""
+    path = _cfg(tmp_path, {"verifier": {"llm": True}})
+    out = TR.maybe_chat("verifier", "sys", "prompt", chat_fn=lambda p: None,
+                        cfg=TR.load(path))
+    assert out["ok"] is False and out["degraded"] is True
+    assert "None" in out["error"]
 
 
 def test_env_var_can_point_elsewhere(tmp_path, monkeypatch):

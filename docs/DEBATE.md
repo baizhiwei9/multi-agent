@@ -87,8 +87,10 @@
   （`scenario`）不靠论证、靠规则/取数/算术出结论，开关在 `config/detective_panel.json`
   的 `tool_roles`，一律 `llm: false`。读取器 `multi_agent/frameworks/tool_roles.py`：
   `llm_enabled(name)` 决定要不要调模型，`maybe_chat(name, ...)` 在关着时直接返回
-  `skipped=True` 不碰模型。缺省关、未登记也关，只有明确真值（`true`/`1`/`"yes"`）才开——
-  漏配一个角色不会悄悄产生账单。`profile` 只是「哪天要开用哪档」的占位。
+  `skipped=True` 不碰模型。缺省关、未登记也关，只有明确真值（`true`/`1`/`"yes"`/`"on"`/`"y"`）
+  才开，`"false"` 字符串、`0`、空串一律关；直接传已解析的 `tool_roles` 段也会再归一化。
+  漏配一个角色不会悄悄产生账单。`profile` 只是「哪天要开用哪档」的占位；返回里始终带
+  `role`/`path`，模型调用抛错则回 `degraded=True` 不炸报告。
 
 ## 6. 与流水线衔接
 
