@@ -1250,7 +1250,7 @@ class DetectivePanelReporter(MarkdownReporter):
             sections.append(("验证清单（何时看什么才算对错）", vlines))
         elif vmeta:
             sections.append(("验证清单（何时看什么才算对错）",
-                             [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"))
+                             [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"]))
 
         sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"

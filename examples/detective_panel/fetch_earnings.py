@@ -110,6 +110,84 @@ def _akshare_fetch(market: str, start: str, end: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def _baidu_rates(first: date, last: date, market: str = "US") -> List[Dict[str, Any]]:
+    """备源：百度财报日历逐日（US 全取；CN 只取 SH/SZ）。"""
+    import akshare as ak                                    # 可选依赖
+
+    rows: List[Dict[str, Any]] = []
+    day = first
+    while day <= last:
+        if day.weekday() < 5:
+            try:
+                df = ak.stock_calendar_report_baidu(date=day.strftime("%Y%m%d"))
+            except Exception:                              # noqa: BLE001 — 单日失败继续
+                df = None
+            for rec in (df.to_dict("records") if df is not None and len(df) else []):
+                exch = str(rec.get("交易所") or "").upper()
+                if market == "CN" and exch not in ("SH", "SZ"):
+                    continue
+                if market == "US" and exch != "US":
+                    continue
+                sym = str(rec.get("股票代码") or "").strip().upper()
+                if not sym:
+                    continue
+                rows.append({"obs_date": day.isoformat(), "symbol": sym,
+                             "name": str(rec.get("股票简称") or ""),
+                             "market": market,
+                             "fiscal_period": str(rec.get("财报类型") or ""),
+                             "session": str(rec.get("发布时间") or ""),
+                             "eps_forecast": None, "source": "baidu"})
+        day += timedelta(days=1)
+    return rows
+
+
+def _cn_eastmoney(first: date, last: date) -> List[Dict[str, Any]]:
+    """备源二（A 股）：东财业绩报表的「最新公告日期」，补已披露但未进预约表的部分。"""
+    import akshare as ak                                    # 可选依赖
+
+    rows: List[Dict[str, Any]] = []
+    for period, end in (("年报", "1231"), ("半年", "0630"),
+                        ("三季", "0930"), ("一季", "0331")):
+        for year in (first.year - 1, first.year, last.year):
+            try:
+                df = ak.stock_yjbb_em(date=f"{year}{end}")
+            except Exception:                          # noqa: BLE001
+                continue
+            for rec in (df.to_dict("records") if df is not None and len(df) else []):
+                raw = rec.get("最新公告日期")
+                try:
+                    day = _parse(raw)
+                except (ValueError, TypeError):
+                    continue
+                if not (first <= day <= last):
+                    continue
+                sym = str(rec.get("股票代码") or "").strip()
+                if not sym:
+                    continue
+                rows.append({"obs_date": day.isoformat(), "symbol": sym,
+                             "name": str(rec.get("股票简称") or ""),
+                             "market": "CN", "fiscal_period": f"{year}{period}",
+                             "session": "", "eps_forecast": None,
+                             "source": "eastmoney"})
+    return rows
+
+
+def _multi_fetch(market: str, start: str, end: str) -> List[Dict[str, Any]]:
+    """多源后备：主源取不到就换下一个，全空才返回空（由 EarningsCalendar 标 degraded）。
+
+    US：Nasdaq（近期精确）→ 百度（远期大厂）
+    CN：巨潮预约披露（主）→ 百度（已定日期）→ 东财已披露（补漏）
+    """
+    rows = _akshare_fetch(market, start, end)
+    if rows:
+        return rows
+    first, last = _parse(start), _parse(end)
+    rows = _baidu_rates(first, last, market="US" if market == "us" else "CN")
+    if rows or market == "us":
+        return rows
+    return _cn_eastmoney(first, last)
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(description="验证官：财报日历（美股/A股，前后一个月）")
     ap.add_argument("--today", default=None, help="基准日 YYYY-MM-DD，默认今天")
@@ -132,8 +210,8 @@ def main(argv: Optional[list] = None) -> int:
         api = Path(args.datahub_path).resolve() / "api.py"
         hub_cmd = (f'{sys.executable} "{api}" query {{dataset}} '
                    f'--start {{start}} --end {{end}}')
-    fetch = _akshare_fetch if (args.source == "akshare" or
-                               (args.source == "auto" and not hub_cmd)) else None
+    fetch = _multi_fetch if (args.source == "akshare" or
+                             (args.source == "auto" and not hub_cmd)) else None
 
     cal = EarningsCalendar(today=today, fetch=fetch, hub_cmd=hub_cmd,
                            back=args.back, ahead=args.ahead, markets=markets)
