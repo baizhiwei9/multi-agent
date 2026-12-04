@@ -34,6 +34,10 @@ _COLS = ["date", "symbol", "name", "market", "fiscal_period", "session", "eps_fo
 
 
 def _parse(value: Any) -> date:
+    # pandas 的 NaT 是 datetime 的子类：不先拦会把它当日期返回，
+    # 后面与 date 比较直接 TypeError（实测巨潮表里大量 NaT）。
+    if value is None or str(value) in ("NaT", "nan", "None", ""):
+        raise ValueError(f"不是日期：{value!r}")
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):

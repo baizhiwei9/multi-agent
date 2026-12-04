@@ -203,6 +203,9 @@ class EarningsCalendar:
         errors: List[str] = []
         counts = {"fact": 0, "window": 0}
         for rule in from_windows(self.today, self._windows, self.back, self.ahead):
+            # 窗口规则也要按市场过滤：只看 A 股时不该混进美股财报窗口
+            if str(rule.get("market") or "").lower() not in self.markets:
+                continue
             events.append(rule)
             counts[KIND_WINDOW] += 1
         for market in self.markets:
