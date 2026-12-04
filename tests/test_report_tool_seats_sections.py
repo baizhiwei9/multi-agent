@@ -142,9 +142,10 @@ def test_scenario_degraded_has_no_weights() -> None:
     assert bad.get("degraded") is True
     body = "\n".join(P._scenario_lines(bad))
     assert "未产出" in body
+    # 不摆权重表、不给主导读法：降级时这些数本身就是错的
+    # （问题描述里的「情形概率合计 0.9000」是 problems 文本，不是渲染出的概率行）
     assert "合成权重" not in body
-    # 降级时不摆概率行（口径说明里那句「不合计 100%」是文字，不算出数）
-    assert "情形概率" not in body
+    assert "主导读法" not in body
 
 
 def test_scenario_skipped_is_one_line() -> None:
