@@ -126,6 +126,52 @@ def _load_json_arg(path: Optional[str], what: str,
     return data
 
 
+def tool_seat_params(args: Any) -> Dict[str, Optional[Dict[str, Any]]]:
+    """从命令行参数拼两个工具席的入参（`run_once` 与 `run_topic` 共用这一套口径）。
+
+    为什么抽出来：两条入口各写一份组装逻辑，迟早会漂——一边加了 `--benchmark`、
+    另一边忘了，同一份数据在两条入口跑出不同报告，还查不出是哪边的问题。
+
+    文件先读、读不动或形状不对**当场退出**（`_load_json_arg` 会 `SystemExit`）：
+    不能把 debate 跑完（花钱、花时间）才发现价格文件路径写错。
+
+    用 `getattr` 兜底是给 `run_topic` 的：它的参数表可能比这里少一项，
+    少一项就当没给，不该因为缺一个属性直接炸掉整个入口。
+
+    Returns:
+        `{"event_study": {...} | None, "scenario": {...} | None}`；没给就是 None，
+        `run()` 据此把该席标成 `skipped` 并写清原因，报告里不出数。
+    """
+    es: Dict[str, Any] = {}
+    for key, attr, what, expect in (
+            ("prices", "prices", "价格文件", "dict"),
+            ("baskets", "baskets", "篮子文件", "dict"),
+            ("history_events", "history_events", "历史事件文件", "list"),
+            ("factors", "factors", "因子价格文件", "dict")):
+        value = _load_json_arg(getattr(args, attr, None), what, expect=expect)
+        if value is not None:
+            es[key] = value
+    event_day = getattr(args, "event_day", None)
+    if event_day:
+        es["event_day"] = event_day
+    benchmark = getattr(args, "benchmark", None)
+    if benchmark:
+        es["benchmark"] = benchmark
+    if getattr(args, "decompose", False):
+        es["decompose"] = True
+
+    sc: Dict[str, Any] = {}
+    cases = _load_json_arg(getattr(args, "scenarios", None), "情形文件", expect="list")
+    if cases is not None:
+        sc["scenarios"] = cases
+        sc["delta"] = getattr(args, "scenario_delta", 0.1)
+        before = _load_json_arg(getattr(args, "scenario_before", None),
+                                "起点权重文件", expect="dict")
+        if before is not None:
+            sc["before"] = before
+    return {"event_study": es or None, "scenario": sc or None}
+
+
 def _seat(worker: Any, capability: str, action: str, payload: Dict[str, Any],
           timeout_s: int, label: str) -> Dict[str, Any]:
     """调一个工具席；**失败一律落成 degraded 结果，绝不返回空 dict 冒充成功**。
@@ -400,40 +446,13 @@ def main(argv=None) -> int:
             models[k.strip()] = v.strip()
 
     # 工具席入参：文件先读、读不动/形状不对当场退出（别把 debate 跑完才发现路径写错）
-    es_params: Dict[str, Any] = {}
-    prices = _load_json_arg(args.prices, "价格文件", expect="dict")
-    if prices is not None:
-        es_params["prices"] = prices
-    baskets = _load_json_arg(args.baskets, "篮子文件", expect="dict")
-    if baskets is not None:
-        es_params["baskets"] = baskets
-    if args.event_day:
-        es_params["event_day"] = args.event_day
-    if args.benchmark:
-        es_params["benchmark"] = args.benchmark
-    history = _load_json_arg(args.history_events, "历史事件文件", expect="list")
-    if history is not None:
-        es_params["history_events"] = history
-    factors = _load_json_arg(args.factors, "因子价格文件", expect="dict")
-    if factors is not None:
-        es_params["factors"] = factors
-    if args.decompose:
-        es_params["decompose"] = True
-
-    sc_params: Dict[str, Any] = {}
-    cases = _load_json_arg(args.scenarios, "情形文件", expect="list")
-    if cases is not None:
-        sc_params["scenarios"] = cases
-        sc_params["delta"] = args.scenario_delta
-        before = _load_json_arg(args.scenario_before, "起点权重文件", expect="dict")
-        if before is not None:
-            sc_params["before"] = before
+    seat = tool_seat_params(args)
 
     out = run(args.topic, args.news, args.news_file, args.evidence,
               args.rounds, models or None, args.keywords, args.search_mcp,
               args.search_via, args.search_action, args.news_cmd,
               args.market_cmd, today=args.today, same_day=not args.no_same_day,
-              event_study=es_params or None, scenario=sc_params or None)
+              event_study=seat["event_study"], scenario=seat["scenario"])
 
     p, s = out["panel"], out["stats"]
     print("=" * 60)

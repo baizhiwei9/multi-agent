@@ -104,7 +104,29 @@ def _slug(sentence: str, limit: int = 20) -> str:
     return (clean[:limit] or "topic")
 
 
-def main(argv=None) -> int:
+def _seat_note(raw: Any, kind: str) -> str:
+    """两个工具席的状态一句话：跳过 / 未产出 / 正常，别让读者以为跑了却没结果。
+
+    这里只写状态，不重算任何数 —— 具体数字由报告正文那一节负责（可复算原则）。
+    """
+    if not isinstance(raw, dict) or not raw:
+        return "未跑"
+    if raw.get("skipped"):
+        return f"跳过（{raw.get('reason') or '未给入参'}）"
+    if raw.get("degraded") or raw.get("ok") is False:
+        return f"未产出（{raw.get('reason') or '原因未给'}）"
+    if kind == "study":
+        return (f"{len(raw.get('baskets') or [])} 个篮子 × "
+                f"{len(raw.get('windows') or [])} 个窗口"
+                f"（事件日 {raw.get('event_day') or '—'}）")
+    comp = raw.get("compose") or {}
+    if comp.get("dominant"):
+        return f"主导读法 {comp.get('dominant')}（{comp.get('dominant_share')}）"
+    return "已产出（无主导读法）"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """run_topic 的参数表：`main()` 与测试共用，测试据此断言这些参数认得，不用真跑一局。"""
     ap = argparse.ArgumentParser(description="一句话跑一局侦探团，报告落到 out/")
     ap.add_argument("sentence", nargs="+", help="一句话议题，例：\"国常会后A股是否开始构筑底部\"")
     ap.add_argument("--keywords", default="", help="可选：手工关键词（逗号分隔），给了就不再自动切")
@@ -148,6 +170,32 @@ def main(argv=None) -> int:
                     help="不调 fetch_news（用 --evidence 或 --news）")
     ap.add_argument("--news", default="", help="直接给新闻正文")
     ap.add_argument("--out-dir", default=str(OUT_DIR), help="报告目录，默认 examples/detective_panel/out")
+    # 工具席入参：与 run_once 同名同义，组装口径共用 `tool_seat_params`
+    # （issue #106 待定 5：run_topic 与 run_once 同步，别各写一份）
+    ap.add_argument("--prices", default=None,
+                    help="价格 JSON：{symbol: [{date, close}, ...]}（缺它事件研究不跑）")
+    ap.add_argument("--baskets", default=None,
+                    help="篮子 JSON：{篮子名: [symbol...]} 或 {篮子名: {symbols, weights}}")
+    ap.add_argument("--event-day", default=None,
+                    help="事件日 YYYY-MM-DD；不许用今天顶替（那是事后看图，不是事件研究）")
+    ap.add_argument("--benchmark", default=None,
+                    help="基准 symbol；省略按篮子成分等权")
+    ap.add_argument("--history-events", default=None,
+                    help="历史同类事件日 JSON 数组（给了才算历史分位）")
+    ap.add_argument("--factors", default=None,
+                    help="因子价格 JSON（给了才能做残差分解）")
+    ap.add_argument("--decompose", action="store_true", help="对每个篮子做因子回归分解")
+    ap.add_argument("--scenarios", default=None,
+                    help="情形 JSON：[{id,label,prob,weights:{读法:权重}}]")
+    ap.add_argument("--scenario-delta", type=float, default=0.1,
+                    help="敏感性：情形概率 ±delta，默认 0.1")
+    ap.add_argument("--scenario-before", default=None,
+                    help="起点权重 JSON（给了就做「相对起点」对比）")
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     sentence = " ".join(args.sentence).strip()
@@ -165,7 +213,7 @@ def main(argv=None) -> int:
             news_cmd += f' --since "{args.since}"'
 
     sys.path.insert(0, str(ROOT))
-    from examples.detective_panel.run_once import run        # noqa: E402
+    from examples.detective_panel.run_once import run, tool_seat_params  # noqa: E402
 
     # 证据包：--evidence 打底，日历（--calendar / --calendar-cmd）并进去
     evidence_obj: Dict[str, Any] = {}
@@ -291,10 +339,17 @@ def main(argv=None) -> int:
     print(f"事件官：{events_note}")
     print(f"财报日历：{earnings_note}")
 
+    # 工具席入参：与 run_once 同一套组装口径 —— 文件读不动当场退出，
+    # 免得 debate 跑完、钱花了才发现 --prices 路径写错。
+    seat = tool_seat_params(args)
+    print(f"事件研究入参：{'齐（跑）' if seat['event_study'] else '未给（跳过，不猜）'}")
+    print(f"情景合成入参：{'齐（跑）' if seat['scenario'] else '未给（跳过）'}")
+
     result = run(sentence, news=args.news, evidence_path=ev_path,
                  rounds=args.rounds, keywords=keywords, news_cmd=news_cmd,
                  market_cmd=args.market_cmd, today=args.today,
-                 same_day=not args.no_same_day)
+                 same_day=not args.no_same_day,
+                 event_study=seat["event_study"], scenario=seat["scenario"])
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -316,6 +371,10 @@ def main(argv=None) -> int:
               f"     日历：{calendar_note}\n"
               f"     事件官：{events_note}\n"
               f"     财报日历：{earnings_note}\n"
+              # 两席状态进报告头：读者一眼能看出「跑了没、出没出数」，
+              # 不用翻正文找那一节
+              f"     事件研究：{_seat_note(result.get('event_study'), 'study')}\n"
+              f"     情景合成：{_seat_note(result.get('scenario'), 'scenario')}\n"
               f"     模型：{model_note}（三档：detective_fast / detective_deep / judge_pro）\n"
               f"     模拟：{'是（未配端点，结论不作数）' if result['simulated'] else '否'} -->\n\n")
     path.write_text(header + (result["markdown"] or "（未生成报告）"), encoding="utf-8")
@@ -326,6 +385,8 @@ def main(argv=None) -> int:
           f"{len(p.get('transcript') or [])} 条")
     print(f"裁决：{p.get('decision')}（{p.get('stopped_reason')}）"
           + ("  ⚠ 含模拟发言，不作数" if result["simulated"] else ""))
+    print(f"事件研究：{_seat_note(result.get('event_study'), 'study')}")
+    print(f"情景合成：{_seat_note(result.get('scenario'), 'scenario')}")
     print(f"token：输入 ≈{s['in']:,} / 输出 ≈{s['out']:,}")
     print(f"花费：空闲约 {result['cost_off']['total_yuan']:.4f} 元 / "
           f"高峰约 {result['cost_peak']['total_yuan']:.4f} 元（估算非账单）")
