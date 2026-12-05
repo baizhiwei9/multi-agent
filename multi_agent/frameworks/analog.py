@@ -122,11 +122,18 @@ def _category(item: Dict[str, Any]) -> str:
 def analyze(prices: Any, symbol: str, as_of: Optional[str] = None,
             window: int = 60, top_k: int = 8, min_corr: float = 0.80,
             forward_days: int = 10, min_gap: int = 0,
+            lookback_years: float = 2.0,
             events: Optional[Sequence[Dict[str, Any]]] = None,
             benchmark: Optional[Sequence[Tuple[date, float]]] = None,
             errors: Optional[List[str]] = None,
             missing: Optional[List[str]] = None) -> Dict[str, Any]:
-    """主入口：当前形态 → 历史相似段 → 之后走势 + 当时发生了什么。"""
+    """主入口：当前形态 → 历史相似段 → 之后走势 + 当时发生了什么。
+
+    ``lookback_years``（默认 2）是**历史样本要覆盖多久**：只在这个区间里找相似段。
+    一年太短——同一段行情在一年里可能只出现过一次，概率就没意义；且慢变量的一年
+    窗口容易把结论翻面。样本覆盖不足时**照算但如实标 ``history_ok=False``**，
+    不拿短样本冒充两年。
+    """
     errors = errors if errors is not None else []
     missing = missing if missing is not None else []
     base: Dict[str, Any] = {"name": "形态类比官", "path": "algo", "llm": False,
@@ -137,11 +144,28 @@ def analyze(prices: Any, symbol: str, as_of: Optional[str] = None,
                 "reason": f"没有 {symbol} 的价格序列（本角色不取数、不联网）"}
     day = _parse_day(as_of) or rows[-1][0]
     rows = [(d, c) for d, c in rows if d <= day]
+    n_before = len(rows)
+    if lookback_years and lookback_years > 0:
+        cutoff = day - timedelta(days=int(365 * lookback_years))
+        kept = [(d, c) for d, c in rows if d >= cutoff]
+        if kept:
+            rows = kept
+    span_years = round((rows[-1][0] - rows[0][0]).days / 365.0, 2) if rows else 0.0
+    history = {"lookback_years": float(lookback_years or 0),
+               "rows_before": n_before, "rows": len(rows),
+               "first": rows[0][0].isoformat() if rows else None,
+               "last": rows[-1][0].isoformat() if rows else None,
+               "years": span_years,
+               "history_ok": span_years >= float(lookback_years or 0) - 0.1}
+    if not history["history_ok"]:
+        missing.append(f"历史只覆盖 {span_years} 年（不足 {lookback_years} 年）："
+                       "相似段样本偏短，结论要按「历史不足」标，不能当两年用")
     need = window + forward_days
     if len(rows) < need + 2:
         return {**base, "ok": False, "status": "insufficient", "as_of": day.isoformat(),
-                "reason": f"{symbol} 只有 {len(rows)} 根，做形态匹配至少要 {need + 2} 根"
-                          f"（窗口 {window} + 前向 {forward_days} + 1）"}
+                "history": history,
+                "reason": f"{symbol} 可匹配区间只有 {len(rows)} 根，做形态匹配至少要 "
+                          f"{need + 2} 根（窗口 {window} + 前向 {forward_days} + 1）"}
     closes = [c for _, c in rows]
     cur_l = closes[-window:]
     cur_vec = _rets(cur_l)
@@ -223,13 +247,15 @@ def analyze(prices: Any, symbol: str, as_of: Optional[str] = None,
     return {**base, "ok": True, "status": "ok", "as_of": day.isoformat(),
             "window": window, "top_k": top_k, "min_corr": min_corr,
             "forward_days": forward_days, "min_gap": gap,
+            "lookback_years": float(lookback_years or 0), "history": history,
             "matches": matches,
             "event_stats": stats,
             "no_event_matches": n - len([m for m in matches if m["events"]]),
             "forward": forward,
             "meta": {"note": "形态=窗口内收益率 z-score；相似=Pearson 相关；"
                              "事件窗=(匹配结束日, +forward_days]；"
-                             "概率=类目命中匹配数/匹配数，n<5 不给"},
+                             "概率=类目命中匹配数/匹配数，n<5 不给；"
+                             "相似段只在最近 lookback_years 年里找"},
             "missing": missing, "errors": errors}
 
 
@@ -261,6 +287,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--min-corr", type=float, default=0.80)
     ap.add_argument("--forward-days", type=int, default=10)
     ap.add_argument("--min-gap", type=int, default=0)
+    ap.add_argument("--lookback-years", type=float, default=2.0,
+                    help="历史样本覆盖几年（默认 2）；相似段只在这个区间里找")
     ap.add_argument("--events", default=None, help="事件日历 JSON（含 events[]）")
     ap.add_argument("--benchmark", default=None,
                     help="对照组价格 JSON（同 --prices 结构）+ --benchmark-symbol")
@@ -279,9 +307,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:                        # noqa: BLE001
         print(f"输入读取失败：{type(exc).__name__}: {exc}")
         return 2
-    out = analyze(prices, args.symbol, args.as_of, args.window, args.top_k,
-                  args.min_corr, args.forward_days, args.min_gap,
-                  events, bench, errors, None)
+    out = analyze(prices, args.symbol, args.as_of,
+                  window=args.window, top_k=args.top_k, min_corr=args.min_corr,
+                  forward_days=args.forward_days, min_gap=args.min_gap,
+                  lookback_years=args.lookback_years,
+                  events=events, benchmark=bench, errors=errors)
     text = json.dumps(out, ensure_ascii=False, indent=2)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
