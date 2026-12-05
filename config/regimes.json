@@ -1,0 +1,119 @@
+{
+  "_doc": "机制定义表：状态官（regime）的唯一输入。一个机制 = 条件 + 对象 + 度量三段写死，才叫可统计对象。  kind=price_rule 用注入的日线自算（能跑）；kind=event_rule 用事件日历算（能跑）；kind=external 需要外部数值（信用利差、capex 指引等），当前无数据源，状态一律 unknown，靠 --regime-data 注入后才可判。  rule 字段全部机械可判：type/value/threshold 都能被程序执行，不含形容词。  改这张表就能加机制，不用改代码；新增机制先跑成 unknown/insufficient，判稳了再调阈值。",
+  "as_of_universe": {
+    "_doc": "机制作用的默认对象（篮子）。成分变动改这里，报告会标成分表版本。",
+    "ai_compute": {
+      "label": "AI 算力链（美股）",
+      "symbols": ["NVDA", "AMD", "TSM"],
+      "version": "v1"
+    },
+    "a_share_compute": {
+      "label": "A 股算力（ETF 代理）",
+      "symbols": [],
+      "version": "v0",
+      "note": "留空：ETF 代码待定，空篮子会输出 insufficient，不猜"
+    }
+  },
+  "regimes": [
+    {
+      "id": "momentum_break",
+      "label": "趋势破位",
+      "kind": "price_rule",
+      "universe": "ai_compute",
+      "rule": {
+        "type": "ma_position_below",
+        "ma": 60,
+        "extra": "ret20_below_zero"
+      },
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "收盘跌破 MA60 且 20 日收益为负：趋势与动量同时转弱",
+      "source": "rule:ma60_ret20"
+    },
+    {
+      "id": "valuation_crowding",
+      "label": "估值与拥挤度回落",
+      "kind": "price_rule",
+      "universe": "ai_compute",
+      "rule": {
+        "type": "drawdown_from_high",
+        "lookback": 120,
+        "threshold": -0.12
+      },
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "距 120 日高点回撤超 12%：高估值叠加拥挤仓位被挤压的价格表征",
+      "source": "rule:drawdown120"
+    },
+    {
+      "id": "breadth_narrow",
+      "label": "宽度收窄",
+      "kind": "price_rule",
+      "universe": "ai_compute",
+      "rule": {
+        "type": "breadth_below",
+        "window": 5,
+        "threshold": 0.34
+      },
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "篮子内近 5 日上涨家数占比 < 34%：只有少数标的撑指数",
+      "source": "rule:breadth5"
+    },
+    {
+      "id": "event_cluster",
+      "label": "节点事件密集",
+      "kind": "event_rule",
+      "universe": "ai_compute",
+      "rule": {
+        "type": "event_density",
+        "keywords": ["财报", "融资", "评级", "听证", "指引", "发债", "上市"],
+        "min_count": 2
+      },
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "同一周内命中 2 条以上节点型事件：未来两周叙事被重定价的概率上升",
+      "source": "calendar:density"
+    },
+    {
+      "id": "capex_delivery",
+      "label": "资本开支兑现",
+      "kind": "external",
+      "universe": "ai_compute",
+      "rule": {"type": "external_value", "key": "capex_delivery", "threshold": 0.0, "op": "lt"},
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "云厂商 capex 指引兑现度（实际 / 指引）；不足 1 表示开支纪律化或砍单",
+      "source": "external:capex_guidance",
+      "data_note": "需注入 {capex_delivery: 数值}；无数据时状态 unknown，不猜"
+    },
+    {
+      "id": "financing_stress",
+      "label": "融资挤压",
+      "kind": "external",
+      "universe": "ai_compute",
+      "rule": {"type": "external_value", "key": "hy_oas_chg_5d", "threshold": 0.0, "op": "gt"},
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "高收益信用利差 5 日走阔（bp）：外部融资成本上升，先压估值分母",
+      "source": "external:hy_oas",
+      "data_note": "需注入 {hy_oas_chg_5d: bp 数值}；无数据时 unknown"
+    },
+    {
+      "id": "free_cashflow_gap",
+      "label": "自由现金流缺口",
+      "kind": "external",
+      "universe": "ai_compute",
+      "rule": {"type": "external_value", "key": "fcf_gap_usd_bn", "threshold": 0.0, "op": "lt"},
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "资本开支超经营现金流形成的自由现金流缺口（十亿美元）：越大越依赖外部融资",
+      "source": "external:fcf",
+      "data_note": "需注入 {fcf_gap_usd_bn: 数值}；无数据时 unknown"
+    },
+    {
+      "id": "energy_constraint",
+      "label": "电力/基建约束",
+      "kind": "external",
+      "universe": "ai_compute",
+      "rule": {"type": "external_value", "key": "power_gap_gw", "threshold": 0.0, "op": "gt"},
+      "metric": {"window": 20, "benchmark": "equal_weight"},
+      "basis": "新增算力负荷与可用电力的缺口（GW）：物理承载成为扩张硬顶",
+      "source": "external:power",
+      "data_note": "需注入 {power_gap_gw: 数值}；无数据时 unknown"
+    }
+  ]
+}
