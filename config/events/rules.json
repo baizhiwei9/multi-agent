@@ -3,7 +3,13 @@
   "rules": [
     {
       "id": "msci_semiannual",
-      "when": {"month_in": [5, 11], "month_end_last_business_day": true},
+      "when": {
+        "month_in": [
+          5,
+          11
+        ],
+        "month_end_last_business_day": true
+      },
       "event": "MSCI 半年度指数审议实施（收盘后调仓）",
       "kind": "inferred",
       "basis": "MSCI 每年 4 次审议，5 月与 11 月为半年度（调整幅度大），均在月末收盘实施、次日生效",
@@ -11,7 +17,13 @@
     },
     {
       "id": "msci_quarterly",
-      "when": {"month_in": [2, 8], "month_end_last_business_day": true},
+      "when": {
+        "month_in": [
+          2,
+          8
+        ],
+        "month_end_last_business_day": true
+      },
       "event": "MSCI 季度指数审议实施（收盘后调仓）",
       "kind": "inferred",
       "basis": "MSCI 2 月与 8 月为季度审议（幅度小），月末收盘实施",
@@ -19,7 +31,9 @@
     },
     {
       "id": "month_end_rebalance",
-      "when": {"month_end_last_business_day": true},
+      "when": {
+        "month_end_last_business_day": true
+      },
       "event": "月末指数再平衡 / 被动资金调仓窗口",
       "kind": "inferred",
       "basis": "月末是各类指数（MSCI/富时/标普道琼斯）与组合再平衡的集中实施窗口，尾盘被动资金放量",
@@ -27,7 +41,10 @@
     },
     {
       "id": "quarter_end_settlement",
-      "when": {"quarter_end": true, "month_end_last_business_day": true},
+      "when": {
+        "quarter_end": true,
+        "month_end_last_business_day": true
+      },
       "event": "季末结算与衍生品到期",
       "kind": "inferred",
       "basis": "季末最后工作日通常伴随结算、考核与部分衍生品到期",
@@ -35,7 +52,12 @@
     },
     {
       "id": "us_monthly_option_expiry",
-      "when": {"nth_weekday_in_month": {"weekday": "fri", "n": 3}},
+      "when": {
+        "nth_weekday_in_month": {
+          "weekday": "fri",
+          "n": 3
+        }
+      },
       "event": "美股月度期权到期（第三个周五）",
       "kind": "inferred",
       "basis": "美股标准月度期权在每月第三个周五到期，尾盘常有对冲盘调整",
@@ -43,7 +65,9 @@
     },
     {
       "id": "cn_pmi_month_end",
-      "when": {"month_end_last_business_day": true},
+      "when": {
+        "month_end_last_business_day": true
+      },
       "event": "中国官方制造业PMI（预计月末公布，待核）",
       "kind": "inferred",
       "basis": "国家统计局通常在当月最后一天 09:30 公布制造业PMI；遇节假日提前",
@@ -51,11 +75,29 @@
     },
     {
       "id": "cn_etf_option_expiry",
-      "when": {"nth_weekday_in_month": {"weekday": "wed", "n": 4}},
+      "when": {
+        "nth_weekday_in_month": {
+          "weekday": "wed",
+          "n": 4
+        }
+      },
       "event": "A股ETF期权到期（第四个周三）",
       "kind": "inferred",
       "basis": "上交所/深交所 ETF 期权在每月第四个星期三到期",
       "verify": "查上交所/深交所期权到期日历"
+    },
+    {
+      "id": "fcc_open_meeting",
+      "when": {
+        "nth_weekday_in_month": {
+          "weekday": "thu",
+          "n": 4
+        }
+      },
+      "event": "FCC 开放委员会会议（推断窗口：第 4 个周四）",
+      "kind": "inferred",
+      "basis": "FCC 每月开一次公开会议、多在周四，但日期由 FCC 自行公布且不规则（2026 年 8/6、10/29、12/17 三个反例），本规则只提示「本月有会」的窗口，不是准确日期；准确日期见 examples/detective_panel/calendar_fcc_meetings.json",
+      "verify": "查 fcc.gov/events/open-commission-meetings 当月 Sunshine Notice 与实际议程"
     }
   ]
 }

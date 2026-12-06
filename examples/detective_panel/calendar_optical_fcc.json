@@ -1,0 +1,15 @@
+{
+  "_doc": "光模块 / FCC 事件日历（外部事实，只放已发生且有来源的日期；未来待定节点不放进日历，否则会被当成已发生的事实）",
+  "_asof": "2026-12-06",
+  "events": [
+    {"date": "2026-08-04", "event": "路透：白宫拟禁止进口中国新型光模块", "note": "fact｜路透首曝，FCC 以国家安全为由拟议"},
+    {"date": "2026-08-05", "event": "A股首个交易日：中际旭创 -7.0%、新易盛 -5.0%", "note": "fact｜Dow Jones / Morningstar 报道"},
+    {"date": "2026-09-11", "event": "FCC 最终规则未把中国光模块列入 Covered List", "note": "fact｜21世纪经济报道"},
+    {"date": "2026-09-24", "event": "参议院 S.5548 提出：禁止联邦采购 covered optical transceiver", "note": "fact｜govinfo 原文，点名 Innolight / Eoptolink，5 年过渡、豁免商业云"},
+    {"date": "2026-10-13", "event": "FCC 26-50 组件规则生效（含受限实体组件的设备可能拿不到授权）", "note": "fact｜四家中国厂商均不在清单，规则文本注明主要中国厂商未列入"},
+    {"date": "2026-11-06", "event": "FCC Covered List 更新，未含光模块", "note": "fact｜清单最近一次更新"},
+    {"date": "2026-11-16", "event": "路透：白宫仍决定推进中国光模块进口限制", "note": "fact｜微软/亚马逊/谷歌/Meta/CoreWeave/思科游说未果"},
+    {"date": "2026-12-02", "event": "War on the Rocks：FCC 准备分阶段限制中国光模块", "note": "fact｜政策分析，非规则文本"},
+    {"date": "2026-12-04", "event": "OpenAI 营收传闻引发 AI 硬件跳水，光模块三巨头 -8%~-12%", "note": "fact｜创业板指 -4.48%，与 FCC 无关"}
+  ]
+}

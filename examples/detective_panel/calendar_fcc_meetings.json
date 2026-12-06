@@ -1,0 +1,19 @@
+{
+  "_doc": "FCC 开放委员会会议官方日程（事实级）。来源 fcc.gov/news-events/events 与 fcc.gov/events/open-commission-meetings，抓取于 2026-12-06。FCC 逐月公布、日期不规则，故用日历而非规则推算。",
+  "_source": "https://www.fcc.gov/events/open-commission-meetings",
+  "_asof": "2026-12-06",
+  "events": [
+    {"date": "2026-12-17", "event": "FCC 12 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-01-28", "event": "FCC 1 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-02-25", "event": "FCC 2 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-03-25", "event": "FCC 3 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-04-22", "event": "FCC 4 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-05-20", "event": "FCC 5 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-06-17", "event": "FCC 6 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-07-15", "event": "FCC 7 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-08-04", "event": "FCC 8 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-09-23", "event": "FCC 9 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-10-28", "event": "FCC 10 月开放委员会会议", "note": "fact｜fcc.gov 官方日程"},
+    {"date": "2027-11-18", "event": "FCC 11 月开放委员会会议", "note": "fact｜fcc.gov 官方日程；12 月尚未公布"}
+  ]
+}
