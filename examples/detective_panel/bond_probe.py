@@ -29,9 +29,9 @@ def _datahub_root() -> Path:
 
 def fund_direction(window: int = 5) -> dict:
     """资金方向：DR007 的 5 日变动 + 20 日均值。取不到就抛，让上层写「未接入」。"""
-    from ak_data import edb
+    from data_hub.core.private_edb import get_series
 
-    df = edb.get_series("LIQ.CN.DR007")
+    df = get_series("LIQ.CN.DR007")
     df = df.dropna().sort_values("date")
     if len(df) < 2:
         raise ValueError("LIQ.CN.DR007 数据不足")
@@ -67,9 +67,9 @@ def probe(window: int = 250) -> dict:
     root = _datahub_root()
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    from ak_data import edb            # 延迟导入：探针失败不该拖垮整局
+    from data_hub.core.private_edb import get_series  # 延迟导入：探针失败不该拖垮整局
 
-    df = edb.get_series("RATE.SPREAD.CN.10Y2Y")
+    df = get_series("RATE.SPREAD.CN.10Y2Y")
     df = df.dropna().sort_values("date").tail(window)
     if df.empty:
         raise ValueError("RATE.SPREAD.CN.10Y2Y 无数据")
