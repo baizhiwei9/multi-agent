@@ -38,6 +38,7 @@ from examples.detective_panel import skill_bind, skill_exec   # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import judge as judge_mod                                   # noqa: E402
+import memory_hook                                          # noqa: E402
 
 CONFIG = REPO / "config" / "pick_panel.json"
 
@@ -284,6 +285,32 @@ def report(rows: list, pool_rows: list, gate_rows: list, asof: dict, today: str,
     return "\n".join(lines)
 
 
+def memory_section(mem: dict) -> str:
+    """决策记忆段落：只贴数字与状态，不复述判断（判断在上面的表里）。"""
+    lines = ["", "## 六、决策记忆", ""]
+    rec = mem.get("record") or {}
+    if rec:
+        lines.append("- 本批落盘 %d 条（跳过 %d 条，非「可买」不记）"
+                     % (rec.get("recorded_count", 0), rec.get("skipped_count", 0)))
+        for item in (rec.get("recorded") or [])[:5]:
+            lines.append("  - %s → 到期 %s（id=%s）" % (item.get("code"), item.get("due_date"),
+                                                     item.get("id")))
+    recall = mem.get("recall") or {}
+    if recall:
+        lines.append("")
+        lines.append("**历史判断**")
+        lines.append(memory_hook.brief(recall.get("items") or []))
+    settle = mem.get("settle") or {}
+    if settle:
+        lines.append("")
+        lines.append("- 结算：新增 %s 条，未到期 %s 条，缺价跳过 %s 条"
+                     % (settle.get("settled_count", 0), settle.get("not_due_count", 0),
+                        len(settle.get("skipped") or [])))
+        if not settle.get("ok", True):
+            lines.append("- 结算失败：%s" % settle.get("error"))
+    return "\n".join(lines)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="选股面板：只跑技能，不调 LLM")
     ap.add_argument("--config", default=str(CONFIG))
@@ -306,6 +333,13 @@ def main(argv=None) -> int:
                     help="对候选池跑一次财报摘要（AKShare），把基本面维度并入判定")
     ap.add_argument("--json", default="", help="完整结果落盘")
     ap.add_argument("--report", default="", help="Markdown 报告落盘")
+    ap.add_argument("--memory-db", default="", help="决策记忆库（启用后出名单即落盘）")
+    ap.add_argument("--memory-horizon", type=int, default=20, help="决策持有期（交易日）")
+    ap.add_argument("--run-id", default="", help="决策 run_id；缺省用 pick-<数据日>（同日幂等）")
+    ap.add_argument("--recall", type=int, default=0, metavar="N",
+                    help="开局先回看每只候选最近 N 条决策（需 --memory-db）")
+    ap.add_argument("--settle-json", default="",
+                    help="到期结算的价格文件（{prices:{code:{date:price}}}；需 --memory-db）")
     a = ap.parse_args(argv)
 
     cfg = load(Path(a.config))
@@ -355,7 +389,23 @@ def main(argv=None) -> int:
     gate_rows = gates(rows)
     stance = str((gate_rows[0] if gate_rows else {}).get("stance") or "")
     verdicts = judge_mod.judge_pool(pool_rows, {}, asof.get("baseline") or "", stance)
+
+    # 决策记忆：落盘口径在 memory_hook 里（只记「可买」，price_at 只取决策日收盘）
+    mem = {}
+    if a.memory_db:
+        baseline = asof.get("baseline") or ""
+        rid = a.run_id or "pick-%s" % (baseline or today or "today")
+        if a.recall:
+            mem["recall"] = memory_hook.recall_pool(pool_rows, a.memory_db, int(a.recall))
+        if a.settle_json:
+            mem["settle"] = memory_hook.settle_from_file(a.memory_db, a.settle_json, baseline)
+        mem["record"] = memory_hook.record_pool(
+            pool_rows, verdicts, db_path=a.memory_db, run_id=rid,
+            horizon_days=int(a.memory_horizon), as_of=baseline)
+
     text = report(rows, pool_rows, gate_rows, asof, today or "未给日期", verdicts)
+    if mem:
+        text += memory_section(mem)
 
     out = {"as_of_baseline": asof.get("baseline"),
            "as_of_mismatch": asof.get("mismatch") or [],
@@ -366,7 +416,8 @@ def main(argv=None) -> int:
                       "reason": (r.get("data") or {}).get("reason")
                       or (r["results"][0].get("reason") if r["results"] else ""),
                       "bind_chars": r["bind_chars"]} for r in rows],
-           "gates": gate_rows, "pool": pool_rows, "verdicts": verdicts}
+           "gates": gate_rows, "pool": pool_rows, "verdicts": verdicts,
+           "memory": mem}
     if a.json:
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     if a.report:
