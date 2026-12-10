@@ -122,7 +122,7 @@ def risk_gate(state: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Di
 def _edb_series(code: str, n: int = 900) -> List[Tuple[str, float]]:
     """DataHub EDB 单序列：用 `get_series`（`get_series_result` 在 2026-11 有
     `truth value of a DataFrame is ambiguous` 的 bug，别走那条）。"""
-    from data_hub import edb          # 延迟导入：框架不强依赖 DataHub
+    from ak_data import edb          # 延迟导入：框架不强依赖 DataHub
     df = edb.get_series(code)
     df = df.dropna().sort_values("date")
     rows = [(str(d)[:10], float(v)) for d, v in zip(df["date"], df["value"])]

@@ -10,7 +10,7 @@ DataHub 的官方全市场风控评分：每个交易日收盘后给出一个 0~
 
 ## 口径（别改）
 
-- 三层：情绪 / 估值 / 广度；总分、档位、仓位上限、红灯都由 `data_hub.risk` 算，**不许复算或改分**。
+- 三层：情绪 / 估值 / 广度；总分、档位、仓位上限、红灯都由 `data_hub.stocks.risk` 算，**不许复算或改分**。
 - 缺失因子**不计分**，按可评口径归一（`weight_scale` 会 > 1 或 < 1），缺失项原样列在 `missing`；
   **缺项不等于 0 分**，也不许替它补数。
 - 红灯命中（如全市场跌破 MA60 比例过高）→ 仓位上限压到 **20%**，且一票否决：原提案降级为观察。
@@ -47,11 +47,11 @@ stdout 必须是 JSON：
  "red_flag_hit": true, "red_flags": ["沪深300/中证500 等跌破 MA60 占比过高"],
  "missing": ["ivix", "below_book", "sw_up", "new_accounts"],
  "weight_scale": 1.1494, "text": "<文字版原文>",
- "meta": {"source": "data_hub.risk", "data_home": "..."}}
+ "meta": {"source": "data_hub.stocks.risk", "data_home": "..."}}
 ```
 
 - `ok: false` + `reason`：取不到数或评分跑不起来。**这时按「风控未执行」处理，仓位闸门不可用**。
-- `score` / `grade` / `position_cap` / `red_flag_hit` 直接来自官方接口，字段含义见 `data_hub/risk/__init__.py`。
+- `score` / `grade` / `position_cap` / `red_flag_hit` 直接来自官方接口，字段含义见 `data_hub/stocks/risk/__init__.py`。
 - `text` 是文字版原文；报告里引用关键句（总分、档位、仓位上限、红灯），不要改写数字。
 
 ## 硬规矩
@@ -74,7 +74,7 @@ stdout 必须是 JSON：
 
 ## 归口与产物
 
-- 实现归口：GitHub `datahub-multi-tier` 的 `data_hub/risk/`（`market_risk_score` / `market_risk_text`
+- 实现归口：GitHub `datahub-multi-tier` 的 `data_hub/stocks/risk/`（`market_risk_score` / `market_risk_text`
   是唯一对外入口）。改口径只改那里，面板与本技能不重算。
 - 本仓只放「怎么读、怎么读得对」：`examples/risk_panel/risk_score_probe.py` + 本文件 +
   `config/risk_panel.json` 的席位绑定。

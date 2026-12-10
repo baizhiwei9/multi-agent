@@ -80,14 +80,14 @@ def _fake_datahub(monkeypatch):
         calls["text"] = as_of
         return text
 
-    risk = types.ModuleType("data_hub.risk")
+    risk = types.ModuleType("data_hub.stocks.risk")
     risk.market_risk_score = f_score
     risk.market_risk_text = f_text
     core = types.ModuleType("data_hub.core")
     dbpath = types.ModuleType("data_hub.core.dbpath")
     dbpath.resolve_db_path = lambda: "/tmp/fake.db"
     monkeypatch.setitem(sys.modules, "data_hub", types.ModuleType("data_hub"))
-    monkeypatch.setitem(sys.modules, "data_hub.risk", risk)
+    monkeypatch.setitem(sys.modules, "data_hub.stocks.risk", risk)
     monkeypatch.setitem(sys.modules, "data_hub.core", core)
     monkeypatch.setitem(sys.modules, "data_hub.core.dbpath", dbpath)
     return calls, text
@@ -101,6 +101,6 @@ def test_probe_contract_and_stdout_is_clean_json(tmp_path, monkeypatch, capsys):
     assert out["ok"] is True
     assert out["as_of"] == "2026-11-27" and out["as_of_raw"] == "20261127"
     assert out["score"] == 57.0 and out["position_cap"] == 20
-    assert out["text"] == text and out["meta"]["source"] == "data_hub.risk"
+    assert out["text"] == text and out["meta"]["source"] == "data_hub.stocks.risk"
     assert calls == {"score": "2026-11-27", "text": "2026-11-27"}
     assert capsys.readouterr().out == ""
