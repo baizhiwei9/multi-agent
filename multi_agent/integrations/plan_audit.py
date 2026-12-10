@@ -651,11 +651,13 @@ def section(record: Dict[str, Any]) -> str:
     lines.append("")
 
     risk = s.get("overridden") or []
+    # 3.12 以前 f-string 表达式不能跨行，先拼好再插值
+    residual = ("、".join(risk) + " 在被反对的情况下强行派单，争议点未解决，"
+                "相关结论置信度不得高于审计原值") if risk else "无"
     lines += ["### 重规划与残余风险", "",
               f"- 重规划轮次：{record.get('round')} / {MAX_REPLAN_ROUNDS}"
               + ("，**已升级**" if record.get("escalated") else ""),
-              f"- 残余风险：{('、'.join(risk) + ' 在被反对的情况下强行派单，争议点未解决，'
-                             '相关结论置信度不得高于审计原值') if risk else '无'}",
+              f"- 残余风险：{residual}",
               f"- 台账条目：{record.get('ledger_entries')}（append-only，带哈希链）",
               ""]
     return "\n".join(lines)
