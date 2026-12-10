@@ -11,7 +11,8 @@ from examples.detective_panel import bond_probe
 
 def _missing_dep(exc: Exception) -> bool:
     text = str(exc)
-    return "data_hub" in text or "ModuleNotFoundError" in text
+    return ("data_hub" in text or "ak_data" in text
+            or "ModuleNotFoundError" in text or "No module named" in text)
 
 
 def test_decide_needs_fund_direction_for_signal():

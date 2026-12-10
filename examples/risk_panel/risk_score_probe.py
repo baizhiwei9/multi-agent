@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """全市场风险偏好评分探针：把 DataHub 的「数字 + 文字版」原样交给风控席。
 
-数据只来自 DataHub 官方两个入口（`data_hub/risk`）：
+数据只来自 DataHub 官方两个入口（`data_hub/stocks/risk`）：
 
     market_risk_score()   → 积分（总分/档位/仓位上限/红灯/三层/逐因子）
     market_risk_text()    → 文字版（给 AI 直接读，逐字保留）
@@ -15,7 +15,7 @@
      "score": 57.0, "grade": "高风险", "position_cap": 20, "stance": "...",
      "red_flag_hit": true, "red_flags": [...], "missing": [...],
      "weight_scale": 1.1494, "text": "<文字版原文>",
-     "meta": {"source": "data_hub.risk", "data_home": "..."}}
+     "meta": {"source": "data_hub.stocks.risk", "data_home": "..."}}
 
 取不到 / 口径跑不起来 → `{"ok": false, "reason": ...}`，退出码 1，让上层 degraded，
 绝不返回一个“看着正常”的分数。
@@ -65,7 +65,7 @@ def probe(as_of: str = "", datahub_path: str = "") -> dict:
     # data_hub 的采集器有的直接 print（不走 logging）。stdout 是技能契约，必须只留 JSON：
     # 把取数期间所有杂音导到 stderr，失败原因仍在 reason / 日志里可见。
     with contextlib.redirect_stdout(sys.stderr):
-        from data_hub.risk import market_risk_score, market_risk_text   # 延迟导入
+        from data_hub.stocks.risk import market_risk_score, market_risk_text   # 延迟导入
         score = market_risk_score(as_of=day)
         text = market_risk_text(as_of=day)
         # 自证：隔离 HOME 后最容易在这里悄悄换库；路径变了要能一眼看见
@@ -90,7 +90,7 @@ def probe(as_of: str = "", datahub_path: str = "") -> dict:
         "layers": score.get("layers") or {},
         "coverage": score.get("coverage") or {},
         "text": text,
-        "meta": {"source": "data_hub.risk", "data_home": data_home},
+        "meta": {"source": "data_hub.stocks.risk", "data_home": data_home},
     }
 
 

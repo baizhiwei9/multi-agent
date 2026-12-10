@@ -181,17 +181,17 @@ def test_market_risk_fetches_official_interfaces(tmp_path, monkeypatch):
         calls["text"] = as_of
         return "总分 57.0 / 100　档位：高风险　全市场总仓位上限 20%"
 
-    fake = types.ModuleType("data_hub.risk")
+    fake = types.ModuleType("data_hub.stocks.risk")
     fake.market_risk_score = score
     fake.market_risk_text = text
     monkeypatch.setitem(sys.modules, "data_hub", types.ModuleType("data_hub"))
-    monkeypatch.setitem(sys.modules, "data_hub.risk", fake)
+    monkeypatch.setitem(sys.modules, "data_hub.stocks.risk", fake)
     before = list(sys.path)
     try:
         out = D.market_risk({"datahub_path": str(tmp_path), "as_of": "2026-11-27"})
     finally:
         sys.path[:] = before
-    assert out["ok"] and out["source"] == "data_hub.risk"
+    assert out["ok"] and out["source"] == "data_hub.stocks.risk"
     assert out["score"] == 57.0 and out["red_flag_hit"] is True
     assert out["text"].startswith("总分 57.0")
     assert calls == {"score": "2026-11-27", "text": "2026-11-27"}

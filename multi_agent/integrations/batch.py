@@ -17,7 +17,7 @@
 --------
 | 动作 | 内部调用 | 参数 |
 |---|---|---|
-| ``data.collect`` | DataHub ``data_hub.edb.collect.refresh``（组间并发、组内串行）；导入不到退回 CLI ``python -m data_hub.edb collect --codes ... --json`` | ``{"codes": [...]}`` |
+| ``data.collect`` | DataHub ``ak_data.edb.collect.refresh``（组间并发、组内串行）；导入不到退回 CLI ``python -m ak_data.edb collect --codes ... --json`` | ``{"codes": [...]}`` |
 | ``search.batch`` | 检索批量协议：stdin 收 ``{"mode":"batch","queries":[...]}``，stdout 回 ``{"hits":[...]}``；命令由 ``cmd`` 或 ``SEARCH_BATCH_CMD`` 给 | ``{"queries": [...]}`` |
 
 用法（三行挂上）
@@ -148,12 +148,12 @@ def _datahub_root() -> Optional[Path]:
 
 
 def _import_refresh():
-    """导入 ``data_hub.edb.collect.refresh``；导入不到返回 ``None``（走 CLI）。"""
+    """导入 ``ak_data.edb.collect.refresh``；导入不到返回 ``None``（走 CLI）。"""
     root = _datahub_root()
     if root and str(root) not in sys.path:
         sys.path.insert(0, str(root))
     try:
-        from data_hub.edb.collect import refresh  # type: ignore
+        from ak_data.edb.collect import refresh  # type: ignore
         return refresh
     except Exception:  # noqa: BLE001 — 数据包不在本机就退回 CLI
         return None
@@ -202,7 +202,7 @@ def _collect_via_cli(codes: List[str], concurrency: int, timeout: Optional[float
                 "failed": {c: f"找不到 DataHub：请设置 {DATAHUB_ROOT_ENV}" for c in codes},
                 "skipped": {}, "elapsed_s": 0.0, "groups": {}, "complete": True,
                 "error": f"找不到 DataHub：请设置 {DATAHUB_ROOT_ENV} 或安装 data_hub"}
-    cmd = [sys.executable, "-m", "data_hub.edb", "collect",
+    cmd = [sys.executable, "-m", "ak_data.edb", "collect",
            "--codes", ",".join(codes), "--json",
            "--concurrency", str(concurrency), "--retries", str(retries)]
     if timeout:

@@ -130,7 +130,7 @@ def test_register_stock_only_adds_capability():
 
 def test_data_action_result_flat_shape_is_accepted():
     """data/market_risk 的结果是平铺字段（score/text 在顶层），风控官要直接吃得下。"""
-    result = {"ok": True, "source": "data_hub.risk", "as_of": "2026-11-27",
+    result = {"ok": True, "source": "data_hub.stocks.risk", "as_of": "2026-11-27",
               "score": 49.1, "grade": "高风险", "position_cap": 20,
               "red_flag_hit": True, "red_flags": [], "missing": [], "text": TEXT}
     out = run_stock_action("brief", {"data": result, "asset_class": "equity"})
@@ -155,7 +155,7 @@ def test_missing_payload_self_fetches_official_action(monkeypatch):
 
     def fake(params):
         called.update(params)
-        return {"ok": True, "source": "data_hub.risk", "as_of": "2026-11-27",
+        return {"ok": True, "source": "data_hub.stocks.risk", "as_of": "2026-11-27",
                 "score": 49.1, "grade": "高风险", "position_cap": 20,
                 "red_flag_hit": False, "missing": [], "text": TEXT}
 
