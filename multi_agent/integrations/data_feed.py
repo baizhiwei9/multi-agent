@@ -359,7 +359,7 @@ def moneyflow(params: Dict[str, Any]) -> Dict[str, Any]:
 
 # ───────────────────────────────────────────── 全市场风险偏好
 def market_risk(params: Dict[str, Any]) -> Dict[str, Any]:
-    """全市场风险偏好评分（DataHub `data_hub.risk` 官方口径）。
+    """全市场风险偏好评分（DataHub `data_hub.stocks.risk` 官方口径）。
 
     两个官方入口一次取齐：
 
@@ -367,7 +367,7 @@ def market_risk(params: Dict[str, Any]) -> Dict[str, Any]:
     · `market_risk_text()`  → 文字版（给 AI 直接读，逐字保留）
 
     调用方若已拿到文字版或结构化评分（例如上层注入、技能已取过），原样透传，
-    **不重复抓数**；只有两者都缺时才从 DataHub 现算。路径未配置/不存在时明确失败，
+    **不重复抓数**；只有两者都缺时才从 DataHub + AKData 现算。路径未配置/不存在时明确失败，
     不返回“没数据”冒充“低风险”。
     """
     p = params or {}
@@ -395,22 +395,22 @@ def market_risk(params: Dict[str, Any]) -> Dict[str, Any]:
 
     hub = _hub_path(p)
     if not hub:
-        return {"ok": False, "source": "data_hub.risk",
-                "error": "未配置 DataHub 路径（DATAHUB_PATH 或 datahub_path）；market_risk 需要 data_hub.risk"}
+        return {"ok": False, "source": "data_hub.stocks.risk",
+                "error": "未配置 DataHub 路径（DATAHUB_PATH 或 datahub_path）；market_risk 需要 data_hub.stocks.risk"}
     if not Path(hub).exists():
-        return {"ok": False, "source": "data_hub.risk", "error": f"DataHub 路径不存在：{hub}"}
+        return {"ok": False, "source": "data_hub.stocks.risk", "error": f"DataHub 路径不存在：{hub}"}
     if hub not in sys.path:
         sys.path.insert(0, hub)
     as_of = str(p.get("as_of") or "").strip() or None
     overrides = p.get("overrides") if isinstance(p.get("overrides"), dict) else None
     try:
-        from data_hub.risk import market_risk_score, market_risk_text
+        from data_hub.stocks.risk import market_risk_score, market_risk_text
         score = market_risk_score(as_of=as_of, overrides=overrides)
         text = market_risk_text(as_of=as_of, overrides=overrides)
     except Exception as exc:  # noqa: BLE001 —— 取数失败必须显式上报，不能降级成“无风险”
-        return {"ok": False, "source": "data_hub.risk",
+        return {"ok": False, "source": "data_hub.stocks.risk",
                 "error": f"{type(exc).__name__}: {exc}"}
-    out = {"ok": True, "source": "data_hub.risk", "text": text}
+    out = {"ok": True, "source": "data_hub.stocks.risk", "text": text}
     out.update(score)
     return out
 

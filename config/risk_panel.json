@@ -1,5 +1,5 @@
 {
-  "_doc": "风控评分面板：股票专用风控官（stock_risk_manager）绑「全市场风险偏好评分」技能。要点：①技能只暴露 DataHub 官方两个入口 market_risk_score（数字）+ market_risk_text（文字版），本仓不重算口径；②exec.cmd 固定，模型不能改；{date} 是本次运行日，评分引擎会归一到最近交易日并在结果 as_of 里回报；③子进程 HOME 被隔离，data_hub 的库路径靠 skill_exec 显式传入的 DATAHUB_HOME，探针另会从本仓向上找并排的 datahub-multi-tier（或用 --datahub-path / DATAHUB_PATH）；④找不到 datahub 时该席 degraded 并说明缺件，绝不返回一个“看着正常”的分数。",
+  "_doc": "风控评分面板：股票专用风控官（stock_risk_manager）绑「全市场风险偏好评分」技能。要点：①技能只暴露 DataHub + AKData 双数据源的官方两个入口 market_risk_score（数字）+ market_risk_text（文字版），本仓不重算口径；②exec.cmd 固定，模型不能改；{date} 是本次运行日，评分引擎会归一到最近交易日并在结果 as_of 里回报；③子进程 HOME 被隔离，data_hub 的库路径靠 skill_exec 显式传入的 DATAHUB_HOME，探针另会从本仓向上找并排的 datahub-multi-tier（或用 --datahub-path / DATAHUB_PATH）；④找不到 datahub 时该席 degraded 并说明缺件，绝不返回一个“看着正常”的分数。",
   "symbols": {
     "hs300": "000300.SH"
   },
