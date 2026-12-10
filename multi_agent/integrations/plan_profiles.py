@@ -184,6 +184,50 @@ class SpecPlanProfile(PlanProfile):
         return []
 
 
+class IndustryPlanProfile(PlanProfile):
+    """行业盘面/轮动：排名必须覆盖全集、强弱互斥、涨跌幅自洽、当日数据。
+
+    行业类任务最容易出的错不是「结论错」，而是「少采一半行业」「同一行业既强又弱」
+    「拿昨天的数当今天」——这三样都能机器判，不必等报告写完再靠人看。
+    """
+
+    name = "industry"
+    description = "行业盘面/轮动：全集完整、强弱名单互斥、涨跌幅自洽、数据为当日"
+    non_overridable_codes = PlanProfile.non_overridable_codes | {"rank_incomplete"}
+
+    def default_criteria(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
+        # 判据要按任务角色分派：取数步骤没有 top/bottom，拿排名判据去验它只会得到「判不了」
+        outputs = [str(x) for x in (item.get("outputs") or [])]
+        action = str(item.get("action") or "")
+        if "markdown" in outputs or action in ("build", "report"):
+            return [criterion("assert", "报告带 source/as_of/degraded，引用可回查",
+                              check="provenance_fields")]
+        if {"top", "bottom"} & set(outputs) or action in ("rank", "select"):
+            return [
+                criterion("assert", "行业全集完整（默认不少于 30 个），名称与涨跌幅都不缺",
+                          check="rank_complete", min=30),
+                criterion("assert", "强/弱名单互斥且各自不重复", check="rank_disjoint"),
+                criterion("assert", "涨跌幅自洽：幅度合理、强弱单调、两单不交叉",
+                          check="pct_sanity"),
+                criterion("assert", "数据为当日（as_of 在 1 天内）",
+                          check="freshness_window", window_days=1),
+            ]
+        return [
+            criterion("assert", "行业全集完整（默认不少于 30 个），名称与涨跌幅都不缺",
+                      check="rank_complete", min=30),
+            criterion("assert", "数据为当日（as_of 在 1 天内）",
+                      check="freshness_window", window_days=1),
+        ]
+
+    def conditions(self, item: Dict[str, Any]) -> List[str]:
+        return ["注明行业口径（新浪行业 / 申万一级 / 东财板块），不同口径的排名不可混用"]
+
+    def check_item(self, item: Dict[str, Any]) -> List[Finding]:
+        if not str(item.get("as_of") or ""):
+            return []          # 由 freshness_window 判不了，这里不重复报
+        return []
+
+
 PROFILES: Dict[str, PlanProfile] = {}
 
 
@@ -194,7 +238,8 @@ def register(profile: PlanProfile, replace: bool = True) -> None:
 
 
 for _p in (PlanProfile(), ChainScopePlanProfile(), BalanceSheetPlanProfile(),
-           DebatePlanProfile(), PickPlanProfile(), SpecPlanProfile()):
+           DebatePlanProfile(), PickPlanProfile(), SpecPlanProfile(),
+           IndustryPlanProfile()):
     register(_p)
 
 

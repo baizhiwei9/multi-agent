@@ -313,7 +313,10 @@ def check_freshness_window(artifact: Dict[str, Any], crit: Dict[str, Any],
 
 #: 事实段里不该出现的推断口吻（命中即判「把推断写成事实」）
 _INFERENCE_WORDS = ("预计", "有望", "或将", "可能", "推测", "判断为", "我们认为", "should",
-                    "likely", "expected to")
+                    "likely", "expected to",
+                    # 真实新闻里最常见的「把解读写成事实」：媒体/机构观点必须进 inference 段
+                    "解读为", "解读称", "分析认为", "机构认为", "券商认为", "市场认为",
+                    "有望迎来", "值得期待")
 
 
 def check_fact_inference_split(artifact: Dict[str, Any], crit: Dict[str, Any],
@@ -335,15 +338,156 @@ def check_fact_inference_split(artifact: Dict[str, Any], crit: Dict[str, Any],
                         {"reason": "既没有 claims.type 标注，也没有 facts/inference 两段，"
                                    "无法判定事实与推断是否分开"})
     hits: List[str] = []
-    rows = facts.values() if isinstance(facts, dict) else facts
+    rows = list(facts.values()) if isinstance(facts, dict) else list(facts)
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-        for key, value in row.items():
-            if isinstance(value, str) and any(w in value for w in _INFERENCE_WORDS):
-                hits.append(f"{key}: {value[:40]}")
+        for text in _fact_texts(row):
+            if any(w in text for w in _INFERENCE_WORDS):
+                hits.append(f"text: {text[:40]}")
     return _verdict("FAIL" if hits else "PASS",
                     {"structure": "facts/inference", "inference_phrasing_in_facts": hits[:5]})
+
+
+def _event_days(value: Any) -> set:
+    """从一个日期串/文本里抽出所有「月-日」：既认 2026-12-07 / 2026/12/07 / 2026年12月7日，
+    也认裸的 12月7日。真实任务里 event_date 常写成 ISO，只认中文写法会白判一次。
+    """
+    import re
+
+    days: set = set()
+    for text in _as_texts(value):
+        for m in re.finditer(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?", text):
+            days.add((int(m.group(2)), int(m.group(3))))
+        for m in re.finditer(r"(\d{1,2})月(\d{1,2})日", text):
+            days.add((int(m.group(1)), int(m.group(2))))
+    return days
+
+
+def check_event_date_consistency(artifact: Dict[str, Any], crit: Dict[str, Any],
+                                 item: Dict[str, Any]) -> Dict[str, Any]:
+    """事件日期一致：事实行里写的日期必须就是 event_date 那一天。
+
+    这条专抓「把前天开的会说成昨天」：会议日期由事实自报，不对就 FAIL；
+    没给 event_date 就等于没承诺，判不了。
+    """
+    event = artifact.get("event_date")
+    allowed = _event_days(event)
+    for extra in _as_list_values(crit.get("allow")):
+        allowed |= _event_days(extra)
+    if not allowed:
+        return _verdict("UNJUDGEABLE", {"reason": f"没有可解析的 event_date：{event!r}"})
+    facts = artifact.get("facts")
+    if facts is None:
+        return _verdict("UNJUDGEABLE", {"reason": "产物没有 facts，日期无从比对"})
+    rows = list(facts.values()) if isinstance(facts, dict) else list(facts)
+    seen, wrong = set(), []
+    for row in rows:
+        for text in _fact_texts(row):
+            for day in _event_days(text):
+                seen.add(day)
+                if day not in allowed:
+                    wrong.append(f"{day[0]}月{day[1]}日（依据写的是 {event}）")
+    return _verdict("FAIL" if wrong else "PASS",
+                    {"event_date": event, "allowed": sorted(allowed),
+                     "dates_in_facts": sorted(seen), "mismatched": wrong[:5]})
+
+
+def _as_texts(obj: Any) -> List[str]:
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        return [v for v in obj.values() if isinstance(v, str)]
+    if isinstance(obj, (list, tuple)):
+        return [v for v in obj if isinstance(v, str)]
+    return []
+
+
+#: 事实行里算「正文」的字段：**排除元数据键**，而不是只认几个固定键。
+#: 排除法两头都对：业务键（展望/描述/结论）里的推断词照样抓，
+#: url/query 里的 2026-12/09 与观点词不会被当成事实表述。
+_META_TEXT_KEYS = {"url", "query", "source", "link", "href", "id", "basis", "cite",
+                   "citation", "ref", "date", "as_of", "event_date", "ts", "captured_at",
+                   "interface", "degraded", "note"}
+
+
+def _fact_texts(row: Any) -> List[str]:
+    if isinstance(row, str):
+        return [row]
+    if isinstance(row, dict):
+        return [v for k, v in row.items()
+                if k not in _META_TEXT_KEYS and isinstance(v, str)]
+    return []
+
+
+def _as_list_values(obj: Any) -> List[Any]:
+    if obj is None:
+        return []
+    return list(obj) if isinstance(obj, (list, tuple)) else [obj]
+
+
+def check_rank_complete(artifact: Dict[str, Any], crit: Dict[str, Any],
+                        item: Dict[str, Any]) -> Dict[str, Any]:
+    """行业全集完整性：条数够、名称与涨跌幅都不缺。少采一半的排名不能叫盘面。"""
+    rows = artifact.get("items")
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return _verdict("UNJUDGEABLE", {"reason": "产物没有 items 排名"})
+    need = crit.get("min") if isinstance(crit.get("min"), (int, float)) else 30
+    bad = [r.get("name") for r in rows
+           if not isinstance(r, dict) or not r.get("name") or not isinstance(r.get("pct"), (int, float))]
+    evidence = {"rows": len(rows), "min": need, "incomplete": bad[:5]}
+    if len(rows) < need:
+        return _verdict("FAIL", {**evidence, "reason": f"行业条数不足（{len(rows)}<{need}）"})
+    return _verdict("FAIL" if bad else "PASS", evidence)
+
+
+def check_rank_disjoint(artifact: Dict[str, Any], crit: Dict[str, Any],
+                        item: Dict[str, Any]) -> Dict[str, Any]:
+    """强/弱名单必须互斥且各自不重复：同一行业同时进 Top 和 Bottom 就是算错了。"""
+    top = artifact.get("top")
+    bottom = artifact.get("bottom")
+    if not isinstance(top, (list, tuple)) or not isinstance(bottom, (list, tuple)):
+        return _verdict("UNJUDGEABLE", {"reason": "产物没有 top/bottom 名单"})
+    top_names = [str(r.get("name") if isinstance(r, dict) else r) for r in top]
+    bottom_names = [str(r.get("name") if isinstance(r, dict) else r) for r in bottom]
+    overlap = sorted(set(top_names) & set(bottom_names))
+    dup_top = sorted({n for n in top_names if top_names.count(n) > 1})
+    dup_bottom = sorted({n for n in bottom_names if bottom_names.count(n) > 1})
+    bad = overlap or dup_top or dup_bottom
+    return _verdict("FAIL" if bad else "PASS",
+                    {"overlap": overlap, "dup_top": dup_top, "dup_bottom": dup_bottom,
+                     "top": len(top_names), "bottom": len(bottom_names)})
+
+
+def check_pct_sanity(artifact: Dict[str, Any], crit: Dict[str, Any],
+                     item: Dict[str, Any]) -> Dict[str, Any]:
+    """涨跌幅自洽：幅度在合理区间、强名单降序、弱名单升序、两单不交叉。"""
+    rows = artifact.get("items")
+    top = artifact.get("top")
+    bottom = artifact.get("bottom")
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return _verdict("UNJUDGEABLE", {"reason": "产物没有 items"})
+    limit = crit.get("limit") if isinstance(crit.get("limit"), (int, float)) else 20.0
+    out_of_range = [r.get("name") for r in rows
+                    if isinstance(r, dict) and isinstance(r.get("pct"), (int, float))
+                    and abs(r["pct"]) > limit]
+    problems = []
+    if out_of_range:
+        problems.append(f"涨跌幅超范围：{out_of_range[:5]}")
+    if isinstance(top, list) and top and all(isinstance(r, dict) for r in top):
+        pcts = [r["pct"] for r in top]
+        if pcts != sorted(pcts, reverse=True):
+            problems.append("强名单未按涨跌幅降序")
+    if isinstance(bottom, list) and bottom and all(isinstance(r, dict) for r in bottom):
+        pcts = [r["pct"] for r in bottom]
+        if pcts != sorted(pcts):
+            problems.append("弱名单未按涨跌幅升序")
+    if isinstance(top, list) and isinstance(bottom, list) and top and bottom \
+            and all(isinstance(r, dict) for r in top + bottom):
+        if min(r["pct"] for r in top) < max(r["pct"] for r in bottom):
+            problems.append("强弱名单交叉（Top 的涨幅低于 Bottom）")
+    return _verdict("FAIL" if problems else "PASS",
+                    {"limit": limit, "problems": problems,
+                     "items": len(rows), "range": [min(r["pct"] for r in rows if isinstance(r.get("pct"), (int, float))),
+                                                   max(r["pct"] for r in rows if isinstance(r.get("pct"), (int, float)))]})
 
 
 #: 来源等级：政府/国际组织 > 权威媒体/机构 > 其他
@@ -352,7 +496,12 @@ _TIER1_DOMAINS = ("gov.cn", "sec.gov", "federalreserve.gov", "imf.org", "worldba
                   "ndrc.gov", "customs.gov", "eia.gov", "usda.gov", "who.int")
 _TIER2_DOMAINS = ("reuters.com", "bloomberg.com", "ft.com", "wsj.com", "xinhuanet.com",
                   "news.cn", "people.com.cn", "chinanews.com.cn", "cs.com.cn",
-                  "yicai.com", "caixin.com", "cls.cn", "stcn.com")
+                  "yicai.com", "caixin.com", "cls.cn", "stcn.com",
+                  # 央媒/官方新闻站与主流财经媒体：真实任务里最先用到，缺了会把权威来源判成低等级
+                  "cnr.cn", "gmw.cn", "cctv.com", "china.com.cn", "ce.cn",
+                  "chinadaily.com.cn", "thepaper.cn", "21jingji.com", "eeo.com.cn",
+                  "nbd.com.cn", "sina.com.cn", "eastmoney.com", "hexun.com",
+                  "10jqka.com.cn", "xueqiu.com")
 
 
 def _domain_tier(url: str) -> int:
@@ -392,6 +541,11 @@ CHECKS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], Dic
     "freshness_window": check_freshness_window,
     "fact_inference_split": check_fact_inference_split,
     "citation_tier": check_citation_tier,
+    "event_date_consistency": check_event_date_consistency,
+    # 行业/板块排名类：全集完整、强弱互斥、涨跌幅自洽
+    "rank_complete": check_rank_complete,
+    "rank_disjoint": check_rank_disjoint,
+    "pct_sanity": check_pct_sanity,
 }
 
 
