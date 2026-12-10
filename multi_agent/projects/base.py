@@ -69,6 +69,10 @@ class Project:
     pipeline: Optional[Dict[str, Any]] = None
     # 审计官用哪套 profile；None 表示不审计
     audit_project: Optional[str] = None
+    # 派单前的规划草图裁决用哪套口径（integrations/plan_profiles.py）。
+    # None = 不声明，落到 default 兜底：DAG 闭合 + 每个子任务至少一条可机器判定的判据。
+    # 也就是说**不接的技能也自动有「派单前必审」**，声明了才换成项目专属口径。
+    plan_audit: Optional[str] = None
     # 流水线默认参数（可被调用方覆盖）
     # 注意：Project 不是 dataclass，这里不能写 field(default_factory=dict)，
     # 否则类属性会是一个 Field 对象，describe() 一读就 TypeError（角色项目尤其容易踩）。
@@ -195,6 +199,14 @@ class Project:
         return None
 
     # ---------------- 自检 ----------------
+    def _plan_audit_profile(self) -> str:
+        """实际生效的草图裁决口径：没声明或名字没注册都落 default，并如实暴露。"""
+        try:
+            from ..integrations.plan_profiles import resolved_name
+            return resolved_name(self.plan_audit)
+        except Exception:  # noqa: BLE001 - 诊断输出不该被坏配置打断
+            return "default"
+
     def describe(self) -> Dict[str, Any]:
         news = self.news()
         rep = self.reporter()
@@ -221,6 +233,8 @@ class Project:
                           + list(getattr(self, "extra_pipelines", ()) or ())
                           if p and p.get("name")],
             "audit_project": self.audit_project,
+            "plan_audit": self.plan_audit,
+            "plan_audit_profile": self._plan_audit_profile(),
             "news": getattr(news, "name", None),
             "reporter": getattr(rep, "name", None),
             "implemented": sorted(self.handlers().keys()),
