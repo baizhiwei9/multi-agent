@@ -171,3 +171,37 @@ def test_policy_meeting_profile_gate_and_accept():
     acc = plan_accept.accept(rec, {"P1": _policy_art()})
     assert acc["delivery_status"] == "PASS_WITH_RISK"
     assert acc["summary"]["unjudgeable"] == ["P1"]
+
+
+def test_full_text_domain_uses_host_suffix():
+    """官方源判定必须按 host 后缀：子域放行，lookalike 域与转载站拦下。
+
+    真实取数里通稿落在 news.cn 的分社子域（如 gs.news.cn），子串判定会把
+    `fakegov.cn.evil.com` 也当官方；这里把两头都钉住。
+    """
+    # 走真实链路生成契约（判据要带 kind/machine_judgable，手搓判据会被判「不可机器判定」）
+    rec = plan_audit.gate({"items": [{"task_id": "P1", "capability": "news_extract",
+                                      "action": "extract", "outputs": ["facts", "inference"]}]},
+                          profile="policy_meeting")
+
+    def verdict(url):
+        art = {**_policy_art(), "full_text_url": url,
+               "citations": [{"url": url, "query": "q"},
+                             {"url": "https://www.gov.cn/", "query": "gov"}]}
+        res = plan_accept.accept(rec, {"P1": art})
+        hit = [c for c in res["items"][0]["criteria"] if c.get("check") == "full_text_required"]
+        return hit[0]["status"]
+
+    # 真实抓到的通稿地址（新华社甘肃分社频道页，全文可访问）
+    assert verdict("http://gs.news.cn/zuzhibu/20261208/cc237af753514104b43eefbb3734f586/c.html") == "PASS"
+    assert verdict("https://www.gov.cn/yaowen/liebiao/202612/content_7001.htm") == "PASS"
+    assert verdict("https://fakegov.cn.evil.com/a.html") == "FAIL"
+    assert verdict("https://news.cn.evil.io/a.html") == "FAIL"
+    assert verdict("https://baijiahao.baidu.com/s?id=1") == "FAIL"
+    assert verdict("") == "UNJUDGEABLE"
+
+
+def test_domain_tier_ignores_lookalike():
+    assert plan_accept._domain_tier("https://reuters.com.evil.io/x") == 3
+    assert plan_accept._domain_tier("https://gs.news.cn/a.html") == 2
+    assert plan_accept._domain_tier("https://www.gov.cn/a.html") == 1

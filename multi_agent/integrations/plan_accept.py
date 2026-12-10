@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import operator
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 VERDICTS = ("PASS", "FAIL", "LOW_CONFIDENCE", "UNJUDGEABLE")
 
@@ -499,6 +500,9 @@ def check_pct_sanity(artifact: Dict[str, Any], crit: Dict[str, Any],
                                                    max(r["pct"] for r in rows if isinstance(r.get("pct"), (int, float)))]})
 
 
+#: 政策会议通稿的官方发布域（含子域，如 gs.news.cn）——按 host 后缀判，防 lookalike 域
+_FULLTEXT_DOMAINS = ("gov.cn", "news.cn", "xinhuanet.com", "people.com.cn")
+
 #: 来源等级：政府/国际组织 > 权威媒体/机构 > 其他
 _TIER1_DOMAINS = ("gov.cn", "sec.gov", "federalreserve.gov", "imf.org", "worldbank.org",
                   "ecb.europa.eu", "oecd.org", "stats.gov", "pbc.gov", "miit.gov",
@@ -513,11 +517,24 @@ _TIER2_DOMAINS = ("reuters.com", "bloomberg.com", "ft.com", "wsj.com", "xinhuane
                   "10jqka.com.cn", "xueqiu.com")
 
 
+def _url_host(url: str) -> str:
+    """取 host（不含端口、路径、查询串）。"""
+    try:
+        return (urlparse(str(url or "")).hostname or "").lower()
+    except (ValueError, TypeError):
+        return ""
+
+
+def _host_in_domains(host: str, domains: Sequence[str]) -> bool:
+    """按域名后缀判归属：`gs.news.cn` 算 news.cn，`fakegov.cn.evil.com` 不算 gov.cn。"""
+    return bool(host) and any(host == d or host.endswith("." + d) for d in domains)
+
+
 def _domain_tier(url: str) -> int:
-    host = str(url or "").split("//")[-1].split("/")[0].lower()
-    if any(host == d or host.endswith("." + d) for d in _TIER1_DOMAINS):
+    host = _url_host(url)
+    if _host_in_domains(host, _TIER1_DOMAINS):
         return 1
-    if any(host == d or host.endswith("." + d) for d in _TIER2_DOMAINS):
+    if _host_in_domains(host, _TIER2_DOMAINS):
         return 2
     return 3
 
@@ -660,12 +677,13 @@ def check_full_text_required(artifact: Dict[str, Any], crit: Dict[str, Any],
     拿不到原文不是「编造」，但绝不能当通过了：判 UNJUDGEABLE，报告强制标「仅二手转述」。
     """
     url = str(artifact.get("full_text_url") or "")
-    official = ("gov.cn", "news.cn", "xinhuanet.com", "people.com.cn")
     if not url:
         return _verdict("UNJUDGEABLE",
                         {"reason": "没有通稿原文 url，事实全部来自转述", "missing": ["full_text"]})
-    if not any(d in url for d in official):
-        return _verdict("FAIL", {"url": url, "reason": "原文必须来自官方发布（gov.cn/news.cn 等）"})
+    host = _url_host(url)
+    if not _host_in_domains(host, _FULLTEXT_DOMAINS):
+        return _verdict("FAIL", {"url": url, "host": host,
+                                 "reason": "原文必须来自官方发布（gov.cn/news.cn 等官网及其子域）"})
     cites = _citations(artifact) or []
     if not any(str(c.get("url")) == url for c in cites):
         return _verdict("FAIL", {"url": url, "reason": "原文 url 未进 citations，不可回查"})
