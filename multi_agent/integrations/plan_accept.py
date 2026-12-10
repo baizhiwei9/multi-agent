@@ -28,6 +28,11 @@ import operator
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
+from .fulltext import OFFICIAL_DOMAINS as _FULLTEXT_DOMAINS
+from .fulltext import host_in_domains as _host_in_domains
+from .fulltext import url_host as _url_host
+from . import fulltext as _fulltext
+
 VERDICTS = ("PASS", "FAIL", "LOW_CONFIDENCE", "UNJUDGEABLE")
 
 #: 元信息键不算业务字段
@@ -500,9 +505,6 @@ def check_pct_sanity(artifact: Dict[str, Any], crit: Dict[str, Any],
                                                    max(r["pct"] for r in rows if isinstance(r.get("pct"), (int, float)))]})
 
 
-#: 政策会议通稿的官方发布域（含子域，如 gs.news.cn）——按 host 后缀判，防 lookalike 域
-_FULLTEXT_DOMAINS = ("gov.cn", "news.cn", "xinhuanet.com", "people.com.cn")
-
 #: 来源等级：政府/国际组织 > 权威媒体/机构 > 其他
 _TIER1_DOMAINS = ("gov.cn", "sec.gov", "federalreserve.gov", "imf.org", "worldbank.org",
                   "ecb.europa.eu", "oecd.org", "stats.gov", "pbc.gov", "miit.gov",
@@ -515,19 +517,6 @@ _TIER2_DOMAINS = ("reuters.com", "bloomberg.com", "ft.com", "wsj.com", "xinhuane
                   "chinadaily.com.cn", "thepaper.cn", "21jingji.com", "eeo.com.cn",
                   "nbd.com.cn", "sina.com.cn", "eastmoney.com", "hexun.com",
                   "10jqka.com.cn", "xueqiu.com")
-
-
-def _url_host(url: str) -> str:
-    """取 host（不含端口、路径、查询串）。"""
-    try:
-        return (urlparse(str(url or "")).hostname or "").lower()
-    except (ValueError, TypeError):
-        return ""
-
-
-def _host_in_domains(host: str, domains: Sequence[str]) -> bool:
-    """按域名后缀判归属：`gs.news.cn` 算 news.cn，`fakegov.cn.evil.com` 不算 gov.cn。"""
-    return bool(host) and any(host == d or host.endswith("." + d) for d in domains)
 
 
 def _domain_tier(url: str) -> int:
@@ -690,6 +679,39 @@ def check_full_text_required(artifact: Dict[str, Any], crit: Dict[str, Any],
     return _verdict("PASS", {"url": url})
 
 
+def check_full_text_verbatim(artifact: Dict[str, Any], crit: Dict[str, Any],
+                             item: Dict[str, Any]) -> Dict[str, Any]:
+    """正文逐句核对：facts 的 quote 必须能在通稿正文里定位。
+
+    比「有没有官方域 url」更难糊弄：url 可以填个首页，正文却对不上。
+    只比关键句、不回传全文（省 token）；没附正文/没写 quote 一律判不了，
+    不拿「没附」当通过，也不当失败。
+    """
+    body = str(artifact.get("full_text_text") or artifact.get("full_text") or "")
+    url = str(artifact.get("full_text_url") or "")
+    if not body:
+        return _verdict("UNJUDGEABLE",
+                        {"reason": "未附通稿正文（full_text_text），无法逐句核对",
+                         "url": url, "missing": ["full_text_text"]})
+    facts = artifact.get("facts")
+    rows = list(facts.values()) if isinstance(facts, dict) else list(facts or [])
+    if not rows:
+        return _verdict("UNJUDGEABLE", {"reason": "没有 facts，无从核对"})
+    min_ratio = crit.get("min_ratio")
+    min_ratio = float(min_ratio) if isinstance(min_ratio, (int, float)) else 0.85
+    res = _fulltext.compare_facts(rows, body, min_ratio=min_ratio)
+    base = {"total": res["total"], "matched": res["matched"], "min_ratio": min_ratio,
+            "body_chars": res["body_chars"],
+            "coverage": round(res["matched"] / res["total"], 3) if res["total"] else 0.0}
+    if res["no_quote"]:
+        return _verdict("UNJUDGEABLE", {**base,
+                                        "reason": "事实行缺 quote（原文摘句），核对不了",
+                                        "no_quote": res["no_quote"][:5]})
+    if res["missed"]:
+        return _verdict("FAIL", {**base, "missed": res["missed"][:5]})
+    return _verdict("PASS", base)
+
+
 def check_time_anchors(artifact: Dict[str, Any], crit: Dict[str, Any],
                        item: Dict[str, Any]) -> Dict[str, Any]:
     """时效双锚：as_of（数据时点）必须贴着 captured_at（抓取时点），
@@ -742,6 +764,7 @@ CHECKS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], Dic
     "label_sign": check_label_sign,
     "source_level": check_source_level,
     "full_text_required": check_full_text_required,
+    "full_text_verbatim": check_full_text_verbatim,
     "time_anchors": check_time_anchors,
 }
 

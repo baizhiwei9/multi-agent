@@ -169,6 +169,8 @@ class PolicyMeetingPlanProfile(PlanProfile):
                       check="event_date_consistency"),
             criterion("assert", "必须引通稿原文 url（gov.cn/news.cn），拿不到判不了",
                       check="full_text_required"),
+            criterion("assert", "正文逐句核对：事实摘句必须能在通稿正文中定位（相似度 ≥0.85）",
+                      check="full_text_verbatim", min_ratio=0.85),
             criterion("assert", "事实行转述层级 ≤2，机构解读只能进推断",
                       check="source_level", max_level=2),
             criterion("assert", "引用来源等级不低于权威媒体", check="citation_tier", min_tier=2),
