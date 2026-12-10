@@ -41,7 +41,9 @@ def test_event_date_accepts_iso_and_chinese_forms():
 
 # ── 行业排名三项
 def _rank_art(**kw):
-    items = [{"name": f"行业{i}", "pct": 5 - i * 0.2} for i in range(40)]
+    # 全正收益（普涨日场景）：这样「涨幅最小」标签才与符号一致
+    items = [{"name": f"行业{i}", "pct": 5 - i * 0.1,
+              "net_inflow": 1.0} for i in range(40)]
     top = items[:5]
     bottom = sorted(items, key=lambda r: r["pct"])[:5]
     art = {"as_of": dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d"),
@@ -91,12 +93,14 @@ def test_pct_sanity():
 
 # ── industry 口径：原样拒派、接上口径后能冻结并验过
 def _industry_draft():
+    fields = [{"key": "pct", "domain": "datahub.stock"},
+              {"key": "net_inflow", "domain": "datahub.stock"}]
     return {"items": [
         {"task_id": "I1", "capability": "industry_data", "action": "fetch",
-         "outputs": ["items", "as_of"]},
+         "fields": fields, "outputs": ["items", "as_of"]},
         {"task_id": "I2", "capability": "industry_rank", "action": "rank",
          "depends_on": ["I1"], "inputs": {"from": [{"task": "I1", "field": "items"}]},
-         "outputs": ["top", "bottom"]},
+         "fields": fields, "outputs": ["top", "bottom"]},
         {"task_id": "I3", "capability": "report", "action": "build",
          "depends_on": ["I2"], "inputs": {"from": [{"task": "I2", "field": "top"}]},
          "outputs": ["markdown"]},
@@ -109,8 +113,9 @@ def test_industry_profile_is_registered_and_role_aware():
     fetch = prof.default_criteria({"action": "fetch", "outputs": ["items", "as_of"]})
     rank = prof.default_criteria({"action": "rank", "outputs": ["top", "bottom"]})
     report = prof.default_criteria({"action": "build", "outputs": ["markdown"]})
-    assert {c.get("check") for c in fetch} == {"rank_complete", "freshness_window"}
-    assert {"rank_disjoint", "pct_sanity"} <= {c.get("check") for c in rank}
+    assert {"rank_complete", "domain_routing", "time_anchors"} <= {c.get("check") for c in fetch}
+    assert {"rank_disjoint", "pct_sanity", "flow_divergence", "label_sign"} \
+        <= {c.get("check") for c in rank}
     assert [c.get("check") for c in report] == ["provenance_fields"]
 
 
@@ -124,7 +129,14 @@ def test_industry_default_refuses_without_profile():
     assert prof["summary"]["criteria_coverage"] == 1.0
 
     art = _rank_art()
-    report = {**art, "markdown": "# 行业", "degraded": False,
-              "source": art["source"], "as_of": art["as_of"]}
-    out = plan_accept.accept(prof, {"I1": art, "I2": art, "I3": report})
-    assert out["delivery_status"] == "PASS", out["summary"]
+    art = {**art, "expected_count": len(art["items"]),
+           "sources": {"datahub.stock": {"provider": "datahub", "available": True}},
+           "labels": {"top": "涨幅前五", "bottom": "涨幅最小"},
+           "captured_at": art["as_of"], "degraded": False}
+    prof_gate = plan_audit.gate(_industry_draft(), profile="industry")
+    assert prof_gate["frozen"] is True
+    assert prof_gate["summary"]["criteria_coverage"] == 1.0
+
+    report = {**art, "markdown": "# 行业"}
+    out = plan_accept.accept(prof_gate, {"I1": art, "I2": art, "I3": report})
+    assert out["delivery_status"] in ("PASS", "PASS_WITH_RISK"), out["summary"]

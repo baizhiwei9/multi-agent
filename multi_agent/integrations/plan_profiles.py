@@ -142,10 +142,43 @@ class DebatePlanProfile(PlanProfile):
                       check="fact_inference_split"),
             criterion("assert", "引用来源等级不低于权威媒体",
                       check="citation_tier", min_tier=2),
+            criterion("assert", "事实行的转述层级 ≤2（通稿原文/官方媒体转述），机构解读只能进推断",
+                      check="source_level", max_level=2),
+            criterion("assert", "时效双锚：as_of 贴 captured_at，event_date 不晚于抓取",
+                      check="time_anchors"),
             criterion("score", "多空分歧度达阈值，否则判「无分歧·不下结论」",
                       rubric="不可调和项占比 = 1 - 可调和项/总项",
                       threshold=0.2, confidence=0.75),
         ]
+
+
+class PolicyMeetingPlanProfile(PlanProfile):
+    """政策会议（政治局会议/经济工作会议/国常会）：多一条「必须引通稿原文」。
+
+    会议类分析最怕两件事：把前天开的会说成昨天、把媒体解读当成通稿表述。
+    前者由 event_date_consistency 抓，后者由 source_level + full_text_required 抓。
+    """
+
+    name = "policy_meeting"
+    description = "政策会议：事件日期一致 + 通稿原文可回查 + 转述层级 + 事实/推断分离"
+    non_overridable_codes = PlanProfile.non_overridable_codes | {"full_text_unavailable"}
+
+    def default_criteria(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [
+            criterion("assert", "事件日期与事实行一致（不得把会期说错）",
+                      check="event_date_consistency"),
+            criterion("assert", "必须引通稿原文 url（gov.cn/news.cn），拿不到判不了",
+                      check="full_text_required"),
+            criterion("assert", "事实行转述层级 ≤2，机构解读只能进推断",
+                      check="source_level", max_level=2),
+            criterion("assert", "引用来源等级不低于权威媒体", check="citation_tier", min_tier=2),
+            criterion("assert", "至少 2 条可回查引用", check="min_citations", min=2),
+            criterion("assert", "时效双锚：as_of 贴 captured_at，event_date 不晚于抓取",
+                      check="time_anchors"),
+        ]
+
+    def conditions(self, item: Dict[str, Any]) -> List[str]:
+        return ["拿不到通稿原文时，结论必须标「仅二手转述」，不得表述为通稿原话"]
 
 
 class PickPlanProfile(PlanProfile):
@@ -196,7 +229,8 @@ class IndustryPlanProfile(PlanProfile):
     non_overridable_codes = PlanProfile.non_overridable_codes | {"rank_incomplete"}
 
     def default_criteria(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
-        # 判据要按任务角色分派：取数步骤没有 top/bottom，拿排名判据去验它只会得到「判不了」
+        # 判据要按任务角色分派：取数步骤没有 top/bottom，拿排名判据去验它只会得到「判不了」。
+        # 域边界（r14）：行情/资金流只能来自 datahub.stock，产能利用率/工业增加值只能来自 ak_data.edb。
         outputs = [str(x) for x in (item.get("outputs") or [])]
         action = str(item.get("action") or "")
         if "markdown" in outputs or action in ("build", "report"):
@@ -204,19 +238,23 @@ class IndustryPlanProfile(PlanProfile):
                               check="provenance_fields")]
         if {"top", "bottom"} & set(outputs) or action in ("rank", "select"):
             return [
-                criterion("assert", "行业全集完整（默认不少于 30 个），名称与涨跌幅都不缺",
-                          check="rank_complete", min=30),
+                criterion("assert", "行业全集完整（门槛取契约 expected_count），名称与涨跌幅都不缺",
+                          check="rank_complete"),
                 criterion("assert", "强/弱名单互斥且各自不重复", check="rank_disjoint"),
                 criterion("assert", "涨跌幅自洽：幅度合理、强弱单调、两单不交叉",
                           check="pct_sanity"),
-                criterion("assert", "数据为当日（as_of 在 1 天内）",
-                          check="freshness_window", window_days=1),
+                criterion("assert", "强弱标签与收益符号一致（普涨日不得写「下跌」）",
+                          check="label_sign"),
+                criterion("assert", "涨但资金净流出要披露（方向不一致，判低置信而非通过）",
+                          check="flow_divergence"),
             ]
         return [
-            criterion("assert", "行业全集完整（默认不少于 30 个），名称与涨跌幅都不缺",
-                      check="rank_complete", min=30),
-            criterion("assert", "数据为当日（as_of 在 1 天内）",
-                      check="freshness_window", window_days=1),
+            criterion("assert", "行业全集完整（门槛取契约 expected_count）",
+                      check="rank_complete"),
+            criterion("assert", "字段来自其所属域：行情走 datahub.stock，产能/工业走 ak_data.edb",
+                      check="domain_routing"),
+            criterion("assert", "数据当日：as_of 贴 captured_at，且 event_date 不晚于抓取",
+                      check="time_anchors"),
         ]
 
     def conditions(self, item: Dict[str, Any]) -> List[str]:
@@ -239,7 +277,7 @@ def register(profile: PlanProfile, replace: bool = True) -> None:
 
 for _p in (PlanProfile(), ChainScopePlanProfile(), BalanceSheetPlanProfile(),
            DebatePlanProfile(), PickPlanProfile(), SpecPlanProfile(),
-           IndustryPlanProfile()):
+           IndustryPlanProfile(), PolicyMeetingPlanProfile()):
     register(_p)
 
 

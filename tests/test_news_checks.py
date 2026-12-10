@@ -26,12 +26,15 @@ def _item(criteria, **kw):
 def _news(cites=True, age_days=0, inference=True, untyped=False, numbers=True):
     as_of = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
              - dt.timedelta(days=age_days)).strftime("%Y-%m-%d")
-    art = {"as_of": as_of, "source": "公开报道", "degraded": False,
-           "facts": {"n1": {"产能": 12.5} if numbers else {"note": "无数字"}}}
+    art = {"as_of": as_of, "captured_at": as_of, "source": "公开报道", "degraded": False,
+           "facts": {"n1": {"产能": 12.5, "source_level": 2}} if numbers
+                    else {"n1": {"note": "无数字", "source_level": 2}}}
     if cites:
         art["citations"] = [
-            {"url": "https://www.stats.gov.cn/sj/zxfb/2026", "query": "统计局 产能 2026"},
-            {"url": "https://www.reuters.com/business/2026", "query": "reuters capacity"},
+            dict({"url": "https://www.stats.gov.cn/sj/zxfb/2026",
+                  "query": "统计局 产能 2026"}),
+            dict({"url": "https://www.reuters.com/business/2026",
+                  "query": "reuters capacity"}),
         ]
     if untyped:
         art["claims"] = [{"id": "k1", "text": "产能 12.5 万吨"}]
@@ -144,7 +147,7 @@ def test_debate_profile_now_freezable_and_strict():
     assert "debate" in plan_profiles.names()
 
     # 同一份契约拿真实新闻产物验收：全绿 → PASS
-    good = plan_accept.accept(rec, {"T1": _news()}, scores={"T1#c6": 0.5})
+    good = plan_accept.accept(rec, {"T1": _news()}, scores={"T1#c8": 0.5})
     assert good["delivery_status"] == "PASS", good["summary"]
 
     # 去掉来源 → FAIL；去掉 as_of → 判不了 → PASS_WITH_RISK（不是 PASS）
@@ -152,6 +155,6 @@ def test_debate_profile_now_freezable_and_strict():
     assert bad["delivery_status"] == "FAIL"
     art = _news()
     art.pop("as_of")
-    unk = plan_accept.accept(rec, {"T1": art}, scores={"T1#c6": 0.5})
+    unk = plan_accept.accept(rec, {"T1": art}, scores={"T1#c8": 0.5})
     assert unk["delivery_status"] == "PASS_WITH_RISK"
     assert unk["summary"]["unjudgeable"]

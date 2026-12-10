@@ -225,7 +225,8 @@ def _walk_numbers(obj: Any, out: Optional[List[Tuple[str, float]]] = None) -> Li
     out = out if out is not None else []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in _META_KEYS:
+            # 元数据里的数字（转述层级、置信度、版本号）不是业务数字，不能触发「必须有来源」
+            if k in _META_KEYS or k in ("source_level", "confidence", "version", "expected_count"):
                 continue
             _walk_numbers(v, out)
     elif isinstance(obj, (list, tuple)):
@@ -430,10 +431,18 @@ def check_rank_complete(artifact: Dict[str, Any], crit: Dict[str, Any],
     rows = artifact.get("items")
     if not isinstance(rows, (list, tuple)) or not rows:
         return _verdict("UNJUDGEABLE", {"reason": "产物没有 items 排名"})
-    need = crit.get("min") if isinstance(crit.get("min"), (int, float)) else 30
+    # 门槛由契约声明的 expected_count 驱动；没有再退回 crit.min。硬编码常量会把采集面当全集。
+    declared = artifact.get("expected_count")
+    if isinstance(declared, (int, float)):
+        need = int(declared)
+    elif isinstance(crit.get("min"), (int, float)):
+        need = int(crit["min"])
+    else:
+        need = 30
     bad = [r.get("name") for r in rows
            if not isinstance(r, dict) or not r.get("name") or not isinstance(r.get("pct"), (int, float))]
-    evidence = {"rows": len(rows), "min": need, "incomplete": bad[:5]}
+    evidence = {"rows": len(rows), "need": need, "source": "expected_count" if isinstance(declared, (int, float)) else "crit.min",
+                "incomplete": bad[:5]}
     if len(rows) < need:
         return _verdict("FAIL", {**evidence, "reason": f"行业条数不足（{len(rows)}<{need}）"})
     return _verdict("FAIL" if bad else "PASS", evidence)
@@ -527,6 +536,169 @@ def check_citation_tier(artifact: Dict[str, Any], crit: Dict[str, Any],
                     {"min_tier": min_tier, "tiers": tiers[:8], "below_min": low[:5]})
 
 
+# ── 域边界：DataHub 只装股票/期货/期权，其余全部是 ak-data 的补集
+#: 域 → 唯一合法的提供方。放错域就是错，不是“能取到就行”。
+_DOMAIN_PROVIDER = {
+    "datahub.stock": "datahub",
+    "datahub.futures": "datahub",
+    "datahub.option": "datahub",
+    "ak_data.edb": "ak_data",
+    "ak_data.bond": "ak_data",
+    "ak_data.house": "ak_data",
+}
+
+
+def check_domain_routing(artifact: Dict[str, Any], crit: Dict[str, Any],
+                         item: Dict[str, Any]) -> Dict[str, Any]:
+    """字段必须来自它所属的域：行业行情/资金流归 datahub.stock，
+    产能利用率/工业增加值归 ak_data.edb。缺域回执 → 判不了（不许拿行情冒充基本面）。
+    """
+    fields = [f for f in (item.get("fields") or []) if isinstance(f, dict)]
+    if not fields:
+        return _verdict("UNJUDGEABLE", {"reason": "契约没有为字段声明 domain"})
+    sources = artifact.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        return _verdict("UNJUDGEABLE", {"reason": "产物没有 sources（各域取数回执）"})
+    wrong: List[Dict[str, Any]] = []
+    missing: List[Dict[str, Any]] = []
+    for f in fields:
+        key = str(f.get("key") or "")
+        domain = str(f.get("domain") or "")
+        if not domain:
+            missing.append({"field": key, "reason": "未声明 domain"})
+            continue
+        got = sources.get(domain)
+        if got is None:
+            missing.append({"field": key, "domain": domain, "reason": "该域没有取数回执"})
+            continue
+        if isinstance(got, dict) and got.get("available") is False:
+            missing.append({"field": key, "domain": domain,
+                            "reason": str(got.get("reason") or "该域取数不可用")})
+            continue
+        provider = str(got.get("provider") if isinstance(got, dict) else got)
+        expect = _DOMAIN_PROVIDER.get(domain)
+        if expect and provider != expect:
+            wrong.append({"field": key, "domain": domain, "provider": provider,
+                          "expect": expect})
+    evidence = {"wrong_domain": wrong, "missing_domain": missing,
+                "sources": {k: (v.get("provider") if isinstance(v, dict) else v)
+                            for k, v in sources.items()}}
+    if wrong:
+        return _verdict("FAIL", evidence)
+    if missing:
+        return _verdict("UNJUDGEABLE", evidence)
+    return _verdict("PASS", evidence)
+
+
+def check_flow_divergence(artifact: Dict[str, Any], crit: Dict[str, Any],
+                          item: Dict[str, Any]) -> Dict[str, Any]:
+    """涨但资金净流出：方向不一致，判不了「好坏」，但必须披露（LOW_CONFIDENCE，不是 FAIL）。"""
+    rows = artifact.get("items")
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return _verdict("UNJUDGEABLE", {"reason": "产物没有 items"})
+    div = [{"name": r.get("name"), "pct": r.get("pct"), "net_inflow": r.get("net_inflow")}
+           for r in rows if isinstance(r, dict)
+           and isinstance(r.get("pct"), (int, float))
+           and isinstance(r.get("net_inflow"), (int, float))
+           and r["pct"] > 0 > r["net_inflow"]]
+    if div:
+        return _verdict("LOW_CONFIDENCE",
+                        {"divergence": sorted(div, key=lambda r: r["net_inflow"])[:6],
+                         "count": len(div),
+                         "reason": "涨但资金净流出，方向不一致，需在报告里披露"})
+    return _verdict("PASS", {"count": 0})
+
+
+def check_label_sign(artifact: Dict[str, Any], crit: Dict[str, Any],
+                     item: Dict[str, Any]) -> Dict[str, Any]:
+    """名单标签必须与收益符号一致：全为正却写「下跌」就是错，普涨日只能说「涨幅最小」。"""
+    bottom = artifact.get("bottom")
+    labels = artifact.get("labels") if isinstance(artifact.get("labels"), dict) else {}
+    if not isinstance(bottom, (list, tuple)) or not bottom:
+        return _verdict("UNJUDGEABLE", {"reason": "没有 bottom 名单，标签无从校验"})
+    pcts = [r.get("pct") for r in bottom if isinstance(r, dict)]
+    if not pcts or any(not isinstance(p, (int, float)) for p in pcts):
+        return _verdict("UNJUDGEABLE", {"reason": "bottom 没有数值涨跌幅"})
+    label = str(labels.get("bottom") or labels.get("weak") or "")
+    if not label:
+        return _verdict("UNJUDGEABLE", {"reason": "没有声明 bottom 标签"})
+    down_words = ("跌", "下挫", "走弱", "loss", "decline")
+    if min(pcts) > 0 and any(w in label.lower() or w in label for w in down_words):
+        return _verdict("FAIL", {"label": label, "min_pct": min(pcts),
+                                 "reason": "全部为正收益却标成下跌"})
+    if max(pcts) < 0 and ("涨" in label or "gain" in label.lower()):
+        return _verdict("FAIL", {"label": label, "max_pct": max(pcts),
+                                 "reason": "全部为负收益却标成上涨"})
+    return _verdict("PASS", {"label": label, "range": [min(pcts), max(pcts)]})
+
+
+def check_source_level(artifact: Dict[str, Any], crit: Dict[str, Any],
+                       item: Dict[str, Any]) -> Dict[str, Any]:
+    """转述层级：1 通稿原文 / 2 官方媒体转述 / 3 机构解读。facts 只允许 ≤ max_level。"""
+    facts = artifact.get("facts")
+    rows = list(facts.values()) if isinstance(facts, dict) else list(facts or [])
+    if not rows:
+        return _verdict("UNJUDGEABLE", {"reason": "没有 facts"})
+    levels: List[int] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return _verdict("UNJUDGEABLE", {"reason": "事实行不是对象，无法读 source_level"})
+        lv = row.get("source_level")
+        if not isinstance(lv, (int, float)):
+            return _verdict("UNJUDGEABLE", {"reason": f"事实行 {row.get('id')} 没有 source_level"})
+        levels.append(int(lv))
+    max_level = int(crit.get("max_level") or 2)
+    over = [i for i, lv in enumerate(levels) if lv > max_level]
+    return _verdict("FAIL" if over else "PASS",
+                    {"levels": levels, "max_level": max_level, "over_index": over[:5]})
+
+
+def check_full_text_required(artifact: Dict[str, Any], crit: Dict[str, Any],
+                             item: Dict[str, Any]) -> Dict[str, Any]:
+    """政策会议类必须引通稿原文（gov.cn / news.cn 等官方发布）。
+
+    拿不到原文不是「编造」，但绝不能当通过了：判 UNJUDGEABLE，报告强制标「仅二手转述」。
+    """
+    url = str(artifact.get("full_text_url") or "")
+    official = ("gov.cn", "news.cn", "xinhuanet.com", "people.com.cn")
+    if not url:
+        return _verdict("UNJUDGEABLE",
+                        {"reason": "没有通稿原文 url，事实全部来自转述", "missing": ["full_text"]})
+    if not any(d in url for d in official):
+        return _verdict("FAIL", {"url": url, "reason": "原文必须来自官方发布（gov.cn/news.cn 等）"})
+    cites = _citations(artifact) or []
+    if not any(str(c.get("url")) == url for c in cites):
+        return _verdict("FAIL", {"url": url, "reason": "原文 url 未进 citations，不可回查"})
+    return _verdict("PASS", {"url": url})
+
+
+def check_time_anchors(artifact: Dict[str, Any], crit: Dict[str, Any],
+                       item: Dict[str, Any]) -> Dict[str, Any]:
+    """时效双锚：as_of（数据时点）必须贴着 captured_at（抓取时点），
+    且 event_date 不得晚于抓取时间。只有 as_of 自报就能被「写成今天」绕过。
+    """
+    as_of = artifact.get("as_of")
+    captured = artifact.get("captured_at")
+    if not as_of or not captured:
+        return _verdict("UNJUDGEABLE",
+                        {"reason": f"缺 as_of 或 captured_at：{as_of!r} / {captured!r}"})
+    ts_asof, ts_cap = _parse_ts(as_of), _parse_ts(captured)
+    if ts_asof is None or ts_cap is None:
+        return _verdict("UNJUDGEABLE", {"reason": "时间戳解析失败"})
+    window = float(crit.get("window_days") or 1)
+    drift = abs(ts_asof - ts_cap) / 86400.0
+    problems: List[str] = []
+    if drift > window:
+        problems.append(f"as_of 与 captured_at 相差 {drift:.1f} 天（> {window:g}）")
+    ts_event = _parse_ts(artifact.get("event_date")) if artifact.get("event_date") else None
+    if ts_event and ts_event > ts_cap + 86400:
+        problems.append("event_date 晚于抓取时间（事件尚未发生）")
+    return _verdict("FAIL" if problems else "PASS",
+                    {"as_of": as_of, "captured_at": captured,
+                     "event_date": artifact.get("event_date"),
+                     "drift_days": round(drift, 2), "problems": problems})
+
+
 #: 已实现的检查。契约里出现表外的 check → UNJUDGEABLE，**不默认通过**。
 CHECKS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = {
     "fields_contract": check_fields_contract,
@@ -546,6 +718,13 @@ CHECKS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], Dic
     "rank_complete": check_rank_complete,
     "rank_disjoint": check_rank_disjoint,
     "pct_sanity": check_pct_sanity,
+    # 域边界与呈现口径
+    "domain_routing": check_domain_routing,
+    "flow_divergence": check_flow_divergence,
+    "label_sign": check_label_sign,
+    "source_level": check_source_level,
+    "full_text_required": check_full_text_required,
+    "time_anchors": check_time_anchors,
 }
 
 
