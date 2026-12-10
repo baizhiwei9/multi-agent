@@ -1,7 +1,8 @@
 """web_run（互联网/前端开发）验收：自检、起服务、真访问、截图、停机、越界拒绝。
 
 全程走真实进程与真实浏览器，不 mock —— 这个模块的价值就在「页面真跑起来」。
-没有 chromium 的环境里，截图用例 skip 而不是假装通过。
+没有 chromium 的环境里，截图用例断言明确 degraded，不假装通过、也不 skip
+（CI 的「不许靠 skip 变绿」闸门要求）。
 """
 from __future__ import annotations
 
@@ -71,12 +72,18 @@ def test_拒绝非_http_协议():
 
 def test_截图是真图不是空白(site):
     env = W.check(probe_browser=True)
+    out_path = Path(site).parent / "shot.png"
     if not env.get("chromium"):
-        pytest.skip(f"chromium 不可用：{env.get('chromium_error', '')}")
+        # 缺浏览器不是「跳过」，而是必须明确 degraded：不写图、不假成功
+        got = W.run_action("screenshot",
+                           {"url": "http://127.0.0.1:1/", "out": str(out_path)})
+        assert got["ok"] is False
+        assert got.get("missing") == "chromium"
+        assert not out_path.exists()
+        return
 
     srv = W.serve(str(site))
     assert srv["ok"], srv
-    out_path = Path(site).parent / "shot.png"
     try:
         got = W.run_action("screenshot",
                            {"url": srv["url"], "out": str(out_path)})
