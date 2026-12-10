@@ -221,6 +221,163 @@ def check_tradable(artifact: Dict[str, Any], crit: Dict[str, Any],
     return _verdict("FAIL" if bad else "PASS", {"untradable": bad})
 
 
+def _walk_numbers(obj: Any, out: Optional[List[Tuple[str, float]]] = None) -> List[Tuple[str, float]]:
+    out = out if out is not None else []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in _META_KEYS:
+                continue
+            _walk_numbers(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _walk_numbers(v, out)
+    elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        out.append(("", float(obj)))
+    return out
+
+
+def _citations(artifact: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    cites = artifact.get("citations") or artifact.get("references")
+    if not isinstance(cites, (list, tuple)):
+        return None
+    return [c for c in cites if isinstance(c, dict)]
+
+
+def check_source_url_required(artifact: Dict[str, Any], crit: Dict[str, Any],
+                              item: Dict[str, Any]) -> Dict[str, Any]:
+    """数字/份额类陈述必须带 url + query：有数字却没来源 = FAIL，不是「判不了」。
+
+    产物一个数字都没有时无需来源，直接 PASS；有数字就必须给出可核的链接与检索词，
+    这样「新闻里的数从哪来」才有答案，而不是靠文风像不像。
+    """
+    numbers = _walk_numbers(artifact.get("facts")) + _walk_numbers(
+        {k: v for k, v in artifact.items() if k not in ("facts", "citations", "references")})
+    if not numbers:
+        return _verdict("PASS", {"numbers": 0, "reason": "产物无数字，无需来源"})
+    cites = _citations(artifact)
+    if cites is None:
+        return _verdict("FAIL", {"numbers": len(numbers),
+                                 "reason": "产物有数字却没有 citations/references"})
+    missing = [c for c in cites
+               if not str(c.get("url") or "").startswith(("http://", "https://"))
+               or not str(c.get("query") or "").strip()]
+    return _verdict("FAIL" if missing else "PASS",
+                    {"numbers": len(numbers), "citations": len(cites),
+                     "incomplete": [{k: c.get(k) for k in ("url", "query")}
+                                    for c in missing[:5]]})
+
+
+def _parse_ts(value: Any) -> Optional[float]:
+    import datetime as _dt
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:  # ISO 优先：带毫秒 / Z 后缀 / +08:00 都能吃
+        parsed: Optional[_dt.datetime] = _dt.datetime.fromisoformat(
+            text.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                    "%Y-%m-%d", "%Y/%m/%d", "%Y-%m"):
+            try:
+                parsed = _dt.datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_dt.timezone(_dt.timedelta(hours=8)))
+    return parsed.timestamp()
+
+
+def check_freshness_window(artifact: Dict[str, Any], crit: Dict[str, Any],
+                           item: Dict[str, Any]) -> Dict[str, Any]:
+    """新闻时效：as_of 距今超过窗口判 FAIL；没有 as_of 就是判不了（不默认新鲜）。"""
+    import time as _time
+
+    as_of = artifact.get("as_of") or (artifact.get("facts") or {}).get("as_of")
+    ts = _parse_ts(as_of)
+    if ts is None:
+        return _verdict("UNJUDGEABLE", {"reason": f"没有可解析的 as_of：{as_of!r}",
+                                        "as_of": as_of})
+    window = crit.get("window_days")
+    window = float(window) if isinstance(window, (int, float)) else 1.0
+    age_days = round((_time.time() - ts) / 86400.0, 2)
+    ok = age_days <= window
+    return _verdict("PASS" if ok else "FAIL",
+                    {"as_of": as_of, "age_days": age_days, "window_days": window})
+
+
+#: 事实段里不该出现的推断口吻（命中即判「把推断写成事实」）
+_INFERENCE_WORDS = ("预计", "有望", "或将", "可能", "推测", "判断为", "我们认为", "should",
+                    "likely", "expected to")
+
+
+def check_fact_inference_split(artifact: Dict[str, Any], crit: Dict[str, Any],
+                               item: Dict[str, Any]) -> Dict[str, Any]:
+    """事实与推断必须分开：要么 facts/inference 两段，要么 claims 每项标 type。
+
+    两种结构都没有 → 判不了（不知道它到底分没分）。facts 段出现推断口吻 → FAIL。
+    """
+    claims = artifact.get("claims")
+    if isinstance(claims, (list, tuple)) and claims:
+        bad = [str(c.get("id") or c.get("text"))[:40] for c in claims
+               if isinstance(c, dict) and str(c.get("type") or "") not in ("fact", "inference")]
+        return _verdict("FAIL" if bad else "PASS",
+                        {"structure": "claims.type", "untyped": bad})
+    facts = artifact.get("facts")
+    has_inference = "inference" in artifact
+    if not isinstance(facts, (dict, list)) or not has_inference:
+        return _verdict("UNJUDGEABLE",
+                        {"reason": "既没有 claims.type 标注，也没有 facts/inference 两段，"
+                                   "无法判定事实与推断是否分开"})
+    hits: List[str] = []
+    rows = facts.values() if isinstance(facts, dict) else facts
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key, value in row.items():
+            if isinstance(value, str) and any(w in value for w in _INFERENCE_WORDS):
+                hits.append(f"{key}: {value[:40]}")
+    return _verdict("FAIL" if hits else "PASS",
+                    {"structure": "facts/inference", "inference_phrasing_in_facts": hits[:5]})
+
+
+#: 来源等级：政府/国际组织 > 权威媒体/机构 > 其他
+_TIER1_DOMAINS = ("gov.cn", "sec.gov", "federalreserve.gov", "imf.org", "worldbank.org",
+                  "ecb.europa.eu", "oecd.org", "stats.gov", "pbc.gov", "miit.gov",
+                  "ndrc.gov", "customs.gov", "eia.gov", "usda.gov", "who.int")
+_TIER2_DOMAINS = ("reuters.com", "bloomberg.com", "ft.com", "wsj.com", "xinhuanet.com",
+                  "news.cn", "people.com.cn", "chinanews.com.cn", "cs.com.cn",
+                  "yicai.com", "caixin.com", "cls.cn", "stcn.com")
+
+
+def _domain_tier(url: str) -> int:
+    host = str(url or "").split("//")[-1].split("/")[0].lower()
+    if any(host == d or host.endswith("." + d) for d in _TIER1_DOMAINS):
+        return 1
+    if any(host == d or host.endswith("." + d) for d in _TIER2_DOMAINS):
+        return 2
+    return 3
+
+
+def check_citation_tier(artifact: Dict[str, Any], crit: Dict[str, Any],
+                        item: Dict[str, Any]) -> Dict[str, Any]:
+    """引用来源等级：低于 min_tier（默认 2 = 权威媒体）判 FAIL；无引用判不了。"""
+    cites = _citations(artifact)
+    if not cites:
+        return _verdict("UNJUDGEABLE", {"reason": "没有 citations，来源等级无从判定"})
+    min_tier = crit.get("min_tier")
+    min_tier = int(min_tier) if isinstance(min_tier, (int, float)) else 2
+    tiers = [{"url": c.get("url"), "tier": _domain_tier(c.get("url"))} for c in cites]
+    low = [t for t in tiers if t["tier"] > min_tier]
+    return _verdict("FAIL" if low else "PASS",
+                    {"min_tier": min_tier, "tiers": tiers[:8], "below_min": low[:5]})
+
+
 #: 已实现的检查。契约里出现表外的 check → UNJUDGEABLE，**不默认通过**。
 CHECKS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = {
     "fields_contract": check_fields_contract,
@@ -230,6 +387,11 @@ CHECKS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], Dic
     "min_citations": check_min_citations,
     "dedup": check_dedup,
     "tradable": check_tradable,
+    # 新闻类任务的四项：来源、时效、事实/推断分离、来源等级
+    "source_url_required": check_source_url_required,
+    "freshness_window": check_freshness_window,
+    "fact_inference_split": check_fact_inference_split,
+    "citation_tier": check_citation_tier,
 }
 
 

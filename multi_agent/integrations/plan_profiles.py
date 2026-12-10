@@ -128,12 +128,23 @@ class DebatePlanProfile(PlanProfile):
     non_overridable_codes = PlanProfile.non_overridable_codes | {"risk_veto"}
 
     def default_criteria(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
+        # 新闻类任务的严格点不在字段勾稽，而在「来源 / 时效 / 事实与推断分离 / 来源等级」。
+        # 分歧度是可复算的规则（不可调和项占比），因此给 0.75 置信度——低于
+        # min_confidence(0.7) 的评分型判据会让这类任务永远判不了，等于没有验收。
         return [
             criterion("assert", "每席至少 2 条一手引用（数字须一手来源）",
                       check="min_citations", min=2),
-            criterion("score", "多空分歧度达到阈值，否则判「无分歧·不下结论」",
-                      rubric="bull/bear 论点集合的不可调和项占比", threshold=0.2,
-                      confidence=0.6),
+            criterion("assert", "数字/份额类陈述必须带 url + query",
+                      check="source_url_required"),
+            criterion("assert", "新闻时效在窗口内（默认 2 天）",
+                      check="freshness_window", window_days=2),
+            criterion("assert", "事实与推断分开标注，事实段不得出现推断口吻",
+                      check="fact_inference_split"),
+            criterion("assert", "引用来源等级不低于权威媒体",
+                      check="citation_tier", min_tier=2),
+            criterion("score", "多空分歧度达阈值，否则判「无分歧·不下结论」",
+                      rubric="不可调和项占比 = 1 - 可调和项/总项",
+                      threshold=0.2, confidence=0.75),
         ]
 
 

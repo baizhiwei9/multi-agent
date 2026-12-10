@@ -215,6 +215,10 @@ md = plan_accept.acceptance_section(result)      # 报告里的「执行期验�
 | `unit_magnitude` | 单位与量级，单位表复用 `audit_profiles` |
 | `min_citations` | 一手引用数下限 |
 | `dedup` / `tradable` | 同类去重 / 可交易性 |
+| `source_url_required` | 数字/份额类陈述必须带 url + query；**有数字却没来源 = FAIL**（不是判不了）；产物无数字则不需要来源 |
+| `freshness_window` | 新闻时效：`as_of` 距今超过窗口（`window_days`，默认 1）判 FAIL；**没有 as_of 就是判不了，不默认新鲜** |
+| `fact_inference_split` | 事实与推断分开：`claims` 每项标 `type: fact/inference`，或 `facts`/`inference` 两段；fact 段出现推断口吻（预计/有望/或将/可能…）判 FAIL；两种结构都没有判不了 |
+| `citation_tier` | 来源等级：gov/国际组织 = 1，权威媒体 = 2，其他 = 3；低于 `min_tier`（默认 2）判 FAIL；无引用判不了 |
 
 诚实边界：
 
