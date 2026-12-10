@@ -8,6 +8,7 @@
 """
 import datetime as dt
 
+import multi_agent.frameworks.news  # noqa: F401  加载新闻框架以注册其判据与口径
 from multi_agent.integrations import plan_accept, plan_audit, plan_profiles
 
 

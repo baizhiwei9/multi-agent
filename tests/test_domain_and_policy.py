@@ -9,6 +9,8 @@
 """
 import datetime as dt
 
+import multi_agent.frameworks.news  # noqa: F401  加载新闻框架以注册其判据与口径
+from multi_agent.frameworks.news import checks as news_checks
 from multi_agent.integrations import plan_accept, plan_audit, plan_profiles
 
 
@@ -202,6 +204,6 @@ def test_full_text_domain_uses_host_suffix():
 
 
 def test_domain_tier_ignores_lookalike():
-    assert plan_accept._domain_tier("https://reuters.com.evil.io/x") == 3
-    assert plan_accept._domain_tier("https://gs.news.cn/a.html") == 2
-    assert plan_accept._domain_tier("https://www.gov.cn/a.html") == 1
+    assert news_checks._domain_tier("https://reuters.com.evil.io/x") == 3
+    assert news_checks._domain_tier("https://gs.news.cn/a.html") == 2
+    assert news_checks._domain_tier("https://www.gov.cn/a.html") == 1

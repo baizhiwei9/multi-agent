@@ -9,7 +9,7 @@ import pathlib
 
 import pytest
 
-from multi_agent.integrations import fulltext as ft
+from multi_agent.frameworks.news import fulltext as ft   # 取文与比对归新闻框架
 from multi_agent.integrations import plan_accept, plan_audit
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "gov_meeting_1207.html"
@@ -125,6 +125,8 @@ def test_fetch_refuses_bad_targets():
 
 def test_domain_table_single_source():
     """官方域表与 host 工具只有一处定义，避免两套白名单漂移。"""
-    assert plan_accept._FULLTEXT_DOMAINS == ft.OFFICIAL_DOMAINS
-    assert plan_accept._host_in_domains is ft.host_in_domains
-    assert plan_accept._url_host is ft.url_host
+    from multi_agent.integrations.plan_check_base import host_in_domains, url_host
+
+    assert ft.OFFICIAL_DOMAINS == ("gov.cn", "news.cn", "xinhuanet.com", "people.com.cn")
+    assert ft.host_in_domains is host_in_domains
+    assert ft.url_host is url_host

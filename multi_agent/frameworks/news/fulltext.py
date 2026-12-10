@@ -1,4 +1,4 @@
-"""通稿正文的取用与逐句比对（fulltext）。
+"""通稿正文的取用与逐句比对（新闻框架自有，不下沉 core）。
 
 为什么单独成模块：政策会议类验收不能只看「有没有给一个官方域 url」，得核对
 事实确实出自通稿原文。取文与比对集中在这里，规则一处改、各处生效：
@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from html import unescape as _unescape
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
+
+from ...integrations.plan_check_base import host_in_domains, url_host
 from urllib.request import Request, urlopen
 
 #: 政策会议通稿的官方发布域（含子域，如 gs.news.cn）——按 host 后缀判，防 lookalike
@@ -49,19 +51,6 @@ _TAIL_RE = re.compile(r"\n?\s*(?:责任编辑|（完）|【纠错】|版权所�
 #: 正文末尾的访问统计数字串（常裸写在页脚，无标签包裹）
 _TAIL_NUM_RE = re.compile(r"\n\d{18,}\s*$")
 _NORM_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
-
-
-def url_host(url: str) -> str:
-    """取 host（不含端口、路径、查询串）。"""
-    try:
-        return (urlparse(str(url or "")).hostname or "").lower()
-    except (ValueError, TypeError):
-        return ""
-
-
-def host_in_domains(host: str, domains: Sequence[str]) -> bool:
-    """按域名后缀判归属：`gs.news.cn` 算 news.cn，`fakegov.cn.evil.com` 不算 gov.cn。"""
-    return bool(host) and any(host == d or host.endswith("." + d) for d in domains)
 
 
 def strip_html(raw_html: Any, max_chars: int = DEFAULT_MAX_CHARS) -> str:
