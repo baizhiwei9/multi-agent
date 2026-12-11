@@ -40,8 +40,8 @@ class SupervisorProject(RoleProject):
     title = "经理/监理"
     description = "送审件打包 + 送审台账（框架实现，0 token）"
     capability = "supervisor"
-    actions = ("pack", "handoff", "ledger", "assign", "tune")
-    role_description = "经理：把上游结果压成送审件、记台账、必要时转交审计"
+    actions = ("pack", "handoff", "ledger", "assign", "tune", "plan_gate")
+    role_description = "经理：把上游结果压成送审件、记台账、派单前先过 plan_audit 冻结"
 
     def handlers(self) -> Dict[str, Dict[str, Any]]:
         return {}

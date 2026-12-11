@@ -151,6 +151,25 @@ def test_propose_rule_edits_hit_find(work_repo):
         assert e["find"] in text, f"{e['file']} 的 find 必须命中"
 
 
+def test_propose_workstreams_freeze_through_plan_audit(work_repo):
+    """补丁方案必须带 capability/action + 可机器判定的验收，否则派不出去。"""
+    from multi_agent.integrations import plan_audit
+
+    bugs = _bugs()
+    tri = BF.triage({"bugs": bugs, "repo_root": str(work_repo)})
+    loc = BF.locate({"bugs": bugs, "repo_root": str(work_repo)})
+    res = BF.propose({"bugs": bugs, "triage": tri, "locate": loc,
+                      "repo_root": str(work_repo)})
+    assert res["workstreams"]
+    for ws in res["workstreams"]:
+        assert ws["capability"] == "dev" and ws["action"] == "implement"
+        assert ws["acceptance"] and ws["acceptance"][0]["kind"] == "assert"
+        assert ws["acceptance"][0].get("command") or ws["acceptance"][0].get("check")
+    rec = plan_audit.gate({"items": res["workstreams"]})
+    assert rec["frozen"] is True, rec.get("reason")
+    assert rec["summary"]["criteria_machine"] >= len(res["workstreams"])
+
+
 def test_propose_never_escapes_repo(work_repo):
     bugs = [{"bug_id": "x", "endpoint": "/v1/shop/buy", "error_code": "TX_MISSING",
              "message": "没有事务", "frame": {"file": "../../../etc/passwd", "line": 1,
@@ -249,8 +268,9 @@ def test_role_projects_are_one_role_each():
     register_flow(BUGFIX_FLOW)
     assert "game_server_bugfix" in PIPELINES
     names = [s["name"] for s in BUGFIX_FLOW["steps"]]
-    # 采集 → 分诊 → 定位 → 方案 → 经理派单 → 开发 → ...
-    assert names[:6] == ["bugs", "triage", "locate", "propose", "dispatch", "fix"]
+    # 采集 → 分诊 → 定位 → 方案 → 规划冻结 → 经理派单 → 开发 → ...
+    assert names[:7] == ["bugs", "triage", "locate", "propose", "plan_gate",
+                         "dispatch", "fix"]
 
     # 编排只写 capability：缺谁要能报出来
     denied = check_capabilities(BUGFIX_FLOW, ["bug", "triage", "dev", "report"])
@@ -539,7 +559,7 @@ def test_login_bug_watch_demo_passes(capsys):
 
     assert run_demo.main() == 0
     out = capsys.readouterr().out
-    assert "17/17 项通过" in out and "[FAIL]" not in out
+    assert "18/18 项通过" in out and "[FAIL]" not in out
 
 
 def test_rule_edits_skip_public_login_auth(tmp_path):

@@ -290,11 +290,20 @@ def memory_section(mem: dict) -> str:
     lines = ["", "## 六、决策记忆", ""]
     rec = mem.get("record") or {}
     if rec:
-        lines.append("- 本批落盘 %d 条（跳过 %d 条，非「可买」不记）"
-                     % (rec.get("recorded_count", 0), rec.get("skipped_count", 0)))
+        lines.append("- 本批落盘 %d 条；非「可买」跳过 %d 条；落库失败 %d 条"
+                     % (rec.get("recorded_count", 0), rec.get("skipped_count", 0),
+                        rec.get("failed_count", 0)))
         for item in (rec.get("recorded") or [])[:5]:
             lines.append("  - %s → 到期 %s（id=%s）" % (item.get("code"), item.get("due_date"),
                                                      item.get("id")))
+        if rec.get("missing_price"):
+            lines.append("- 缺决策日收盘价 %d 只（已落盘，到期按 missing_price_at 跳过）：%s"
+                         % (len(rec["missing_price"]),
+                            "、".join(str(x.get("code")) for x in rec["missing_price"][:8])))
+        if not rec.get("ok", True):
+            lines.append("- ⚠️ 落库失败：%s"
+                         % "；".join("%s %s" % (x.get("code"), x.get("why"))
+                                    for x in (rec.get("failed") or [])[:5]))
     recall = mem.get("recall") or {}
     if recall:
         lines.append("")
@@ -334,7 +343,8 @@ def main(argv=None) -> int:
     ap.add_argument("--json", default="", help="完整结果落盘")
     ap.add_argument("--report", default="", help="Markdown 报告落盘")
     ap.add_argument("--memory-db", default="", help="决策记忆库（启用后出名单即落盘）")
-    ap.add_argument("--memory-horizon", type=int, default=20, help="决策持有期（交易日）")
+    ap.add_argument("--memory-horizon", type=int, default=20,
+                    help="决策持有期（自然日；memory 不按交易日历推 due_date）")
     ap.add_argument("--run-id", default="", help="决策 run_id；缺省用 pick-<数据日>（同日幂等）")
     ap.add_argument("--recall", type=int, default=0, metavar="N",
                     help="开局先回看每只候选最近 N 条决策（需 --memory-db）")

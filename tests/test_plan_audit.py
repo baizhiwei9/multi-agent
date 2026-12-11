@@ -2,6 +2,8 @@
 
 这些用例全程零 token、零网络，直调动作执行体，和 audit/supervisor 的测法一致。
 """
+import json
+
 from multi_agent.integrations import plan_audit, plan_profiles, supervisor
 from multi_agent.projects import Project
 
@@ -68,7 +70,9 @@ def test_supervisor_refuses_unfrozen_draft():
     assert "拒派" in out["reason"]
 
     ok = plan_audit.gate(_draft(_item()))
-    disp = supervisor.assign({"workstreams": [{"id": "T1"}], "plan_gate": ok})
+    same = [{"id": "T1", "capability": "dev", "action": "implement",
+             "acceptance": [_assert_cri()]}]
+    disp = supervisor.assign({"workstreams": same, "plan_gate": ok})
     assert disp["ok"] is True
     assert disp["assignments"][0]["criteria"], "派工单必须带机器可判的判据"
 
@@ -232,3 +236,63 @@ def test_run_action_and_profiles():
     assert "default" in plan_audit.run_action("profiles", {})["profiles"]
     rep = plan_audit.run_action("report", {"record": out})
     assert "规划与审计" in rep["markdown"]
+
+
+# ── 台账落盘并发：后写者不能把先写者的条目覆盖掉
+def test_ledger_save_merges_instead_of_overwriting(tmp_path):
+    path = tmp_path / "led.json"
+    a = plan_audit.Ledger()
+    a.append("dissent", {"task_id": "A", "statement": "A 的异议"})
+    a.save(path)
+
+    # B 在 A 落盘之前就已建好（旧进程/旧读），只有自己的一条
+    b = plan_audit.Ledger()
+    b.append("dissent", {"task_id": "B", "statement": "B 的异议"})
+    b.save(path)
+
+    final = plan_audit.Ledger.load(path)
+    assert final.verify() is True, "合并后哈希链必须自洽"
+    tids = [e.get("task_id") for e in final.entries]
+    assert tids == ["A", "B"], f"先写者被覆盖了：{tids}"
+
+
+def test_ledger_save_rechains_fork_from_same_base(tmp_path):
+    path = tmp_path / "led.json"
+    base = plan_audit.Ledger()
+    base.append("verdict", {"fingerprint": "f0"})
+    base.save(path)
+
+    a = plan_audit.Ledger.load(path)
+    a.append("dissent", {"task_id": "A"})
+    a.save(path)
+
+    b = plan_audit.Ledger.load(path)  # 同一份旧底，各自追加
+    b.entries = b.entries[:1]
+    b.append("dissent", {"task_id": "B"})
+    b.save(path)
+
+    final = plan_audit.Ledger.load(path)
+    assert final.verify() is True
+    assert [e.get("task_id") for e in final.entries if e.get("task_id")] == ["A", "B"]
+
+
+def test_verify_rejects_truncated_ledger(tmp_path):
+    draft = _draft(_item())
+    rec = plan_audit.gate(draft, out_dir=tmp_path)
+    assert rec["frozen"] is True
+    led_path = tmp_path / "plan_audit_ledger.json"
+    assert led_path.exists()
+
+    # 正常台账：verify 通过
+    ok = plan_audit.run_action("verify", {"record": rec, "draft": draft,
+                                          "ledger": str(led_path)})
+    assert ok["ok"] is True
+
+    # 台账被截断（异议被吞）：必须报 ledger_mismatch，而不是只看草图指纹
+    led = plan_audit.Ledger.load(led_path)
+    # 直接改盘模拟「整段被吞」：走 save() 会按合并语义把条目补回来
+    led_path.write_text(json.dumps(led.entries[:-1], ensure_ascii=False),
+                        encoding="utf-8")
+    bad = plan_audit.run_action("verify", {"record": rec, "draft": draft,
+                                           "ledger": str(led_path)})
+    assert bad["ok"] is False and bad["reason"] == "ledger_mismatch"

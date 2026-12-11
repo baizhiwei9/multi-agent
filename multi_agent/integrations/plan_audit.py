@@ -39,6 +39,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -376,11 +377,66 @@ class Ledger:
     def of_kind(self, kind: str) -> List[Dict[str, Any]]:
         return [copy.deepcopy(e) for e in self.entries if e.get("kind") == kind]
 
+    @staticmethod
+    def _rechain(entries: Sequence[Dict[str, Any]], prev: str) -> List[Dict[str, Any]]:
+        """把一段自带哈希链的条目接到新的 prev 上，重算 hash。"""
+        out: List[Dict[str, Any]] = []
+        for raw in entries:
+            body = {k: copy.deepcopy(v) for k, v in raw.items()
+                    if k not in ("hash", "prev_hash")}
+            body["prev_hash"] = prev
+            body["hash"] = _sha(canonical(body))
+            out.append(body)
+            prev = body["hash"]
+        return out
+
     def save(self, path: Any) -> str:
+        """并发安全落盘：文件锁 + 读盘尾 + 重链 + 原子替换。
+
+        两个 gate 从同一份旧台账起链时，直接 `write_text` 会让后写者覆盖先写者
+        （且两份链各自自洽，verify() 仍为 True）。这里在锁内重读磁盘、把本次
+        新增的尾部重新接到盘尾哈希上，保证「只追加」在并发下也成立。
+        """
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(canonical(self.entries), encoding="utf-8")
+        lock_path = p.with_name(p.name + ".lock")
+        with open(lock_path, "a+") as lock:
+            try:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):  # Windows / 无 flock 时退化为单写者假设
+                fcntl = None  # type: ignore[assignment]
+            try:
+                disk = Ledger.load(p) if p.exists() else Ledger()
+                merged = self._merge(disk.entries, self.entries)
+                tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+                tmp.write_text(canonical(merged), encoding="utf-8")
+                os.replace(tmp, p)
+                self.entries = merged
+            finally:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
         return str(p)
+
+    @classmethod
+    def _merge(cls, disk: Sequence[Dict[str, Any]],
+               mine: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """保留盘上已有条目；只把本次真正新增的尾部重链后接上。"""
+        if not disk:
+            return list(mine)
+        n = 0
+        while n < len(disk) and n < len(mine) \
+                and disk[n].get("hash") == mine[n].get("hash"):
+            n += 1
+        if n == len(disk):
+            return list(mine)          # 盘尾是本次内容的前缀：本次更新，保留本次
+        if n == len(mine):
+            return list(disk)          # 本次内容已被别的进程落盘：以盘为准
+        return list(disk) + cls._rechain(mine[n:], str(disk[-1].get("hash") or ""))
 
     @classmethod
     def load(cls, path: Any) -> "Ledger":
@@ -677,7 +733,16 @@ def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]
                     previous=params.get("previous"), ledger=led,
                     out_dir=params.get("out_dir"))
     if action == "verify":
-        return verify_frozen(params.get("record") or {}, params.get("draft") or {})
+        out = verify_frozen(params.get("record") or {}, params.get("draft") or {})
+        record = params.get("record") or {}
+        if params.get("ledger") and record.get("ledger_entries") is not None:
+            led = Ledger.load(params["ledger"])
+            if len(led.entries) < int(record.get("ledger_entries") or 0) or not led.verify():
+                out = {"ok": False, "reason": "ledger_mismatch",
+                       "message": "台账条目数少于裁决记录或哈希链断裂，异议可能已被覆盖",
+                       "entries": len(led.entries),
+                       "expected": int(record.get("ledger_entries") or 0)}
+        return out
     if action == "report":
         return {"markdown": section(params.get("record") or {}),
                 "summary": (params.get("record") or {}).get("summary") or {}}

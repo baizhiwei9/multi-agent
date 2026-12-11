@@ -100,3 +100,77 @@ def test_截图输出必须落在白名单(tmp_path, monkeypatch):
     out = W.run_action("screenshot",
                        {"url": "http://127.0.0.1:1/", "out": str(tmp_path / "a.png")})
     assert out["ok"] is False and out.get("denied")
+
+# ── SSRF 边界：allow_public 只放行公网，重定向/浏览器子请求逐跳重检
+def test_allow_public_拒绝云元数据与内网IP():
+    for url in ("http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/", "http://192.168.1.1/", "http://100.64.0.1/"):
+        with pytest.raises(W.Denied):
+            W._check_url(url, True)
+
+
+def test_allow_public_解析到内网的域名也拒(monkeypatch):
+    def fake_getaddrinfo(host, *a, **k):
+        return [(2, 1, 6, "", ("10.1.2.3", 0))]
+
+    monkeypatch.setattr(W.socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(W.Denied):
+        W._check_url("http://intranet.example/", True)
+
+
+def test_allow_public_公网域名放行(monkeypatch):
+    def fake_getaddrinfo(host, *a, **k):
+        return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(W.socket, "getaddrinfo", fake_getaddrinfo)
+    assert W._check_url("https://example.com/", True) == "example.com"
+
+
+def test_重定向到内网被拒_不跟随302():
+    import urllib.request
+
+    handler = W._SafeRedirectHandler(allow_public=True)
+    req = urllib.request.Request("http://127.0.0.1/")
+    with pytest.raises(W.Denied):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/")
+    with pytest.raises(W.Denied):
+        handler.redirect_request(req, None, 302, "Found", {},
+                                 "http://127.0.0.1@10.0.0.1/")
+
+
+def test_浏览器路由拦截内网子请求(monkeypatch):
+    class _Req:
+        def __init__(self, url):
+            self.url = url
+
+    class _Route:
+        def __init__(self):
+            self.state = ""
+
+        def continue_(self):
+            self.state = "continue"
+
+        def abort(self):
+            self.state = "abort"
+
+    class _Page:
+        def __init__(self):
+            self.routes = []
+
+        def route(self, pattern, fn):
+            self.routes.append((pattern, fn))
+
+    page = _Page()
+    guard = W._guard_browser_requests(page, allow_public=True)
+    pattern, fn = page.routes[0]
+    assert pattern == "**/*"
+
+    cases = [("data:image/png;base64,AA==", "continue"),
+             ("about:blank", "continue"),
+             ("http://169.254.169.254/latest/meta-data/", "abort"),
+             ("http://10.0.0.1/", "abort")]
+    for url, want in cases:
+        route = _Route()
+        fn(route, _Req(url))
+        assert route.state == want, url
+    assert len(guard["blocked"]) == 2

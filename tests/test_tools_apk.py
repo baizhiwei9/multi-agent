@@ -88,3 +88,37 @@ def test_无_adb_时_install_不假成功(project):
     out = A.run_action("install", {"apk": str(apk)})
     assert out["ok"] is False
     assert out.get("missing") == "adb" or out.get("denied")
+
+# ── 构建参数/环境白名单：构建脚本不是任意执行入口
+def test_extra_args_只收构建选项():
+    ok = A._check_extra_args(["--offline", "--no-daemon", "--stacktrace",
+                              "--console=plain", "--warning-mode=all",
+                              "--max-workers=4", "-q"])
+    assert ok == ["--offline", "--no-daemon", "--stacktrace",
+                  "--console=plain", "--warning-mode=all", "--max-workers=4", "-q"]
+    for bad in (["-p", "/tmp"], ["--project-dir=/tmp"], ["-I", "init.gradle"],
+                ["--init-script=init.gradle"], ["--include-build", "/x"],
+                ["-Dfoo=bar"], ["@args.txt"], ["--noxxx"], ["rm -rf /"]):
+        with pytest.raises(A.Denied):
+            A._check_extra_args(bad)
+
+
+def test_env_只收_sdk_jdk_键():
+    got = A._check_env_extra({"ANDROID_HOME": "/sdk", "ANDROID_SDK_ROOT": "/sdk2",
+                              "JAVA_HOME": "/jdk"})
+    assert got["ANDROID_HOME"] == "/sdk" and got["JAVA_HOME"] == "/jdk"
+    for bad in ({"GRADLE_OPTS": "-x"}, {"JAVA_TOOL_OPTIONS": "-javaagent:x"},
+                {"_JAVA_OPTIONS": "-x"}, {"PATH": "/bin"}):
+        with pytest.raises(A.Denied):
+            A._check_env_extra(bad)
+    with pytest.raises(A.Denied):
+        A._check_env_extra({"ANDROID_HOME": ""})
+    with pytest.raises(A.Denied):
+        A._check_env_extra({"ANDROID_HOME": "x" * 4097})
+
+
+def test_build_拒绝危险_extra_args_不进子进程(project):
+    _fake_gradlew(project)
+    out = A.run_action("build", {"project": str(project), "task": "assembleDebug",
+                                 "extra_args": ["--init-script", "evil.gradle"]})
+    assert out["ok"] is False and out.get("denied")

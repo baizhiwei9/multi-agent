@@ -75,3 +75,43 @@ def _write(path: Path, payload: dict) -> Path:
     import json
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
+
+def test_record_missing_price_is_kept_and_flagged(tmp_path):
+    """可买但决策日无收盘价：仍落盘（到期判 missing_price_at），并单独点名。"""
+    db = str(tmp_path / "mem.db")
+    pool = [{"code": "000001.SZ", "name": "平安银行", "seats_n": 1,
+             "as_of": "2026-12-01", "reasons": ["单席命中"],
+             "evidence": [{"as_of": "2026-11-28", "close": 11.0}]}]
+    out = memory_hook.record_pool(pool, [{"code": "000001.SZ", "verdict": "可买"}],
+                                  db_path=db, run_id="r1", as_of="2026-12-01")
+    assert out["ok"] is True and out["recorded_count"] == 1
+    assert out["failed_count"] == 0
+    assert out["missing_price"] and out["missing_price"][0]["code"] == "000001.SZ"
+    assert "missing_price_at" in out["missing_price"][0]["why"]
+
+
+def test_record_failure_does_not_kill_panel(tmp_path, monkeypatch):
+    """单只写库炸了：不抛异常、记为 failed，其余照常落盘。"""
+    db = str(tmp_path / "mem.db")
+    real = memory_hook.memory.record
+    calls = {"n": 0}
+
+    def flaky(params):
+        calls["n"] += 1
+        if params["symbol"] == "600000.SH":
+            raise RuntimeError("库被锁")
+        return real(params)
+
+    monkeypatch.setattr(memory_hook.memory, "record", flaky)
+    pool = _pool()
+    out = memory_hook.record_pool(
+        pool,
+        [{"code": "600000.SH", "verdict": "可买"},
+         {"code": "000001.SZ", "verdict": "可买"}],
+        db_path=db, run_id="r2", as_of="2026-12-01")
+    assert calls["n"] == 2
+    assert out["ok"] is False and out["failed_count"] == 1
+    assert out["failed"][0]["code"] == "600000.SH"
+    assert "RuntimeError" in out["failed"][0]["why"]
+    assert out["recorded_count"] == 1
+    assert out["recorded"][0]["code"] == "000001.SZ"

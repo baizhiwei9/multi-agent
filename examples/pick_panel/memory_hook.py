@@ -54,7 +54,9 @@ def record_pool(pool: Sequence[Dict[str, Any]], verdicts: Sequence[Dict[str, Any
     """把「可买」的候选逐只落进决策库；返回记录清单与被跳过的原因。"""
     by_code = {str(v.get("code") or ""): v for v in verdicts or []}
     recorded: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []      # 口径内不记：非「可买」
+    failed: List[Dict[str, Any]] = []       # 该记但没记上：库打不开 / 写失败
+    missing_price: List[Dict[str, Any]] = []  # 已落盘但缺决策日价，到期会 missing_price_at
     for rec in pool or []:
         code = str(rec.get("code") or "")
         if not code:
@@ -63,22 +65,31 @@ def record_pool(pool: Sequence[Dict[str, Any]], verdicts: Sequence[Dict[str, Any
         if verdict != "可买":
             skipped.append({"code": code, "name": rec.get("name"), "why": verdict})
             continue
+        price_at = price_of(rec)
+        if price_at is None:
+            missing_price.append({"code": code, "name": rec.get("name"),
+                                  "why": "决策日缺收盘价，落盘后到期将判 missing_price_at"})
         reasons = [str(x) for x in (rec.get("reasons") or [])][:2]
         basis = "；".join(reasons)[:200] or f"{rec.get('seats_n') or 0} 席命中"
         params = {"symbol": code, "direction": "long", "horizon_days": int(horizon_days),
                   "basis": basis, "run_id": run_id, "model": model,
-                  "price_at": price_of(rec), "db_path": db_path}
+                  "price_at": price_at, "db_path": db_path}
         if as_of:
             params["as_of"] = as_of
-        out = memory.record(params)
+        try:
+            out = memory.record(params)
+        except Exception as exc:  # noqa: BLE001 - 单只写失败不该炸掉整张面板
+            out = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
         if out.get("ok"):
             recorded.append({"code": code, "id": out.get("id"), "created": out.get("created"),
                              "due_date": out.get("due_date")})
         else:
-            skipped.append({"code": code, "name": rec.get("name"),
-                            "why": out.get("error") or "record 失败"})
-    return {"ok": True, "run_id": run_id, "recorded": recorded, "skipped": skipped,
-            "recorded_count": len(recorded), "skipped_count": len(skipped)}
+            failed.append({"code": code, "name": rec.get("name"),
+                           "why": out.get("error") or "record 失败"})
+    return {"ok": not failed, "run_id": run_id, "recorded": recorded, "skipped": skipped,
+            "failed": failed, "missing_price": missing_price,
+            "recorded_count": len(recorded), "skipped_count": len(skipped),
+            "failed_count": len(failed)}
 
 
 def recall_pool(pool: Sequence[Dict[str, Any]], db_path: str, limit: int = 3) -> Dict[str, Any]:

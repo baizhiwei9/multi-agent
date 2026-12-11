@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from multi_agent import limits as L
+from multi_agent.integrations import plan_audit
 from multi_agent.integrations import supervisor as S
 
 
@@ -93,7 +94,7 @@ def test_ledger_marks_stopped_reason():
 
 
 # ───────────────────────────────────────────── 接入
-def test_register_exposes_five_actions():
+def test_register_exposes_six_actions():
     class RT:
         client = None
 
@@ -107,14 +108,40 @@ def test_register_exposes_five_actions():
     S.register(rt)
     assert set(rt.handlers) == {("supervisor", "pack"), ("supervisor", "handoff"),
                                 ("supervisor", "ledger"), ("supervisor", "assign"),
-                                ("supervisor", "tune")}
+                                ("supervisor", "tune"), ("supervisor", "plan_gate")}
     tuned = rt.handlers[("supervisor", "tune")]({"weights": {"crash": 2},
                                                  "major_weight": 0.8}, {})
     assert tuned["weights"]["crash"] == 2.0 and tuned["major_weight"] == 0.8
-    # 经理派单：工作流 → 谁干、干什么
+    # 经理派单：工作流 → 谁干、干什么；必须先过 plan_audit 冻结
+    streams = [{"id": "ws1", "capability": "dev", "action": "implement",
+                "files": ["a.py"], "edits": [{}],
+                "acceptance": [{"kind": "assert", "statement": "语法通过",
+                                "command": "python -m py_compile a.py"}]}]
+    gate = rt.handlers[("supervisor", "plan_gate")]({"draft": {"items": streams}}, {})
+    assert gate["frozen"] is True, gate.get("reason")
     assigned = rt.handlers[("supervisor", "assign")](
-        {"workstreams": [{"id": "ws1", "files": ["a.py"], "edits": [{}]}]}, {})
+        {"workstreams": streams, "plan_gate": gate}, {})
     assert assigned["count"] == 1
     assert assigned["assignments"][0]["capability"] == "dev"
     assert rt.handlers[("supervisor", "pack")]({"payload": "x"}, {})["chars"] == 1
     assert rt.handlers[("supervisor", "handoff")]({"payload": "x"}, {})["degraded"] is True
+
+
+def test_assign_refuses_without_frozen_gate():
+    assigned = S.assign({"workstreams": [{"id": "ws1", "files": ["a.py"]}]})
+    assert assigned["ok"] is False and assigned["count"] == 0
+    assert "plan_audit" in assigned["reason"]
+
+
+def test_assign_refuses_tampered_workstreams():
+    """冻结后上游改稿再派单：指纹对不上，必须拒。"""
+    streams = [{"id": "ws1", "capability": "dev", "action": "implement",
+                "acceptance": [{"kind": "assert", "statement": "可跑",
+                                "command": "python -m py_compile a.py"}]}]
+    gate = plan_audit.gate({"items": streams})
+    assert gate["frozen"] is True
+    streams = [dict(streams[0], edits=[{"file": "a.py"}])]  # 冻结契约不含 edits，但草图文案变了
+    changed = [dict(streams[0], acceptance=[{"kind": "assert", "statement": "换了标准",
+                                             "check": "other"}])]
+    out = S.assign({"workstreams": changed, "plan_gate": gate})
+    assert out["ok"] is False and "改版" in out["reason"]

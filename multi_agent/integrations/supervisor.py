@@ -235,9 +235,11 @@ def assign(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     """
     params = params or {}
     gate = params.get("plan_gate")
-    if gate is not None and not (isinstance(gate, dict) and gate.get("frozen")):
+    if not (isinstance(gate, dict) and gate.get("frozen")
+            and isinstance(gate.get("contract"), dict)):
         # 草图没过审就派单，后面每个执行者都会在错误方向上高效工作。
         # 这是硬闸：没有冻结契约就没有派工单，不靠任何角色自觉。
+        # plan_gate 必填——缺省即通过等于把闸门交给调用方自觉。
         return {"ok": False, "degraded": True, "count": 0, "assignments": [],
                 "reason": "规划草图未经 plan_audit 冻结，拒派：先补可验收判据，"
                           "或处理审计异议（覆盖要带 by/reason，且会留痕）"}
@@ -248,11 +250,23 @@ def assign(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
         return {"ok": False, "degraded": True, "count": 0, "assignments": [],
                 "reason": "没有可分派的工作流（上游 propose 没产出或全部 deferred）"}
 
+    # 派单前复核：冻结契约必须对得上**当前这一版** workstreams。
+    # 只验 "frozen=True" 不够——上游改完草图却复用旧裁决是最常见的绕过方式。
+    from . import plan_audit
+    checked = plan_audit.verify_frozen(gate, {"workstreams": items})
+    if not checked.get("ok"):
+        return {"ok": False, "degraded": True, "count": 0, "assignments": [],
+                "reason": "拒派：" + str(checked.get("message") or checked.get("reason")
+                                        or "冻结契约校验失败")}
+    contract = gate["contract"]
+    if contract.get("fingerprint") and contract["fingerprint"] != checked.get("fingerprint"):
+        return {"ok": False, "degraded": True, "count": 0, "assignments": [],
+                "reason": "拒派：契约指纹与裁决记录不一致，冻结件可能被篡改，必须重审"}
+
     # 冻结契约里的判据优先于自由文本 acceptance：契约是机器可判的那一份
     contracted = {}
-    if isinstance(gate, dict):
-        for entry in (gate.get("contract") or {}).get("items") or []:
-            contracted[str(entry.get("task_id"))] = entry
+    for entry in contract.get("items") or []:
+        contracted[str(entry.get("task_id"))] = entry
 
     cap = str(params.get("capability") or "dev")
     action = str(params.get("action") or "implement")
@@ -322,9 +336,20 @@ def tune(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[s
             "source": "config+params", "reason": ""}
 
 
+def plan_gate(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """把 plan_audit 的裁决入口挂在 supervisor 上（零 token 转发）。
+
+    这样编排可以在一条 flow 里直接用 `supervisor/plan_gate` 产出冻结件，
+    不必要求调用方额外部署 plan_audit capability；裁决口径仍只有一份。
+    """
+    from . import plan_audit
+
+    return plan_audit.run_action("gate", params, ctx)
+
+
 def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None,
                client: Any = None) -> Dict[str, Any]:
-    """动作执行体（单测可直调）：`pack` / `handoff` / `ledger` / `assign` / `tune`。"""
+    """动作执行体（单测可直调）：`pack` / `handoff` / `ledger` / `assign` / `tune` / `plan_gate`。"""
     if action == "pack":
         return pack(params, ctx)
     if action == "handoff":
@@ -335,6 +360,8 @@ def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]
         return assign(params, ctx)
     if action == "tune":
         return tune(params, ctx)
+    if action == "plan_gate":
+        return plan_gate(params, ctx)
     raise ValueError(f"supervisor 不支持的动作：{action}")
 
 
@@ -357,3 +384,5 @@ def register(runtime, client: Any = None) -> None:
     runtime.add_handler("supervisor", "ledger", lambda p, c: run_action("ledger", p, c))
     runtime.add_handler("supervisor", "assign", lambda p, c: run_action("assign", p, c))
     runtime.add_handler("supervisor", "tune", lambda p, c: run_action("tune", p, c))
+    runtime.add_handler("supervisor", "plan_gate",
+                        lambda p, c: run_action("plan_gate", p, c))
