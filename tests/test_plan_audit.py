@@ -296,3 +296,53 @@ def test_verify_rejects_truncated_ledger(tmp_path):
     bad = plan_audit.run_action("verify", {"record": rec, "draft": draft,
                                            "ledger": str(led_path)})
     assert bad["ok"] is False and bad["reason"] == "ledger_mismatch"
+
+
+# ── #126：plan_gate 必须由 plan_audit 签发，调用方自证不再受理
+def test_forged_plan_gate_is_rejected():
+    draft = _draft(_item())
+    fp = plan_audit.fingerprint(plan_audit.normalize_draft(draft))
+    forged = {
+        "frozen": True, "fingerprint": fp,
+        "contract": {"fingerprint": fp, "items": []},
+        "delivery_status": "PASS", "round": 1, "profile": "default",
+    }
+    out = supervisor.assign({
+        "workstreams": [{"id": "T1", "capability": "dev", "action": "implement",
+                         "acceptance": [_assert_cri()]}],
+        "plan_gate": forged}, {})
+    assert out["ok"] is False and out["count"] == 0
+    assert "签名无效" in out["reason"]
+    assert plan_audit.verify_frozen(forged, draft)["reason"] == "gate_signature_invalid"
+
+
+def test_signed_gate_rejects_post_audit_tampering():
+    draft = _draft(_item())
+    rec = plan_audit.gate(draft)
+    assert plan_audit.verify_gate_signature(rec) is True
+
+    # 改 frozen
+    assert plan_audit.verify_gate_signature(dict(rec, frozen=False)) is False
+    # 改契约内容（判据被掏空）但保留原指纹与签名
+    tampered = json.loads(json.dumps(rec))
+    tampered["contract"]["items"][0]["criteria"] = []
+    assert plan_audit.verify_gate_signature(tampered) is False
+
+    out = supervisor.assign({
+        "workstreams": [{"id": "T1", "capability": "dev", "action": "implement",
+                         "acceptance": [_assert_cri()]}],
+        "plan_gate": tampered}, {})
+    assert out["ok"] is False and "签名无效" in out["reason"]
+
+
+def test_gate_key_from_env_binds_signature(monkeypatch):
+    """跨进程部署用 MULTI_AGENT_PLAN_GATE_KEY 共享密钥；换密钥即拒。"""
+    monkeypatch.setenv(plan_audit.GATE_KEY_ENV, "key-1")
+    draft = _draft(_item())
+    rec = plan_audit.gate(draft)
+    assert plan_audit.verify_frozen(rec, draft)["ok"] is True
+
+    monkeypatch.setenv(plan_audit.GATE_KEY_ENV, "key-2")
+    verdict = plan_audit.verify_frozen(rec, draft)
+    assert verdict["ok"] is False
+    assert verdict["reason"] == "gate_signature_invalid"

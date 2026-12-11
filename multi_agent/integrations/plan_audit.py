@@ -38,8 +38,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -69,6 +71,53 @@ def canonical(obj: Any) -> str:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# 冻结件签名：gate 由本进程（或配置了同一密钥的进程）签发，派单方只能校验。
+# 只靠明文 fingerprint 是自证——调用方可以自己算一份指纹再填 frozen=True。
+# 跨进程部署时用环境变量共享密钥；未配置则为进程内随机密钥（gate/assign
+# 在同一条 flow 的同一进程里跑时足够）。
+GATE_KEY_ENV = "MULTI_AGENT_PLAN_GATE_KEY"
+_PROCESS_GATE_KEY = secrets.token_bytes(32)
+
+
+def _gate_key() -> bytes:
+    raw = os.environ.get(GATE_KEY_ENV)
+    if raw:
+        return hashlib.sha256(raw.encode("utf-8")).digest()
+    return _PROCESS_GATE_KEY
+
+
+def _gate_body(record: Dict[str, Any]) -> str:
+    """签名只覆盖闸门真正消费的字段；附加元数据（日志/耗时）不参与。"""
+    return canonical({
+        "fingerprint": record.get("fingerprint"),
+        "frozen": record.get("frozen"),
+        "round": record.get("round"),
+        "profile": record.get("profile"),
+        "delivery_status": record.get("delivery_status"),
+        "contract": record.get("contract"),
+    })
+
+
+def _sign_gate(record: Dict[str, Any]) -> Dict[str, Any]:
+    sig = hmac.new(_gate_key(), _gate_body(record).encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    record = dict(record)
+    record["gate_sig"] = sig
+    return record
+
+
+def verify_gate_signature(record: Dict[str, Any]) -> bool:
+    """冻结件是否由 plan_audit 签发且未被篡改（伪造 frozen/contract 一律为假）。"""
+    if not isinstance(record, dict):
+        return False
+    sig = record.get("gate_sig")
+    if not isinstance(sig, str) or not sig:
+        return False
+    expect = hmac.new(_gate_key(), _gate_body(record).encode("utf-8"),
+                      hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expect)
 
 
 def _as_list(value: Any) -> List[Any]:
@@ -602,13 +651,24 @@ def gate(draft_payload: Any, profile: Any = "default", *, overrides: Any = None,
     ledger.append("verdict", {"fingerprint": fp, "round": round_no, "profile": prof.name,
                               "frozen": frozen, "summary": record["summary"]})
     record["ledger_entries"] = len(ledger.entries)
+    # 签发：冻结件带 HMAC，Supervisor 只认签发过的 gate，#126
+    record = _sign_gate(record)
     if out_dir:
         persist(record, out_dir, ledger=ledger)
     return record
 
 
 def verify_frozen(record: Dict[str, Any], draft_payload: Any) -> Dict[str, Any]:
-    """派单前复核：这份冻结契约对的是不是**当前这版**草图。改一个字都不算数。"""
+    """派单前复核：这份冻结契约对的是不是**当前这版**草图。改一个字都不算数。
+
+    `#126` 起先验 HMAC：frozen / contract / fingerprint 都是可伪造的自证字段，
+    只有 plan_audit 用闸门密钥签发过的记录才受理。签名覆盖 `_gate_body`
+    列出的字段；`gate_sig` 缺失、被改、或是调用方自己拼的 → 一律拒派。
+    """
+    if not verify_gate_signature(record):
+        return {"ok": False, "reason": "gate_signature_invalid",
+                "message": "冻结件签名无效：plan_gate 必须由 plan_audit 签发，"
+                           "调用方自填 frozen/contract/fingerprint 不受理"}
     fp = fingerprint(normalize_draft(draft_payload))
     if not record.get("frozen"):
         return {"ok": False, "reason": "草图未冻结，拒派"}
