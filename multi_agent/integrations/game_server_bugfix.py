@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -448,13 +449,29 @@ def propose(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dic
             })
             continue
         files = sorted({e["file"] for e in kept})
+        label = str(c.get("endpoint") or c.get("id"))
+        py_files = [f for f in files if str(f).endswith(".py")]
+        pyc_cmd = ("python -m py_compile " + " ".join(shlex.quote(f) for f in py_files)
+                   if py_files else "")
+        acceptance = [{
+            "kind": "assert",
+            "statement": f"{label} 相关缺陷已修复，补丁可应用且语法检查通过",
+            # 语法能跑是机器能验的最低门槛；逻辑是否真修好仍要审计/人工复核，不假装覆盖。
+            "command": pyc_cmd,
+        }] if pyc_cmd else [{
+            "kind": "assert",
+            "statement": f"{label} 补丁已应用（无 Python 文件，语法检查不适用）",
+            "check": "edits_applied",
+        }]
         workstreams.append({
             "id": f"fix-{c.get('id')}",
-            "name": f"修复 {c.get('endpoint') or c.get('id')}",
+            "capability": "dev",
+            "action": "implement",
+            "name": f"修复 {label}",
             "scope": "；".join(sorted({e.get("why") or "" for e in kept} - {""})),
             "files": files,
             "edits": kept,
-            "acceptance": [f"{c.get('endpoint') or c.get('id')} 相关缺陷已修复且语法通过"],
+            "acceptance": acceptance,
         })
 
     try:

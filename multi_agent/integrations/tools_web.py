@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import html.parser
+import ipaddress
 import os
 import signal
 import socket
@@ -257,12 +258,16 @@ class _PageScan(html.parser.HTMLParser):
         self.anchors = 0
         self.scripts = 0
         self.images = 0
+        self.links: List[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:  # noqa: ANN001
         if tag == "title":
             self._in_title = True
         elif tag == "a":
             self.anchors += 1
+            href = dict(attrs).get("href")
+            if href and len(self.links) < 50:  # 文档承诺「内链外链」，给可核对的清单
+                self.links.append(str(href)[:300])
         elif tag == "script":
             self.scripts += 1
         elif tag == "img":
@@ -277,6 +282,28 @@ class _PageScan(html.parser.HTMLParser):
             self.title += data.strip()
 
 
+def _public_ip(host: str) -> None:
+    """解析 host 的每个地址，任何一个不是公网地址就拒。
+
+    只查 hostname 字符串挡不住 `169.254.169.254`、`10.0.0.0/8`、以及解析到内网的
+    域名；而 `allow_public=true` 的语义是「可以出网」，不是「什么都能打」。
+    """
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise Denied(f"域名解析失败，无法确认是公网地址：{host}（{exc}）")
+    ips = {str(info[4][0]) for info in infos if info[4]}
+    if not ips:
+        raise Denied(f"域名解析不到地址：{host}")
+    for raw in sorted(ips):
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            raise Denied(f"无法识别的解析结果：{host} -> {raw}")
+        if not ip.is_global:
+            raise Denied(f"allow_public 只放行公网地址，拒绝内网/保留地址：{host} -> {raw}")
+
+
 def _check_url(url: str, allow_public: bool) -> str:
     parsed = urlparse(str(url or ""))
     if parsed.scheme not in ("http", "https"):
@@ -284,9 +311,24 @@ def _check_url(url: str, allow_public: bool) -> str:
     host = (parsed.hostname or "").lower()
     if not host:
         raise Denied(f"URL 缺 host：{url}")
-    if not allow_public and host not in _LOCAL_HOSTS:
+    if host in _LOCAL_HOSTS:
+        return host
+    if not allow_public:
         raise Denied(f"默认只访问本机，公网需 allow_public=true：{host}")
+    _public_ip(host)
     return host
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """每一跳重定向都重跑白名单/公网判定，不让 302 把请求带出边界。"""
+
+    def __init__(self, allow_public: bool) -> None:
+        super().__init__()
+        self.allow_public = bool(allow_public)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        _check_url(newurl, self.allow_public)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def probe(url: str, with_js: bool = False, allow_public: bool = False,
@@ -296,16 +338,23 @@ def probe(url: str, with_js: bool = False, allow_public: bool = False,
     out: Dict[str, Any] = {"ok": False, "url": url, "host": host,
                            "allow_public": bool(allow_public)}
     req = urllib.request.Request(url, headers={"User-Agent": "multi-agent/web_run"})
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_public))
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:  # noqa: S310
+        with opener.open(req, timeout=float(timeout_s)) as resp:
             raw = resp.read(4 * 1024 * 1024)
             charset = resp.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="replace")
+            final_url = resp.geturl()
             out.update({"ok": True, "status": int(resp.status),
                         "content_type": resp.headers.get("Content-Type", ""),
-                        "bytes": len(raw)})
+                        "bytes": len(raw), "final_url": final_url,
+                        "host": (urlparse(final_url).hostname or host).lower()})
     except urllib.error.HTTPError as exc:
         out.update({"ok": False, "status": int(exc.code), "error": "http_error"})
+        return out
+    except Denied as exc:
+        # 重定向中途被拒也要如实标注 denied，不能降级成普通网络错误。
+        out.update({"ok": False, "denied": True, "reason": str(exc)})
         return out
     except Exception as exc:  # noqa: BLE001
         out.update({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
@@ -317,15 +366,39 @@ def probe(url: str, with_js: bool = False, allow_public: bool = False,
     except Exception:  # noqa: BLE001 - 坏 HTML 不该让探测失败
         pass
     out.update({"title": scan.title.strip()[:200], "anchors": scan.anchors,
-                "scripts": scan.scripts, "images": scan.images,
+                "links": scan.links, "scripts": scan.scripts, "images": scan.images,
                 "html_head": _tail(text[:max_chars], max_chars)})
 
     if with_js:
-        out["js"] = _js_probe(url, timeout_s)
+        out["js"] = _js_probe(url, timeout_s, allow_public)
     return out
 
 
-def _js_probe(url: str, timeout_s: float) -> Dict[str, Any]:
+_BROWSER_PASS_SCHEMES = {"data", "blob", "about", "chrome", "chrome-extension", "devtools"}
+
+
+def _guard_browser_requests(page, allow_public: bool) -> Dict[str, Any]:
+    """浏览器侧的白名单：页面跳转与子资源都按同一套 URL 规则放行/拦截。"""
+    blocked: List[str] = []
+
+    def _route(route, request) -> None:  # noqa: ANN001
+        scheme = urlparse(request.url).scheme
+        if scheme in _BROWSER_PASS_SCHEMES:
+            route.continue_()
+            return
+        try:
+            _check_url(request.url, allow_public)
+        except Denied as exc:
+            blocked.append(f"{request.url} -> {exc}"[:400])
+            route.abort()
+            return
+        route.continue_()
+
+    page.route("**/*", _route)
+    return {"blocked": blocked}
+
+
+def _js_probe(url: str, timeout_s: float, allow_public: bool = False) -> Dict[str, Any]:
     """用浏览器取运行时错误——这是 HTTP GET 拿不到的那一半。"""
     try:
         from playwright.sync_api import sync_playwright
@@ -337,16 +410,19 @@ def _js_probe(url: str, timeout_s: float) -> Dict[str, Any]:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--no-sandbox"])
             page = browser.new_page()
+            guard = _guard_browser_requests(page, allow_public)
             page.on("console", lambda msg: console.append(f"{msg.type}: {msg.text}")
                     if msg.type == "error" else None)
             page.on("pageerror", lambda err: page_errors.append(str(err)[:300]))
             page.goto(url, timeout=float(timeout_s) * 1000, wait_until="load")
             title = page.title()
             final_url = page.url
+            blocked = list(guard["blocked"])
             browser.close()
         return {"ok": True, "title": title, "final_url": final_url,
                 "console_errors": console[:20], "page_errors": page_errors[:20],
-                "error_count": len(console) + len(page_errors)}
+                "error_count": len(console) + len(page_errors),
+                "blocked_requests": blocked[:20]}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}",
                 "console_errors": console[:20], "page_errors": page_errors[:20]}
@@ -382,6 +458,7 @@ def screenshot(url: str, out: str, width: int = 1440, height: int = 900,
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--no-sandbox"])
             page = browser.new_page(viewport={"width": int(width), "height": int(height)})
+            _guard_browser_requests(page, allow_public)
             page.goto(url, timeout=float(timeout_s) * 1000, wait_until="load")
             page.screenshot(path=str(target), full_page=bool(full_page))
             title = page.title()

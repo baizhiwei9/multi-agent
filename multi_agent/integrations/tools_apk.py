@@ -43,6 +43,20 @@ _TASK_RE = re.compile(r"^(assemble|bundle|test|clean)[\w:.\-]*$")
 _BUILD_TIMEOUT = 1800.0
 _LOCK = threading.RLock()
 
+#: gradlew 只放行「不改变执行面」的选项。不是黑名单：没列出的参数一律拒，
+#: 免得 `-p/--project-dir`、`-I/--init-script`、`--include-build`、`-D…` 这些
+#: 能把构建挪出白名单或加载任意脚本的参数漏进来。
+_GRADLE_FLAG_RE = re.compile(
+    r"^(?:--offline|--no-daemon|--daemon|--parallel|--no-parallel|--build-cache|--no-build-cache|"
+    r"--stacktrace|--full-stacktrace|--info|--debug|--quiet|-q|--warn|--no-warn|"
+    r"--continue|--no-continue|--refresh-dependencies|--rerun-tasks|"
+    r"--configuration-cache|--no-configuration-cache|"
+    r"--console=(?:plain|rich|auto|verbose)|--warning-mode=(?:all|fail|summary|none)|"
+    r"--max-workers=\d+)$"
+)
+#: env 只放行 SDK / JDK 的位置键；GRADLE_OPTS、JAVA_TOOL_OPTIONS 等可注入执行面的键不放。
+_ENV_KEY_RE = re.compile(r"^(?:ANDROID_[A-Z0-9_]+|JAVA_HOME)$")
+
 
 # --------------------------------------------------------------------- 环境自检
 def _which_all(names: Sequence[str]) -> Dict[str, Optional[str]]:
@@ -111,6 +125,34 @@ def _check_task(task: str) -> str:
     return task
 
 
+def _check_extra_args(extra_args: Optional[Sequence[str]]) -> List[str]:
+    """extra_args 只收白名单里的 gradle 选项；路径/脚本/属性类参数一律拒。"""
+    out: List[str] = []
+    for raw in extra_args or []:
+        arg = str(raw or "")
+        if not _GRADLE_FLAG_RE.match(arg):
+            raise Denied(
+                f"extra_args 不接受该参数：{arg!r}（只允许 --offline/--no-daemon/"
+                "--stacktrace/--info/--console=plain 等构建选项；"
+                "-p/--project-dir、-I/--init-script、--include-build、-D 等一律拒绝）")
+        out.append(arg)
+    return out
+
+
+def _check_env_extra(env_extra: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """env 只收 SDK/JDK 位置键，且值必须是非空短字符串。"""
+    out: Dict[str, str] = {}
+    for key, value in (env_extra or {}).items():
+        if not isinstance(key, str) or not _ENV_KEY_RE.match(key):
+            raise Denied(
+                f"env 不接受该键：{key!r}（只允许 ANDROID_* 与 JAVA_HOME；"
+                "GRADLE_OPTS / JAVA_TOOL_OPTIONS / _JAVA_OPTIONS 会改变执行面）")
+        if not isinstance(value, str) or not value or len(value) > 4096:
+            raise Denied(f"env[{key}] 必须是非空且不超过 4096 字符的字符串")
+        out[key] = value
+    return out
+
+
 # ------------------------------------------------------------------------ build
 def build(project: str, task: str = "assembleDebug", timeout_s: float = _BUILD_TIMEOUT,
           extra_args: Optional[Sequence[str]] = None,
@@ -134,13 +176,10 @@ def build(project: str, task: str = "assembleDebug", timeout_s: float = _BUILD_T
                     "path": str(gradlew),
                     "hint": f"chmod +x {gradlew}"}
         cmd = [str(gradlew), task]
-    for arg in extra_args or []:
-        cmd.append(str(arg))
+    cmd += _check_extra_args(extra_args)
 
     env = os.environ.copy()
-    for key, value in (env_extra or {}).items():
-        if isinstance(key, str) and isinstance(value, str):
-            env[key] = value
+    env.update(_check_env_extra(env_extra))
 
     started = time.time()
     try:
@@ -304,9 +343,13 @@ def sign(apk: str, keystore: str, alias: str, out: Optional[str] = None,
 
     cmd = [signer, "sign", "--ks", str(ks), "--ks-key-alias", str(alias),
            "--out", str(dst), str(src)]
+    env = None
     if store_pass:
-        cmd += ["--ks-pass", f"pass:{store_pass}"]
-    result = _run_cmd(cmd, timeout_s=180.0, cwd=str(src.parent))
+        # 口令不进 argv（ps / /proc/<pid>/cmdline 对同机可见），走 apksigner 的 env: 语法。
+        cmd += ["--ks-pass", "env:APK_KEYSTORE_PASS"]
+        env = os.environ.copy()
+        env["APK_KEYSTORE_PASS"] = str(store_pass)
+    result = _run_cmd(cmd, timeout_s=180.0, cwd=str(src.parent), env=env)
     result["out"] = str(dst)
     return result
 
@@ -315,10 +358,11 @@ def _run_adb(cmd: List[str], timeout_s: float) -> Dict[str, Any]:
     return _run_cmd(cmd, timeout_s=timeout_s)
 
 
-def _run_cmd(cmd: List[str], timeout_s: float, cwd: Optional[str] = None) -> Dict[str, Any]:
+def _run_cmd(cmd: List[str], timeout_s: float, cwd: Optional[str] = None,
+             env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=float(timeout_s),  # noqa: S603
-                              shell=False, cwd=cwd)
+                              shell=False, cwd=cwd, env=env)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout", "timeout_s": timeout_s}
     except FileNotFoundError:
