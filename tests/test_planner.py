@@ -67,8 +67,9 @@ def test_stock_template_inherits_discipline():
     out = P.build("stock", "判断 510300 未来一个月方向")
     assert out["ok"], out
     assert out["template"] == "stock"
-    assert [t["id"] for t in out["tickets"]] == ["fundamental", "technical", "flow", "risk"]
-    assert out["pipeline"]["concurrency"] == 4
+    assert [t["id"] for t in out["tickets"]] == ["fundamental", "technical", "flow",
+                                                 "risk", "momentum"]
+    assert out["pipeline"]["concurrency"] == 5              # 五条无阻塞的票同波（含动量票）
     # 验收标准由基类校验，子类不能绕过：全部带 judge
     assert all(a["judge"] in ("rule", "data") for a in out["spec"]["acceptance"])
 
@@ -77,11 +78,11 @@ def test_industry_template_has_dependency_and_width():
     out = P.build("industry", "判断半导体行业未来一个季度的强弱")
     assert out["ok"], out
     ids = [t["id"] for t in out["tickets"]]
-    assert ids == ["prosperity", "flow", "valuation", "policy", "ranking"]
+    assert ids == ["prosperity", "flow", "valuation", "policy", "momentum", "ranking"]
     ranking = next(t for t in out["tickets"] if t["id"] == "ranking")
     assert ranking["blocked_by"] == ["prosperity", "flow", "valuation", "policy"]
-    assert out["leaves"] == ["ranking"]
-    assert out["pipeline"]["concurrency"] == 4              # 四条无阻塞的票同波
+    assert sorted(out["leaves"]) == ["momentum", "ranking"]   # 动量票独立成叶子
+    assert out["pipeline"]["concurrency"] == 5              # 五条无阻塞的票同波
 
 
 def test_unknown_template_lists_available():
