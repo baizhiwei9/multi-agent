@@ -117,6 +117,21 @@ coord.resume(run_id)                 # 进程内；崩溃遗留的 running 要 f
 并行是否真的发生可以核对：每批会写一条 `pipeline_events`（`kind=wave`），
 带 `inflight_peak` 与 `parallel` 字段——避免再出现"文档说并行、实际串行"。
 
+### 2.5 结果引用化（长链不搬正文）
+
+上游结果全文直接进下游 `params`，链路一长就会把 prompt / 消息体撑爆。现在每个成功步骤
+带一个引用句柄（存在步骤记录的 `artifact` 字段里）：
+
+| 变量 | 含义 |
+| --- | --- |
+| `${refs.X.summary}` | 前 N 字符摘要（默认 200，`MULTI_AGENT_REF_SUMMARY_CHARS`） |
+| `${refs.X.bytes}` / `${refs.X.sha256}` / `${refs.X.ref}` | 体积 / 校验 / `run_id:step` |
+| `${refs.X.body}` | 按需取正文；超过 `MULTI_AGENT_REF_MAX_CHARS`（默认 20000）截断并注明 |
+
+原来的 `${steps.X.result...}` **一字未动**，属于兼容路径。写法建议：中间步骤只传
+`summary` + `ref`，真正需要全文的那一步再显式写 `body`——把"搬正文"从默认行为改成
+显式选择。
+
 ## 3. 有意不学的三件
 
 | LangGraph 能力 | 为什么不照搬 |

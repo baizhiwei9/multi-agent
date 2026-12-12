@@ -28,6 +28,8 @@ A 建表 → db.write 平衡表 → B 新闻 → db.append 新闻流
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import os
 import re
 import threading
@@ -133,6 +135,9 @@ class Coordinator:
                    "steps": {n: {"state": s.get("state"), "result": s.get("result")}
                              for n, s in run["steps"].items()
                              if s.get("state") in ("succeeded", "skipped")},
+                   "refs": {n: dict(s.get("artifact") or {"ref": f"{run_id}:{n}"})
+                            for n, s in run["steps"].items()
+                            if s.get("state") == "succeeded"},
                    "channels": dict(run.get("channels") or {})}
         # 首次运行仍用旧键 `run_id:step`；resume 后换 `run_id:step:r{n}`
         suffix = "" if attempt <= 0 else f":r{attempt}"
@@ -230,7 +235,7 @@ class Coordinator:
                     continue
 
                 try:
-                    params = _resolve(step.get("params") or {}, ctx)
+                    params = self._resolve_params(step.get("params") or {}, ctx, run_id)
                     # 需要"看整轮运行成色"的步骤（日志官）由协调者注入只读快照：
                     # 步骤名 / 角色 / 依赖 / 终态 / 错误 / 是否降级，不含结果正文。
                     if step.get("with_run_state"):
@@ -270,6 +275,68 @@ class Coordinator:
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
         self._finish(run_id, "failed" if failed else "succeeded")
+
+    # ---------- 结果引用化（长链不搬正文） ----------
+    def _artifact_meta(self, run_id: str, name: str, result: Any) -> Dict[str, Any]:
+        """给每个成功步骤一个可引用的句柄：ref / sha256 / bytes / summary。"""
+        if isinstance(result, str):
+            text = result
+        else:
+            try:
+                text = json.dumps(result, ensure_ascii=False, sort_keys=True)
+            except Exception:  # noqa: BLE001
+                text = str(result)
+        data = text.encode("utf-8", "replace")
+        cap = int(os.environ.get("MULTI_AGENT_REF_SUMMARY_CHARS") or 200)
+        return {
+            "ref": f"{run_id}:{name}",
+            "sha256": hashlib.sha256(data).hexdigest()[:16],
+            "bytes": len(data),
+            "summary": text[:cap] + ("…" if len(text) > cap else ""),
+        }
+
+    def _ref_body(self, run_id: str, name: str) -> str:
+        """按需取正文（不放进每一步的 params）。超上限截断并说明，不静默变空。"""
+        cap = int(os.environ.get("MULTI_AGENT_REF_MAX_CHARS") or 20000)
+        run = self._runs.get(run_id) or {}
+        result = ((run.get("steps") or {}).get(name) or {}).get("result")
+        if result is None and self.db:
+            try:
+                rec = self.db.read("pipeline_runs", run_id) or {}
+                result = (((rec.get("value") or {}).get("steps") or {}).get(name) or {}).get("result")
+            except Exception:  # noqa: BLE001
+                result = None
+        if result is None:
+            return ""
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        if len(text) > cap:
+            return (text[:cap]
+                    + f"\n…（已截断：原长 {len(text)} 字符，上限 {cap}；"
+                      f"调 MULTI_AGENT_REF_MAX_CHARS 放宽）")
+        return text
+
+    def _resolve_params(self, params: Any, ctx: Dict[str, Any], run_id: str) -> Any:
+        """先展开 `${refs.X.body}`（懒加载），再交给通用 `${...}` 解析。
+
+        其余 `refs.X.summary/sha256/bytes/ref` 走 ctx，属于小字段，代价可忽略。
+        """
+        def walk(v: Any) -> Any:
+            if isinstance(v, str):
+                m = self._REF_BODY.fullmatch(v.strip())
+                if m:
+                    return self._ref_body(run_id, m.group(1))
+                if "${refs." in v:
+                    v = self._REF_BODY.sub(lambda mm: self._ref_body(run_id, mm.group(1)), v)
+                return _resolve(v, ctx)
+            if isinstance(v, dict):
+                return {k: walk(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x) for x in v]
+            return v
+
+        return walk(params)
+
+    _REF_BODY = re.compile(r"\$\{refs\.([A-Za-z0-9_]+)\.body\}")
 
     # ---------- 同波并行（可配；默认 1 = 与旧行为逐字等价） ----------
     def _max_inflight(self, spec: Dict[str, Any]) -> int:
@@ -352,11 +419,14 @@ class Coordinator:
                 if name in pending:
                     pending.remove(name)
                 return True
+            meta = self._artifact_meta(run_id, name, result)
             self._set_step(run_id, name, {"state": "succeeded", "result": result,
+                                          "artifact": meta,
                                           "task_id": task.get("id"),
                                           "ended": time.time()})
             self._note_degraded(run_id, name, result)
             ctx["steps"][name] = {"state": "succeeded", "result": result}
+            ctx.setdefault("refs", {})[name] = dict(meta)
             if name in pending:
                 pending.remove(name)
             return False
