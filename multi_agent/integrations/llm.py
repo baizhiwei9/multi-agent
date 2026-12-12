@@ -184,6 +184,11 @@ def profile_config(name: str = "chat") -> Dict[str, Any]:
         #: 非空表示配置里写了 `${ENV:名字}` 但环境变量没设 —— 这一档不回退别家 Key。
         "token_missing_env": token_missing_env,
         "timeout_s": merged.get("timeout_s"),
+        #: 推理强度（可选，配置驱动）：`reasoning_effort` 是 OpenAI 系字段；
+        #: `reasoning` / `thinking` 是各家网关的写法。**都不写就不发**，保持旧行为。
+        "reasoning_effort": merged.get("reasoning_effort"),
+        "reasoning": merged.get("reasoning") if isinstance(merged.get("reasoning"), dict) else None,
+        "thinking": merged.get("thinking") if isinstance(merged.get("thinking"), dict) else None,
     }
     mcp = cfg.get("mcp") or {}
     out["command"] = _deref(mcp.get("command"))
@@ -263,6 +268,31 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
         return None
     timeout = float(timeout or _limits().timeout_s)
     temperature = cfg.get("temperature")   # 不填就用端点默认；填了才发，避免改变旧行为
+    #: 推理强度：配置里写了才发。各家字段不同（OpenAI `reasoning_effort`、
+    #: 部分网关 `reasoning` / `thinking`），这里只"照配置发"，不猜端点认什么。
+    reasoning_fields: Dict[str, Any] = {}
+    if cfg.get("reasoning_effort"):
+        reasoning_fields["reasoning_effort"] = str(cfg["reasoning_effort"])
+    if isinstance(cfg.get("reasoning"), dict) and cfg["reasoning"]:
+        reasoning_fields["reasoning"] = dict(cfg["reasoning"])
+    if isinstance(cfg.get("thinking"), dict) and cfg["thinking"]:
+        reasoning_fields["thinking"] = dict(cfg["thinking"])
+    #: 端点不认识推理字段会回 400/422：去掉重发一次，并记住该档不支持（一次探测长期生效）
+    _bad = getattr(http_caller, "_reasoning_unsupported", None)
+    if _bad is None:
+        _bad = set()
+        http_caller._reasoning_unsupported = _bad
+    if profile in _bad:
+        reasoning_fields = {}
+
+    def _post(payload: Dict[str, Any]) -> Any:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace"))
 
     def _call(prompt: str) -> str:
         payload = {"model": model, "stream": False,
@@ -272,17 +302,24 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
                 payload["temperature"] = float(temperature)
             except (TypeError, ValueError):
                 pass
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8", errors="replace"))
-        _call.last_usage = _usage_of(data)      # 给 chat() 读，验证缓存命中率
+        payload.update({} if profile in _bad else reasoning_fields)
         try:
-            return str(data["choices"][0]["message"]["content"])
-        except (KeyError, IndexError, TypeError):
+            data = _post(payload)
+        except Exception as e:                                  # noqa: BLE001
+            code = getattr(e, "code", None)
+            if not reasoning_fields or code not in (400, 422):
+                raise
+            _bad.add(profile)
+            for key in reasoning_fields:
+                payload.pop(key, None)
+            data = _post(payload)
+        _call.last_usage = _usage_of(data)      # 给 chat() 读，验证缓存命中率
+        msg = (((data.get("choices") or [{}])[0]) or {}).get("message") or {}
+        # 推理过程文本（DeepSeek `reasoning_content` / 网关 `reasoning`），留给上层落盘核查
+        _call.last_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        try:
+            return str(msg["content"])
+        except (KeyError, TypeError):
             return json.dumps(data, ensure_ascii=False)
     return _call
 
