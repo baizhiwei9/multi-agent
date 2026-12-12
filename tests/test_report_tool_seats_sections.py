@@ -80,7 +80,7 @@ def test_event_study_shows_returns_and_excess() -> None:
         assert "%s " % P._WIN_LABEL.get(win["id"], win["id"]) in body
     assert "/" in body                      # 每格「收益/超额」
     assert "%" in body
-    assert "## 事件研究（事件研究官）" in _build(event_study=study)
+    assert "## 分篮子超额" in _build(event_study=study)
 
 
 def test_event_study_degraded_has_no_numbers() -> None:
@@ -123,6 +123,38 @@ def test_event_study_truncates_baskets() -> None:
     assert "B7" in body and "B8" not in body
 
 
+def test_event_study_max_baskets_from_config(monkeypatch, tmp_path) -> None:
+    """`tool_roles.event_study.max_baskets` 控制截断，不用改代码（#112 问题 6）。"""
+    import json
+
+    cfg = {"tool_roles": {"event_study": {"name": "事件研究官", "path": "algo",
+                                          "llm": False, "max_baskets": 2}}}
+    path = tmp_path / "panel.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setenv("PANEL_CONFIG", str(path))
+    baskets = {"B%d" % i: ["AAA"] for i in range(5)}
+    es = P.DetectivePanelProject()._event_study(
+        {"prices": _prices(), "event_day": "2026-10-10", "baskets": baskets}, {})
+    assert es["max_baskets"] == 2
+    body = "\n".join(P._event_study_lines(es))
+    assert "篮子共 5 个，下面只列前 2 个" in body
+    assert "B1" in body and "B2" not in body
+
+
+def test_event_study_max_baskets_bad_config_falls_back(monkeypatch, tmp_path) -> None:
+    """配错（非正整数）回落缺省 8，不让一个笔误把整篇报告干掉。"""
+    import json
+
+    cfg = {"tool_roles": {"event_study": {"max_baskets": "八"}}}
+    path = tmp_path / "panel.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setenv("PANEL_CONFIG", str(path))
+    baskets = {"B%d" % i: ["AAA"] for i in range(10)}
+    es = P.DetectivePanelProject()._event_study(
+        {"prices": _prices(), "event_day": "2026-10-10", "baskets": baskets}, {})
+    assert es["max_baskets"] == 8
+
+
 # ── 3. 情景权重：正常出数，降级不出数
 def test_scenario_renders_weights() -> None:
     scen = P.DetectivePanelProject()._scenario({"scenarios": MATT}, {})
@@ -135,7 +167,7 @@ def test_scenario_renders_weights() -> None:
     assert "主导读法 **特有折价**（41.75%）" in body
     assert "敏感性" in body
     assert "不重算" in body                    # 口径注（C 的差别就在这）
-    assert "## 情景权重（情景合成官）" in _build(scenario=scen)
+    assert "## 情景合成与敏感性" in _build(scenario=scen)
 
 
 def test_scenario_degraded_has_no_weights() -> None:
@@ -161,13 +193,13 @@ def test_scenario_skipped_is_one_line() -> None:
 # ── 4. 没传就不出节，且必须排在裁决之前
 def test_absent_payloads_render_no_sections() -> None:
     md = _build()
-    assert "## 事件研究（事件研究官）" not in md
-    assert "## 情景权重（情景合成官）" not in md
+    assert "## 分篮子超额" not in md
+    assert "## 情景合成与敏感性" not in md
 
 
 def test_sections_stay_before_verdict() -> None:
     md = _build(event_study=_study(),
                 scenario=P.DetectivePanelProject()._scenario(
                     {"scenarios": MATT}, {}))
-    assert md.index("## 事件研究（事件研究官）") < md.index("## 裁决")
-    assert md.index("## 情景权重（情景合成官）") < md.index("## 裁决")
+    assert md.index("## 分篮子超额") < md.index("## 裁决")
+    assert md.index("## 情景合成与敏感性") < md.index("## 裁决")

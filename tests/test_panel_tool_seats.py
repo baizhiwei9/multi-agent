@@ -126,8 +126,8 @@ def test_report_renders_tool_seats(panel):
     sc = panel._scenario({"scenarios": MATT}, {})
     md = panel._build({"topic": "测试", "panel": {},
                        "event_study": es, "scenario": sc}, {})["markdown"]
-    assert "## 事件研究（事件研究官）" in md
-    assert "## 情景权重（情景合成官）" in md
+    assert "## 分篮子超额" in md
+    assert "## 情景合成与敏感性" in md
     assert "事件日 2026-11-10" in md          # 表下行（不再是「事件日：」）
     assert "| 甲 | 1 只 |" in md              # 表格里篮子占一行
     assert "41.75%" in md          # 特有折价合成权重
