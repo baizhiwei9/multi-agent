@@ -28,6 +28,8 @@ A 建表 → db.write 平衡表 → B 新闻 → db.append 新闻流
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import os
 import re
 import threading
@@ -59,6 +61,8 @@ class Coordinator:
         self.client = HubClient(hub_url, token=token)
         self.db = db
         self._runs: Dict[str, Dict[str, Any]] = {}
+        self._by_name: Dict[str, Dict[str, Dict[str, Any]]] = {}   # reflow 要回流图
+        self._suffix: Dict[str, str] = {}                          # 幂等后缀
         self._lock = threading.RLock()
 
     # ---------- 对外 ----------
@@ -133,9 +137,14 @@ class Coordinator:
                    "steps": {n: {"state": s.get("state"), "result": s.get("result")}
                              for n, s in run["steps"].items()
                              if s.get("state") in ("succeeded", "skipped")},
+                   "refs": {n: dict(s.get("artifact") or {"ref": f"{run_id}:{n}"})
+                            for n, s in run["steps"].items()
+                            if s.get("state") == "succeeded"},
                    "channels": dict(run.get("channels") or {})}
         # 首次运行仍用旧键 `run_id:step`；resume 后换 `run_id:step:r{n}`
         suffix = "" if attempt <= 0 else f":r{attempt}"
+        self._by_name[run_id] = by_name
+        self._suffix[run_id] = suffix
         pending = [s["name"] for s in steps]
         if resume:
             # 断点续跑：只在"真的完成过"的步骤上停手。
@@ -152,6 +161,7 @@ class Coordinator:
 
         while pending:
             progressed = False
+            batch: List[tuple] = []      # 本波可并行的 (name, step, params)
             for name in list(pending):
                 step = by_name[name]
                 deps = step.get("depends_on") or []
@@ -229,51 +239,35 @@ class Coordinator:
                     continue
 
                 try:
-                    params = _resolve(step.get("params") or {}, ctx)
+                    params = self._resolve_params(step.get("params") or {}, ctx, run_id)
                     # 需要"看整轮运行成色"的步骤（日志官）由协调者注入只读快照：
                     # 步骤名 / 角色 / 依赖 / 终态 / 错误 / 是否降级，不含结果正文。
                     if step.get("with_run_state"):
                         params = dict(params or {})
                         params["_run"] = self._run_context(run_id, by_name)
-                    task = self.client.submit(
-                        step["capability"], step["action"], params,
-                        timeout_s=float(step.get("timeout_s") or 300),
-                        wait=True, max_retries=int(step.get("max_retries") or 0),
-                        idempotency_key=f"{run_id}:{name}{suffix}",
-                    )
+                    # 回流重做的步骤要知道"上一轮为什么不过"，否则等于盲改
+                    if (run["steps"].get(name) or {}).get("reflow_round"):
+                        params = dict(params or {})
+                        params["_reflow"] = dict(ctx.get("reflow") or {})
                 except Exception as e:  # noqa: BLE001
                     task = {"state": "failed",
                             "error": {"code": "submit_error", "message": str(e)}}
-
-                if task.get("state") == "succeeded":
-                    result = task.get("result")
-                    try:
-                        self._emit(run_id, step, result, ctx)      # 先合并通道，再放行下游
-                    except Exception as e:  # noqa: BLE001
-                        self._set_step(run_id, name, {
-                            "state": "failed",
-                            "error": {"code": "emit_error", "message": str(e)}})
-                        ctx["steps"][name] = {"state": "failed", "result": None}
-                        pending.remove(name)
-                        progressed = True
+                    if self._apply_result(run_id, name, step, task, ctx, pending):
                         failed = True
-                        continue
-                    self._set_step(run_id, name, {"state": "succeeded", "result": result,
-                                                  "task_id": task.get("id"),
-                                                  "ended": time.time()})
-                    self._note_degraded(run_id, name, result)
-                    ctx["steps"][name] = {"state": "succeeded", "result": result}
-                    pending.remove(name)
                     progressed = True
-                else:
-                    self._set_step(run_id, name, {
-                        "state": "failed", "task_id": task.get("id"),
-                        "error": task.get("error") or {"code": "unknown", "message": "失败"},
-                        "ended": time.time()})
-                    ctx["steps"][name] = {"state": "failed", "result": None}
-                    pending.remove(name)
-                    progressed = True
+                    continue
+
+                # 同波可并行，但参数引用了"同波还没落定"的步骤时必须等下一波：
+                # 串行时这条约束自动满足，并行后不检查会读到兄弟步骤的空结果。
+                if not self._refs_ready(step.get("params"), run_id):
+                    continue
+                batch.append((name, step, params))
+
+            if batch:
+                if self._run_concurrent(run_id, batch, ctx, pending, suffix,
+                                        self._max_inflight(spec)):
                     failed = True
+                progressed = True
 
             if not progressed:
                 for name in pending:
@@ -289,6 +283,304 @@ class Coordinator:
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
         self._finish(run_id, "failed" if failed else "succeeded")
+
+    # ---------- 自动回流（判不过 → 打回上游重做，轮次封顶） ----------
+    @staticmethod
+    def _downstream(by_name: Dict[str, Dict[str, Any]], root_name: str) -> set:
+        out, frontier = set(), [root_name]
+        while frontier:
+            cur = frontier.pop()
+            for n, st in by_name.items():
+                if cur in (st.get("depends_on") or []) and n not in out:
+                    out.add(n)
+                    frontier.append(n)
+        return out
+
+    def _try_reflow(self, run_id: str, gate: str, step: Dict[str, Any],
+                    result: Any, ctx: Dict[str, Any], pending: List[str]) -> str:
+        """审计/验收判不过时，把指定上游连同它的下游打回 pending 重做。
+
+        返回 "reflowed"（已打回）/ "exhausted"（轮次用尽，按失败收口）/ "ignore"。
+
+        只做"回流"，不做"决策"：触发哪个 verdict、回退到哪里、几轮封顶，全由
+        pipeline 里的 `reflow` 声明；耗尽就停（标 reflow_exhausted），不烧下去。
+        """
+        spec = step.get("reflow") or {}
+        target = spec.get("to")
+        by_name = self._by_name.get(run_id) or {}
+        if not target or target not in by_name:
+            return "ignore"
+        verdict = str((result or {}).get("verdict") or "").strip().lower()
+        triggers = [str(x).lower() for x in (spec.get("on") or ["fail", "suspect"])]
+        if verdict not in triggers:
+            return "ignore"
+
+        max_rounds = max(1, int(spec.get("max_rounds") or 1))
+        run = self._runs[run_id]
+        used = int((run.get("reflow") or {}).get(target) or 0)
+        if used >= max_rounds:
+            # 判不过且改不动：不假装通过，按失败收口，下游一律 upstream_failed
+            self._set_step(run_id, gate, {
+                "state": "failed",
+                "error": {"code": "reflow_exhausted",
+                          "message": f"回流 {used} 轮仍未通过（verdict={verdict}）"},
+                "reflow_exhausted": True, "reflow_rounds": used})
+            ctx.setdefault("steps", {})[gate] = {"state": "failed", "result": None}
+            return "exhausted"
+
+        used += 1
+        run.setdefault("reflow", {})[target] = used
+        reasons = (result or {}).get("reasons") or (result or {}).get("findings") or []
+        ctx["reflow"] = {"round": used, "from": gate, "verdict": verdict,
+                         "reasons": reasons}
+        self._set_step(run_id, gate, {"reflow_verdict": verdict, "reflow_rounds": used})
+
+        reset = {target} | self._downstream(by_name, target)
+        for n in reset:
+            self._set_step(run_id, n, {"state": "pending", "result": None,
+                                       "artifact": None, "error": None,
+                                       "reflow_round": used})
+            ctx.get("steps", {}).pop(n, None)
+            ctx.get("refs", {}).pop(n, None)
+            if n not in pending:
+                pending.append(n)
+        return "reflowed"
+
+    # ---------- 结果引用化（长链不搬正文） ----------
+    def _artifact_meta(self, run_id: str, name: str, result: Any) -> Dict[str, Any]:
+        """给每个成功步骤一个可引用的句柄：ref / sha256 / bytes / summary。"""
+        if isinstance(result, str):
+            text = result
+        else:
+            try:
+                text = json.dumps(result, ensure_ascii=False, sort_keys=True)
+            except Exception:  # noqa: BLE001
+                text = str(result)
+        data = text.encode("utf-8", "replace")
+        cap = int(os.environ.get("MULTI_AGENT_REF_SUMMARY_CHARS") or 200)
+        return {
+            "ref": f"{run_id}:{name}",
+            "sha256": hashlib.sha256(data).hexdigest()[:16],
+            "bytes": len(data),
+            "summary": text[:cap] + ("…" if len(text) > cap else ""),
+        }
+
+    def _ref_body(self, run_id: str, name: str) -> str:
+        """按需取正文（不放进每一步的 params）。超上限截断并说明，不静默变空。"""
+        cap = int(os.environ.get("MULTI_AGENT_REF_MAX_CHARS") or 20000)
+        run = self._runs.get(run_id) or {}
+        result = ((run.get("steps") or {}).get(name) or {}).get("result")
+        if result is None and self.db:
+            try:
+                rec = self.db.read("pipeline_runs", run_id) or {}
+                result = (((rec.get("value") or {}).get("steps") or {}).get(name) or {}).get("result")
+            except Exception:  # noqa: BLE001
+                result = None
+        if result is None:
+            return ""
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        if len(text) > cap:
+            return (text[:cap]
+                    + f"\n…（已截断：原长 {len(text)} 字符，上限 {cap}；"
+                      f"调 MULTI_AGENT_REF_MAX_CHARS 放宽）")
+        return text
+
+    def _resolve_params(self, params: Any, ctx: Dict[str, Any], run_id: str) -> Any:
+        """先展开 `${refs.X.body}`（懒加载），再交给通用 `${...}` 解析。
+
+        其余 `refs.X.summary/sha256/bytes/ref` 走 ctx，属于小字段，代价可忽略。
+        """
+        def walk(v: Any) -> Any:
+            if isinstance(v, str):
+                m = self._REF_BODY.fullmatch(v.strip())
+                if m:
+                    return self._ref_body(run_id, m.group(1))
+                if "${refs." in v:
+                    v = self._REF_BODY.sub(lambda mm: self._ref_body(run_id, mm.group(1)), v)
+                return _resolve(v, ctx)
+            if isinstance(v, dict):
+                return {k: walk(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x) for x in v]
+            return v
+
+        return walk(params)
+
+    _REF_BODY = re.compile(r"\$\{refs\.([A-Za-z0-9_]+)\.body\}")
+
+    # ---------- 同波并行（可配；默认 1 = 与旧行为逐字等价） ----------
+    def _max_inflight(self, spec: Dict[str, Any]) -> int:
+        """同一波同时"在飞"的步骤数。
+
+        多轮循环的轮次之间有数据依赖，轮间必须串行；能并行的只有同一波内
+        互不依赖的步骤。所以这里配的不是"并行开关"，而是"在飞上限"。
+        优先级：pipeline 的 `concurrency` > 环境变量 MULTI_AGENT_MAX_INFLIGHT > 1。
+        """
+        value = (spec or {}).get("concurrency")
+        if value is None:
+            value = os.environ.get("MULTI_AGENT_MAX_INFLIGHT") or 1
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            return 1
+
+    # 步骤"已落定"（不会再产出结果）的终态；只有 pending/running 才算没落定。
+    _SETTLED = ("succeeded", "failed", "skipped", "canceled", "timeout")
+
+    def _refs_ready(self, value: Any, run_id: str) -> bool:
+        """参数里引用的 `${steps.X...}` 必须都已落定，才允许进同一波。
+
+        串行时这条约束是自动满足的；并行后不检查，会读到同波兄弟步骤的空结果。
+
+        判据必须取运行期真实状态，不能用 ctx["steps"]：那是启动时的快照，
+        运行期才被跳过/失败的步骤不在里面，会被误判成"永远没落定"，最后整步
+        按 deadlock 收成 skipped——规范门禁失败时 report 仍要出"未拆包"报告，
+        就踩在这里（step 先 skipped，report 再被引用守卫判死锁）。
+        """
+        names: set = set()
+
+        def walk(v: Any) -> None:
+            if isinstance(v, str):
+                i = 0
+                marker = "${steps."
+                while True:
+                    i = v.find(marker, i)
+                    if i < 0:
+                        return
+                    j = i + len(marker)
+                    k = j
+                    while k < len(v) and (v[k].isalnum() or v[k] == "_"):
+                        k += 1
+                    names.add(v[j:k])
+                    i = k
+            elif isinstance(v, dict):
+                for item in v.values():
+                    walk(item)
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    walk(item)
+
+        walk(value)
+        if not names:
+            return True
+        with self._lock:
+            steps = self._runs[run_id]["steps"]
+            return all((steps.get(n) or {}).get("state") in self._SETTLED
+                       for n in names)
+
+    def _submit(self, step: Dict[str, Any], params: Dict[str, Any], run_id: str,
+                name: str, suffix: str, *, wait: bool) -> Dict[str, Any]:
+        key = f"{run_id}:{name}{suffix}"
+        k = ((self._runs.get(run_id) or {}).get("steps", {}).get(name) or {}).get("reflow_round")
+        if k:
+            key += f":k{k}"      # 回流重做必须换键，否则 create 直接返上一轮旧回执
+        try:
+            return self.client.submit(
+                step["capability"], step["action"], params,
+                timeout_s=float(step.get("timeout_s") or 300),
+                wait=wait, max_retries=int(step.get("max_retries") or 0),
+                idempotency_key=key,
+            )
+        except Exception as e:  # noqa: BLE001
+            return {"state": "failed",
+                    "error": {"code": "submit_error", "message": str(e)}}
+
+    def _apply_result(self, run_id: str, name: str, step: Dict[str, Any],
+                      task: Dict[str, Any], ctx: Dict[str, Any],
+                      pending: List[str]) -> bool:
+        """把一次任务回执落到步骤与上下文；返回是否失败。串行/并行共用一份。"""
+        if task.get("state") == "succeeded":
+            result = task.get("result")
+            try:
+                self._emit(run_id, step, result, ctx)   # 先合并通道，再放行下游
+            except Exception as e:  # noqa: BLE001
+                self._set_step(run_id, name, {
+                    "state": "failed",
+                    "error": {"code": "emit_error", "message": str(e)}})
+                ctx["steps"][name] = {"state": "failed", "result": None}
+                if name in pending:
+                    pending.remove(name)
+                return True
+            meta = self._artifact_meta(run_id, name, result)
+            self._set_step(run_id, name, {"state": "succeeded", "result": result,
+                                          "artifact": meta,
+                                          "task_id": task.get("id"),
+                                          "ended": time.time()})
+            self._note_degraded(run_id, name, result)
+            ctx["steps"][name] = {"state": "succeeded", "result": result}
+            ctx.setdefault("refs", {})[name] = dict(meta)
+            if name in pending:
+                pending.remove(name)      # 先移出，回流时才加得回来
+            if step.get("reflow"):
+                if self._try_reflow(run_id, name, step, result, ctx, pending) == "exhausted":
+                    return True      # 判不过且改不动 → 让 run 按失败收口
+            return False
+        self._set_step(run_id, name, {
+            "state": "failed", "task_id": task.get("id"),
+            "error": task.get("error") or {"code": "unknown", "message": "失败"},
+            "ended": time.time()})
+        ctx["steps"][name] = {"state": "failed", "result": None}
+        if name in pending:
+            pending.remove(name)
+        return True
+
+    def _run_concurrent(self, run_id: str, batch: List[tuple], ctx: Dict[str, Any],
+                        pending: List[str], suffix: str, limit: int) -> bool:
+        """在 limit 个额度内跑一批同波就绪步骤，并按**声明顺序**落结果。"""
+        queue = list(batch)
+        inflight: List[tuple] = []
+        results: Dict[str, tuple] = {}
+        terminal = ("succeeded", "failed", "canceled", "timeout")
+
+        def fill() -> None:
+            while queue and len(inflight) < limit:
+                name, step, params = queue.pop(0)
+                inflight.append((name, step,
+                                 self._submit(step, params, run_id, name, suffix,
+                                              wait=False)))
+
+        fill()
+        peak = len(inflight)          # 同时在飞的峰值，用来证明并行确实生效
+        while inflight:
+            still: List[tuple] = []
+            for name, step, task in inflight:
+                tid = task.get("id")
+                cur = task
+                if tid:
+                    try:
+                        cur = self.client.task(tid)
+                    except Exception:  # noqa: BLE001 - 查询失败先留在飞
+                        still.append((name, step, task))
+                        continue
+                if cur.get("state") in terminal:
+                    results[name] = (step, cur)
+                else:
+                    still.append((name, step, task))
+            inflight = still
+            fill()
+            peak = max(peak, len(inflight))
+            if inflight:
+                time.sleep(0.05)
+
+        # 观测：并行是否真的发生要能核对（文档曾声称并行、实际串行过）。
+        if self.db:
+            try:
+                self.db.append("pipeline_events", {
+                    "run_id": run_id, "kind": "wave",
+                    "steps": [b[0] for b in batch], "limit": limit,
+                    "inflight_peak": peak, "parallel": peak > 1,
+                    "ts": time.time(),
+                })
+            except Exception:  # noqa: BLE001 - 观测失败不影响编排
+                pass
+
+        failed = False
+        for name, step, _params in batch:      # 声明顺序 → 通道合并可复现
+            st, task = results[name]
+            if self._apply_result(run_id, name, st, task, ctx, pending):
+                failed = True
+        return failed
+
 
     # ---------- 断点续跑（对应 LangGraph 的 checkpointer） ----------
     def resume(self, run_id: str, *, force: bool = False) -> Dict[str, Any]:

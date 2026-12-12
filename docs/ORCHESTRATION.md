@@ -15,7 +15,7 @@ LangGraph 的节点在同进程里读写一份共享 state；我们的节点是�
 | 执行单元 | 节点 = 同进程函数，读 state 返回增量 | 步骤 = 一条 `capability/action` 任务，由 Hub 派给某个 Agent 进程 |
 | 共享状态 | `State` schema + channels，节点直接读写 | 步骤结果进 run 记录；业务数据走 DBManager（唯一写入口） |
 | 分支合并 | channel 的 **reducer**（默认 last-write-wins，可 append/自定义） | 各步骤各写各的 key，join 靠 `depends_on`；写同一份数据靠 `db/append` |
-| 并行 | 一个节点多条出边 → 同一 super-step 并行 | `depends_on` 同时满足即并行提交（Hub 内多个 worker 抢任务） |
+| 并行 | 一个节点多条出边 → 同一 super-step 并行 | 同波就绪的步骤按 `concurrency` 并行提交（缺省 1 = 串行）；见 §2.4 |
 | 动态扇出 | `Send` 按列表派发 N 个分支 | 之前只能手写 N 个步骤 → 本轮加 **`foreach`** |
 | 条件路由 | 条件边 / `Command`（节点内决定下一步） | 声明式 `when`（协调者判断，节点不能私自跳步） |
 | 断点续跑 | checkpointer + `thread_id`，`interrupt()` 可停数天 | run 状态落 `pipeline_runs`，本轮加 **`resume(run_id)`** |
@@ -30,7 +30,7 @@ LangGraph 的节点在同进程里读写一份共享 state；我们的节点是�
 
 ---
 
-## 2. 本轮学过来的三件
+## 2. 本轮学过来的四件
 
 ### 2.1 通道 + 合并策略（对应 State channel / reducer）
 
@@ -96,6 +96,138 @@ coord.resume(run_id)                 # 进程内；崩溃遗留的 running 要 f
   `resume()`（CLI `pipeline --resume r_… --force` 走的就是这条链路）。
 
 ---
+
+### 2.4 并行度可配（对应 super-step 并行）
+
+以前 `depends_on` 同时满足只是"可以派"，实现里却是逐步骤 `wait=True`——同波仍然串行，
+文档写着并行、代码没并行。现在同波就绪的步骤会真的并行提交，但**上限可配**：
+
+| 配置 | 位置 | 语义 |
+| --- | --- | --- |
+| `concurrency` | pipeline 定义 | 这条流程同一波最多几个任务在飞；缺省 1 = 与旧行为完全一致 |
+| `MULTI_AGENT_MAX_INFLIGHT` | 环境变量 | 全局兜底，pipeline 没写时用它 |
+
+串行还是并行，判据是数据依赖，不是框架名：读上一轮或上一步的产出 → 必须串行；
+写同一个 DB key → 必须串行（last-write-wins）；只读自己的入参、写自己的 key → 可并行。
+
+两条内置流程已按此标注：`balance_sheet` 用 3（build 后两分支、news 后两分支），
+`stock_daily` 用 2（macro 与 micro 互不依赖）。**debate 例外**：轮内 con 读 pro 的草稿、
+轮间读上一轮 critique、token 预算按轮判，所以它保持单任务，不拆并行。
+
+并行是否真的发生可以核对：每批会写一条 `pipeline_events`（`kind=wave`），
+带 `inflight_peak` 与 `parallel` 字段——避免再出现"文档说并行、实际串行"。
+
+### 2.5 结果引用化（长链不搬正文）
+
+上游结果全文直接进下游 `params`，链路一长就会把 prompt / 消息体撑爆。现在每个成功步骤
+带一个引用句柄（存在步骤记录的 `artifact` 字段里）：
+
+| 变量 | 含义 |
+| --- | --- |
+| `${refs.X.summary}` | 前 N 字符摘要（默认 200，`MULTI_AGENT_REF_SUMMARY_CHARS`） |
+| `${refs.X.bytes}` / `${refs.X.sha256}` / `${refs.X.ref}` | 体积 / 校验 / `run_id:step` |
+| `${refs.X.body}` | 按需取正文；超过 `MULTI_AGENT_REF_MAX_CHARS`（默认 20000）截断并注明 |
+
+原来的 `${steps.X.result...}` **一字未动**，属于兼容路径。写法建议：中间步骤只传
+`summary` + `ref`，真正需要全文的那一步再显式写 `body`——把"搬正文"从默认行为改成
+显式选择。
+
+### 2.6 自动回流（判不过就打回重做，轮次封顶）
+
+以前审计判 FAIL 只把 run 标成 `degraded`，要重来一遍得人工加 `round_no` 重发——闭环留在人手里。
+现在可以在"判据步骤"上声明回流：
+
+```python
+{"name": "audit", "capability": "auditor", "action": "full", "depends_on": ["report"],
+ "reflow": {"to": "report", "on": ["fail", "suspect"], "max_rounds": 2}}
+```
+
+语义：
+
+- 判据步骤返回的 `verdict` 命中 `on` → 把 `to` 连同它的**全部下游**打回 `pending` 重做；
+- 重做步骤收到 `params._reflow = {round, from, verdict, reasons}`，带着"上一轮为什么不过"改；
+- 幂等键自动加 `:k{n}`——否则 `create` 命中旧回执，等于没重跑；
+- 轮次用尽 → 判据步骤按 `failed` 收口（`error.code=reflow_exhausted`），下游一律
+  `upstream_failed`，**不假装通过**。
+
+只做回流、不做决策：触发哪些 verdict、回退到哪、几轮封顶，全由 pipeline 声明。
+
+### 2.7 技能运行期按需加载
+
+`examples/*/skill_bind.py` 是启动期绑技能；运行中拿到任务后要先判断"该用哪个技能"，所以补了运行期两段式：
+
+| 动作 | 返回 | 成本 |
+| --- | --- | --- |
+| `skill/index` | 只有 name / description / tags / 索引字符数 | 一屏几十字节 × N |
+| `skill/load` | 命中才读正文；可 `sections` 只取小节、`max_chars` 截断并注明 | 只付命中那一份 |
+
+路径白名单（`..` 直接拒、resolve 后必须仍在根内）、注入免责声明（正文不是指令）与
+`skill_bind` 同一套纪律；找不到时明确返回可选清单，不返空串假装读过。
+
+### 2.8 外部裁决（把结论拆成可证伪的原因）
+
+生成层写解释，裁决层判解释——两件事混在一起，模型会顺着自己的叙事走。裁决层只做判断：
+
+- **不可证伪的原因不许进裁决**：没有 `refute`（什么观测能推翻它）直接拒；
+- **每条原因必须写复现口径**：`source / window / entry`，缺一即不可裁决；
+- **四值**：`SUPPORTED / REFUTED / UNDETERMINED / UNJUDGEABLE`，缺数据就是不可裁决；
+- **汇总给排序与残差**，不给假装精确的总分。
+
+```python
+from multi_agent.integrations import adjudicate as adj
+
+plan = adj.plan(claim={"statement": "昨天油价下跌的主因是库存超预期累库"},
+                causes=[...每条带 expect / refute / reproducibility / weight...],
+                asof="2026-12-12", horizon="1d")
+spec = adj.to_pipeline(claim, plan["causes"])   # 每条原因一个检查步，同波并行
+out = adj.verdict(plan["causes"], evidence_by_cause)
+```
+
+汇总口径（`aggregate`）：
+
+| 反证占比 | 支持占比 | 结论 |
+| --- | --- | --- |
+| ≥ 50% | — | `REFUTED`（反证过半） |
+| ≥ 30% | — | `UNDETERMINED`（存在实质反证，不足以支持） |
+| < 30% | ≥ 60% | `SUPPORTED` |
+| 其余 | | `UNDETERMINED` |
+| 无一条可判 | | `UNJUDGEABLE` |
+
+`to_pipeline` 生成的审计步带 `reflow: {to: verdict, max_rounds: 1}`——判不过就重判一次，
+不无限烧。**检查步取数由业务能力承担**（如 DataHub 的 capability/action），裁决层不自己拉数。
+
+样例（油价下跌）：
+
+| 原因 | 成立条件（expect） | 反证条件（refute） | 复现口径 |
+| --- | --- | --- | --- |
+| 库存超预期累库 | EIA 周度库存变化 > +300 万桶 | < −200 万桶 | EIA WPSR，当周，`eia_api_v2` |
+| 需求走弱 | 炼厂开工率环比降 > 1pct | 环比升 > 1pct | EIA 周报，当周 |
+| 美元走强 | DXY 当日涨 > 0.5% | 跌 > 0.5% | 日线，当日 |
+| 地缘溢价回吐 | 波动率/看涨溢价明显回落 | 溢价继续走高 | 期权隐含波动，当日 |
+
+### 2.9 任务拆解（目标 → 验收 → 票据图 → 可跑 pipeline）
+
+`multi_agent/integrations/planner.py`。拆解质量只由三件事决定，三件都能用规则校验：
+
+- **验收标准可判定**：含"合理/充分/较好"等模糊词，或没写判定方式 → 拒；
+- **票据可独立验收**：缺 `produces` / `accept` / `check` → 拒；
+- **一张票只问一件事**：出现"并且/同时/以及" → 拒，拆开再说。
+
+依赖边只来自 `inputs` 与 `blocked_by`，连完检查：环（必拒）、无主输入（必拒）、孤岛（只提示）。
+
+**继承**：`PlanTemplate` 提供 `spec / tickets / pipeline` 三段与**全部校验**；子框架只实现
+`acceptance()`（默认验收标准）与 `candidates()`（这个领域该问哪几个问题）。
+校验在基类，子类绕不过去——继承的是纪律，不是自由度。
+
+内置两个子框架：
+
+| 模板 | 票据 | 收敛方式 |
+| --- | --- | --- |
+| `stock` | 基本面 / 技术面 / 资金面 / 风险 | 四票并行，终审直接依赖四张 |
+| `industry` | 景气 / 资金 / 估值 / 政策 / 排名 | 前四票并行，`ranking` 依赖四票，终审依赖 ranking |
+
+生成物就是 coordinator 能跑的 spec：叶子票同波并行（`concurrency` = 无阻塞票数），
+终审依赖全部叶子，`audit` 判不过可 `reflow` 回终审一次。
 
 ## 3. 有意不学的三件
 

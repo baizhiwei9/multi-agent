@@ -48,6 +48,9 @@ from __future__ import annotations
 BALANCE_SHEET = {
     "name": "balance_sheet",
     "description": "大宗收支平衡表：抓取 → 入库 → 新闻 → 修正判定 → 估算 → 报告 → **审计**",
+    # 同波并行上限：build 之后 store_balance 与 news 可并行；news 之后
+    # store_news 与 vet_news 可并行；report/audit/final 仍串行收口。
+    "concurrency": 3,
     "steps": [
         # commodity 也要传：只传 category 时，跑 --params commodity=gold
         # A 端拿不到品种会退回默认 copper（与 futures_balance 同口径）
@@ -99,6 +102,9 @@ BALANCE_SHEET = {
 STOCK_DAILY = {
     "name": "stock_daily",
     "description": "股票：宏观状态 + 微观辩证 → 入库 → 合并报告 → **审计**",
+    # 同波并行上限：macro（宏观状态）与 micro（微观辩证）互不依赖，
+    # 可并行取证据；micro 内部的 debate 多轮仍由该步骤自己串行。
+    "concurrency": 2,
     "steps": [
         {"name": "macro", "capability": "macro", "action": "regime",
          "params": {"pmi": "${params.pmi}", "cpi_yoy": "${params.cpi_yoy}",
