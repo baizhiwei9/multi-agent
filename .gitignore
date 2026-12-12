@@ -32,3 +32,4 @@ cost_run/
 bond_news_*.json
 
 examples/industry_verdict/out/
+examples/stock_verdict/out/

@@ -129,11 +129,26 @@ def test_missing_data_yields_unjudgeable(industry_causes, monkeypatch):
 def test_handler_never_fills_zero(monkeypatch):
     """表/标的缺失时不许"补 0 当真值"：risk_high 必须是缺，不是 0。"""
     monkeypatch.setattr(md, "_hub_rows", lambda dt, key: [])
+    monkeypatch.setattr(md, "_table_exists", lambda name: False)   # 显式模拟「表不存在」
     ev = md.equity_risk("600519.SH")
     assert ev["metrics"] == {} and set(ev["missing"]) == {"risk_high", "risk_mid"}
     out = adj.judge({"id": "risk", "expect": [{"key": "risk_high", "op": "eq", "value": 0}],
                      "refute": [{"key": "risk_high", "op": "gte", "value": 1}]}, ev)
     assert out["verdict"] == "UNJUDGEABLE"               # 不是 SUPPORTED
+
+
+def test_risk_zero_events_is_judgeable(monkeypatch):
+    """表在、该股窗口内零条 → risk_high=0，可判（是「没事件」，不是「没数据」）。"""
+    import sqlite3
+
+    con = sqlite3.connect(":memory:")
+    con.execute("create table announcement_risk(trade_date, ts_code, risk_level)")
+    monkeypatch.setattr(md, "_table_exists", lambda name: True)
+    monkeypatch.setattr(md, "_market_db", lambda: con)
+    monkeypatch.setattr(md, "_hub_rows", lambda *a, **k: [])
+    ev = md.equity_risk("600519.SH", since="20260601")
+    assert ev["metrics"] == {"risk_high": 0, "risk_mid": 0}
+    assert ev["missing"] == []
 
 
 def test_technical_reports_missing_when_bars_too_short(monkeypatch):
@@ -237,3 +252,21 @@ def test_policy_missing_table_is_unjudgeable(monkeypatch):
     monkeypatch.setattr(md, "_policy_rows_since", lambda start: ([], False))
     got = md.industry_policy("半导体", since="20260601")
     assert "policy_hits" in got["missing"]
+
+
+# ---------------------------------------------------------------- 7. 股票端到端（fixture）
+def test_end_to_end_stock_fixture():
+    """股票模板四票：fixture 下全判、报告落盘、退出码 0。"""
+    out_dir = ROOT / "examples" / "stock_verdict" / "out"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "examples" / "stock_verdict" / "run.py"),
+         "--code", "600519.SH", "--asof", "2026-12-11", "--fixture"],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    verdict = json.loads((out_dir / "stock_verdict.json").read_text(encoding="utf-8"))["verdict"]
+    assert verdict["claim_state"] in FOUR
+    assert verdict["code"] == "600519.SH"
+    assert verdict["data_mode"] == "fixture"
+    report = (out_dir / "stock_report.md").read_text(encoding="utf-8")
+    for needle in ("残差", "结论边界", verdict["claim_state"]):
+        assert needle in report

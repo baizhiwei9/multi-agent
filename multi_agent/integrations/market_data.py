@@ -220,6 +220,8 @@ def equity_fundamental(code: str, *, window: str = "近8个季度（PIT 日频�
             series = df[code].dropna()
             val = _num(series.iloc[-1]) if len(series) else None
         metrics[key] = val
+    # 票据口径（planner 的 accept key）用 `rev_growth`，与 revenue_growth 同值
+    metrics["rev_growth"] = metrics.get("revenue_growth")
     last = None
     for col in ("fund:revenue_growth", "fund:roe"):
         df = (panel or {}).get(col)
@@ -271,50 +273,97 @@ def equity_technical(code: str, *, window: str = "60个交易日", **_: Any) -> 
                window=f"{dates[0]}~{dates[-1]}（{n}根，取最近60/240根）", note=note)
 
 
+def _market_db():
+    """只读连接 DataHub 统一库（绕开机器上可能指向旧副本的 editable 安装）。"""
+    try:
+        from data_hub.core.dbpath import DB_PATH as _DB
+    except Exception:                                          # noqa: BLE001
+        _DB = os.path.join(os.path.expanduser("~"), ".local", "share",
+                           "datahub", "datahub.db")
+    return sqlite3.connect(f"file:{_DB}?mode=ro", uri=True)
+
+
+def _table_exists(name: str) -> bool:
+    try:
+        con = _market_db()
+        try:
+            return bool(con.execute(
+                "select 1 from sqlite_master where type='table' and name=?", (name,)
+            ).fetchone())
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
 def equity_flow(code: str, *, trade_date: Optional[str] = None,
                 window: str = "最近1个交易日", **_: Any) -> Dict[str, Any]:
-    """个股资金流（新表 `micro.moneyflow`）；表不在就缺，不拿涨跌幅反推。"""
-    rows = _hub_rows("micro.moneyflow", code) if code else []
-    if not rows:
-        rows = _hub_rows("stock_moneyflow", code) if code else []
-    if not rows:
-        return _envelope("equity.flow",
-                         source="data_hub.api.query('micro.moneyflow')（库内无该表）",
-                         window=window, note="moneyflow 表未落库，main_net 取不到")
+    """个股资金流：直读 `moneyflow` 表（表在但无该日 → 缺，不拿涨跌幅反推）。"""
     day = _day(trade_date)
+    rows: List[Tuple[str, str, Dict[str, Any]]] = []
+    try:
+        con = _market_db()
+        try:
+            raw = con.execute(
+                "select trade_date, ts_code, main_net, main_net_ratio, caliber, source "
+                "from moneyflow where ts_code like ?", (f"{code}%",)).fetchall()
+        finally:
+            con.close()
+        rows = [(str(r[1]), _day(r[0]),
+                 {"main_net": r[2], "main_net_ratio": r[3],
+                  "caliber": r[4], "source": r[5]}) for r in raw]
+    except sqlite3.Error:
+        rows = []
+    if not rows:
+        rows = _hub_rows("micro.moneyflow", code) or _hub_rows("stock_moneyflow", code)
+    if not rows:
+        return _envelope("equity.flow", source="data_hub moneyflow 表（未落库）",
+                         window=window, note="moneyflow 表不存在或无记录，main_net 取不到")
     picked = [r for r in rows if not day or r[1] <= day]
     if not picked:
-        return _envelope("equity.flow", source="data_hub.api.query('micro.moneyflow')",
+        return _envelope("equity.flow", source="data_hub moneyflow 表",
                          window=window, note=f"截至 {day} 无记录")
     key, asof, payload = picked[-1]
-    net = _num(payload.get("net_mf_amount"))
-    ratio = _num(payload.get("net_mf_ratio"))
-    metrics = {"main_net": None if net is None else round(net / 1e4, 2),   # 万元 → 亿元
-               "main_net_ratio": ratio}
+    net = _num(payload.get("main_net"))
+    caliber = str(payload.get("caliber") or "")
+    unit = 1e4 if caliber.startswith("tushare") else 1.0    # TuShare 金额列单位是万元
+    metrics = {"main_net": None if net is None else round(net * unit, 2),
+               "main_net_ratio": _num(payload.get("main_net_ratio"))}
     return _ok(metrics, [k for k, v in metrics.items() if v is None],
-               source=f"data_hub hub_points:micro.moneyflow（{key}）",
+               source=f"data_hub moneyflow 表（{payload.get('source') or '—'}，{caliber or '—'}）",
                asof=asof, window=f"{asof}（单日）",
-               note="net_mf_amount 单位万元，已折算亿元" if net is not None else "")
+               note="tushare 口径按万元×1e4 折元" if caliber.startswith("tushare") else "")
 
 
 def equity_risk(code: str, *, since: Optional[str] = None,
                 window: str = "近90天", **_: Any) -> Dict[str, Any]:
-    """风险事件计数（`risk.events`）；表不在就缺——"没有事件"与"没有表"必须分开。"""
-    rows = _hub_rows("risk.events", code) if code else []
-    if not rows:
-        rows = _hub_rows("risk_events", code) if code else []
-    if not rows:
-        return _envelope("equity.risk",
-                         source="data_hub.api.query('risk.events')（库内无该表）",
-                         window=window, note="risk 事件表未落库，不能据此说'无风险'")
+    """公告风险计数：直读 `announcement_risk` 表。表在但 0 条 → risk_high=0（可判）。"""
     start = _day(since)
+    has_table = _table_exists("announcement_risk")
+    rows: List[Tuple[str, str, Dict[str, Any]]] = []
+    if has_table:
+        try:
+            con = _market_db()
+            try:
+                raw = con.execute(
+                    "select trade_date, ts_code, risk_level from announcement_risk "
+                    "where ts_code like ?", (f"{code}%",)).fetchall()
+            finally:
+                con.close()
+            rows = [(str(r[1]), _day(r[0]), {"level": r[2]}) for r in raw]
+        except sqlite3.Error:
+            has_table = False
+    if not rows:
+        rows = _hub_rows("risk.events", code) or _hub_rows("risk_events", code)
+    if not rows and not has_table:
+        return _envelope("equity.risk", source="data_hub announcement_risk 表（未落库）",
+                         window=window, note="风险事件表不存在，不能据此说'无风险'")
     picked = [r for r in rows if not start or r[1] >= start]
     high = sum(1 for _, _, p in picked if str(p.get("level") or "").lower() in ("high", "高"))
     mid = sum(1 for _, _, p in picked if str(p.get("level") or "").lower() in ("mid", "中"))
-    metrics = {"risk_high": high, "risk_mid": mid}          # 表在、窗口内没事件 → 真的是 0
     span = f"{start or (picked[0][1] if picked else '')}~{picked[-1][1] if picked else ''}"
-    return _ok(metrics, [], source="data_hub hub_points:risk.events",
-               asof=picked[-1][1] if picked else None,
+    return _ok({"risk_high": high, "risk_mid": mid}, [],
+               source="data_hub announcement_risk 表", asof=picked[-1][1] if picked else None,
                window=f"{span}（{len(picked)}条事件）")
 
 
