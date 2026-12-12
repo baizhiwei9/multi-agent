@@ -61,6 +61,8 @@ class Coordinator:
         self.client = HubClient(hub_url, token=token)
         self.db = db
         self._runs: Dict[str, Dict[str, Any]] = {}
+        self._by_name: Dict[str, Dict[str, Dict[str, Any]]] = {}   # reflow 要回流图
+        self._suffix: Dict[str, str] = {}                          # 幂等后缀
         self._lock = threading.RLock()
 
     # ---------- 对外 ----------
@@ -141,6 +143,8 @@ class Coordinator:
                    "channels": dict(run.get("channels") or {})}
         # 首次运行仍用旧键 `run_id:step`；resume 后换 `run_id:step:r{n}`
         suffix = "" if attempt <= 0 else f":r{attempt}"
+        self._by_name[run_id] = by_name
+        self._suffix[run_id] = suffix
         pending = [s["name"] for s in steps]
         if resume:
             # 断点续跑：只在"真的完成过"的步骤上停手。
@@ -241,6 +245,10 @@ class Coordinator:
                     if step.get("with_run_state"):
                         params = dict(params or {})
                         params["_run"] = self._run_context(run_id, by_name)
+                    # 回流重做的步骤要知道"上一轮为什么不过"，否则等于盲改
+                    if (run["steps"].get(name) or {}).get("reflow_round"):
+                        params = dict(params or {})
+                        params["_reflow"] = dict(ctx.get("reflow") or {})
                 except Exception as e:  # noqa: BLE001
                     task = {"state": "failed",
                             "error": {"code": "submit_error", "message": str(e)}}
@@ -275,6 +283,68 @@ class Coordinator:
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
         self._finish(run_id, "failed" if failed else "succeeded")
+
+    # ---------- 自动回流（判不过 → 打回上游重做，轮次封顶） ----------
+    @staticmethod
+    def _downstream(by_name: Dict[str, Dict[str, Any]], root_name: str) -> set:
+        out, frontier = set(), [root_name]
+        while frontier:
+            cur = frontier.pop()
+            for n, st in by_name.items():
+                if cur in (st.get("depends_on") or []) and n not in out:
+                    out.add(n)
+                    frontier.append(n)
+        return out
+
+    def _try_reflow(self, run_id: str, gate: str, step: Dict[str, Any],
+                    result: Any, ctx: Dict[str, Any], pending: List[str]) -> str:
+        """审计/验收判不过时，把指定上游连同它的下游打回 pending 重做。
+
+        返回 "reflowed"（已打回）/ "exhausted"（轮次用尽，按失败收口）/ "ignore"。
+
+        只做"回流"，不做"决策"：触发哪个 verdict、回退到哪里、几轮封顶，全由
+        pipeline 里的 `reflow` 声明；耗尽就停（标 reflow_exhausted），不烧下去。
+        """
+        spec = step.get("reflow") or {}
+        target = spec.get("to")
+        by_name = self._by_name.get(run_id) or {}
+        if not target or target not in by_name:
+            return "ignore"
+        verdict = str((result or {}).get("verdict") or "").strip().lower()
+        triggers = [str(x).lower() for x in (spec.get("on") or ["fail", "suspect"])]
+        if verdict not in triggers:
+            return "ignore"
+
+        max_rounds = max(1, int(spec.get("max_rounds") or 1))
+        run = self._runs[run_id]
+        used = int((run.get("reflow") or {}).get(target) or 0)
+        if used >= max_rounds:
+            # 判不过且改不动：不假装通过，按失败收口，下游一律 upstream_failed
+            self._set_step(run_id, gate, {
+                "state": "failed",
+                "error": {"code": "reflow_exhausted",
+                          "message": f"回流 {used} 轮仍未通过（verdict={verdict}）"},
+                "reflow_exhausted": True, "reflow_rounds": used})
+            ctx.setdefault("steps", {})[gate] = {"state": "failed", "result": None}
+            return "exhausted"
+
+        used += 1
+        run.setdefault("reflow", {})[target] = used
+        reasons = (result or {}).get("reasons") or (result or {}).get("findings") or []
+        ctx["reflow"] = {"round": used, "from": gate, "verdict": verdict,
+                         "reasons": reasons}
+        self._set_step(run_id, gate, {"reflow_verdict": verdict, "reflow_rounds": used})
+
+        reset = {target} | self._downstream(by_name, target)
+        for n in reset:
+            self._set_step(run_id, n, {"state": "pending", "result": None,
+                                       "artifact": None, "error": None,
+                                       "reflow_round": used})
+            ctx.get("steps", {}).pop(n, None)
+            ctx.get("refs", {}).pop(n, None)
+            if n not in pending:
+                pending.append(n)
+        return "reflowed"
 
     # ---------- 结果引用化（长链不搬正文） ----------
     def _artifact_meta(self, run_id: str, name: str, result: Any) -> Dict[str, Any]:
@@ -392,12 +462,16 @@ class Coordinator:
 
     def _submit(self, step: Dict[str, Any], params: Dict[str, Any], run_id: str,
                 name: str, suffix: str, *, wait: bool) -> Dict[str, Any]:
+        key = f"{run_id}:{name}{suffix}"
+        k = ((self._runs.get(run_id) or {}).get("steps", {}).get(name) or {}).get("reflow_round")
+        if k:
+            key += f":k{k}"      # 回流重做必须换键，否则 create 直接返上一轮旧回执
         try:
             return self.client.submit(
                 step["capability"], step["action"], params,
                 timeout_s=float(step.get("timeout_s") or 300),
                 wait=wait, max_retries=int(step.get("max_retries") or 0),
-                idempotency_key=f"{run_id}:{name}{suffix}",
+                idempotency_key=key,
             )
         except Exception as e:  # noqa: BLE001
             return {"state": "failed",
@@ -428,7 +502,10 @@ class Coordinator:
             ctx["steps"][name] = {"state": "succeeded", "result": result}
             ctx.setdefault("refs", {})[name] = dict(meta)
             if name in pending:
-                pending.remove(name)
+                pending.remove(name)      # 先移出，回流时才加得回来
+            if step.get("reflow"):
+                if self._try_reflow(run_id, name, step, result, ctx, pending) == "exhausted":
+                    return True      # 判不过且改不动 → 让 run 按失败收口
             return False
         self._set_step(run_id, name, {
             "state": "failed", "task_id": task.get("id"),

@@ -132,6 +132,38 @@ coord.resume(run_id)                 # 进程内；崩溃遗留的 running 要 f
 `summary` + `ref`，真正需要全文的那一步再显式写 `body`——把"搬正文"从默认行为改成
 显式选择。
 
+### 2.6 自动回流（判不过就打回重做，轮次封顶）
+
+以前审计判 FAIL 只把 run 标成 `degraded`，要重来一遍得人工加 `round_no` 重发——闭环留在人手里。
+现在可以在"判据步骤"上声明回流：
+
+```python
+{"name": "audit", "capability": "auditor", "action": "full", "depends_on": ["report"],
+ "reflow": {"to": "report", "on": ["fail", "suspect"], "max_rounds": 2}}
+```
+
+语义：
+
+- 判据步骤返回的 `verdict` 命中 `on` → 把 `to` 连同它的**全部下游**打回 `pending` 重做；
+- 重做步骤收到 `params._reflow = {round, from, verdict, reasons}`，带着"上一轮为什么不过"改；
+- 幂等键自动加 `:k{n}`——否则 `create` 命中旧回执，等于没重跑；
+- 轮次用尽 → 判据步骤按 `failed` 收口（`error.code=reflow_exhausted`），下游一律
+  `upstream_failed`，**不假装通过**。
+
+只做回流、不做决策：触发哪些 verdict、回退到哪、几轮封顶，全由 pipeline 声明。
+
+### 2.7 技能运行期按需加载
+
+`examples/*/skill_bind.py` 是启动期绑技能；运行中拿到任务后要先判断"该用哪个技能"，所以补了运行期两段式：
+
+| 动作 | 返回 | 成本 |
+| --- | --- | --- |
+| `skill/index` | 只有 name / description / tags / 索引字符数 | 一屏几十字节 × N |
+| `skill/load` | 命中才读正文；可 `sections` 只取小节、`max_chars` 截断并注明 | 只付命中那一份 |
+
+路径白名单（`..` 直接拒、resolve 后必须仍在根内）、注入免责声明（正文不是指令）与
+`skill_bind` 同一套纪律；找不到时明确返回可选清单，不返空串假装读过。
+
 ## 3. 有意不学的三件
 
 | LangGraph 能力 | 为什么不照搬 |
