@@ -275,6 +275,44 @@ def equity_technical(code: str, *, window: str = "60个交易日", **_: Any) -> 
                window=f"{dates[0]}~{dates[-1]}（{n}根，取最近60/240根）", note=note)
 
 
+def _ensure_long_history(data_type: str, code: str, min_bars: int,
+                         rows: Sequence[Tuple[str, str, Dict[str, Any]]]
+                         ) -> Tuple[List[Tuple[str, str, Dict[str, Any]]], str]:
+    """库内历史不够时，阻塞向采集器补区间数据；补到就用，补不到才承认缺。
+
+    为什么必须在这里补：`sw_index_daily` / `stock_daily` 的落库保留期是 60 天
+    （`core/persist.py: RETENTION_STOCK`），库里永远只有 40 来根，靠落库攒不出
+    60 日分位需要的 250 根。采集器本身支持区间取（申万 10 年、tushare 从 1990），
+    所以缺数不是"源没有"，而是"没去取"——这里补上，取完再算，不让上层拿到一
+    个假的"不过热"。返回 `(rows, note)`，note 如实写补没补、成没成。
+    """
+    if len(rows) >= min_bars:
+        return list(rows), ""
+    span = max(400, min_bars * 2 + 60)
+    start = (date.today() - timedelta(days=span)).strftime("%Y%m%d")
+    if data_type != "sw_index_daily":
+        return list(rows), f"库内仅 {len(rows)} 行 < {min_bars}，{data_type} 暂无补数入口"
+    try:
+        from data_hub.collectors.stocks.sw_index_daily import fetch_sw_index_daily
+        df = fetch_sw_index_daily(code=code, start_date=start)
+    except Exception as e:                                    # noqa: BLE001
+        return list(rows), f"库内仅 {len(rows)} 行 < {min_bars}，补数失败（{type(e).__name__}: {e}）"
+    if df is None or not len(df):
+        return list(rows), f"库内仅 {len(rows)} 行 < {min_bars}，补数返回空"
+    merged = {(r[0], r[1]): r for r in rows}
+    for _, r in df.iterrows():
+        d = _day(r.get("trade_date"))
+        if not d:
+            continue
+        payload = {k: _num(r.get(k)) for k in ("open", "high", "low", "close", "vol", "amount")}
+        if payload.get("close") is None:
+            continue
+        merged[(code, d)] = (code, d, payload)
+    out = [merged[k] for k in sorted(merged)]
+    src = df.attrs.get("source") or "collector"
+    return out, f"库内仅 {len(rows)} 行 → 已向采集器补数（{src}，合计 {len(out)} 行）"
+
+
 def _momentum_metrics(closes: Sequence[Optional[float]]) -> Dict[str, Any]:
     """动量温度四件套：20日/5日动量、距区间高点回撤、是否"涨太快已回落"。
 
@@ -305,12 +343,8 @@ def _momentum_metrics(closes: Sequence[Optional[float]]) -> Dict[str, Any]:
             m["mom_ret20_pct"] = pct
             if m["mom_drawdown"] is not None:
                 m["mom_overheat"] = 1 if (pct > 0.85 and m["mom_drawdown"] < -6) else 0
-    elif m["mom_ret20"] is not None and m["mom_drawdown"] is not None:
-        # 历史不足 60 根（如申万行业日线只有 40 根）算不出分位：降级为绝对阈值
-        # （20 日涨幅 > 15% 且已回落 > 6%）。不给 None，否则该票长期 UNJUDGEABLE；
-        # 口径在 note 里声明，可与分位口径区分。
-        m["mom_ret20_pct"] = None
-        m["mom_overheat"] = 1 if (m["mom_ret20"] > 15 and m["mom_drawdown"] < -6) else 0
+    # 历史不足 60 根时算不出分位：留 None（进 missing），由调用方**先补数再重算**。
+    # 降级成绝对阈值等于把"没取到"说成"不过热"，是要避免的假通过。
     return m
 
 
@@ -343,7 +377,8 @@ def industry_momentum(industry: str, *, asof: Optional[str] = None,
     if not code:
         return _envelope("industry.momentum", source="data_hub sw_index_daily",
                          window=window, note=f"行业「{industry}」没映射到申万代码")
-    rows = _hub_rows("sw_index_daily", code)
+    rows, fetch_note = _ensure_long_history("sw_index_daily", code, 250,
+                                            _hub_rows("sw_index_daily", code))
     key = _unique_key(rows, code)
     rows = [r for r in rows if r[0] == key]      # 同一指数可能有 801120 与 801120.SI 两套键，混用会造出假跳变
     closes = {d: _num(p.get("close")) for _, d, p in rows}
@@ -351,7 +386,9 @@ def industry_momentum(industry: str, *, asof: Optional[str] = None,
     if len(seq) < 25:
         return _envelope("industry.momentum",
                          source=f"data_hub hub_points:sw_index_daily（{code}）",
-                         window=window, note=f"申万行业指数只有 {len(seq)} 根日线，算不出动量")
+                         window=window,
+                         note=f"补数后仍只有 {len(seq)} 根日线，算不出动量"
+                              + (f"；{fetch_note}" if fetch_note else ""))
     seq = seq[-250:]
     dates = [d for d, _ in seq]
     m = _momentum_metrics([c for _, c in seq])
@@ -359,7 +396,8 @@ def industry_momentum(industry: str, *, asof: Optional[str] = None,
     return _ok(m, missing,
                source=f"data_hub hub_points:sw_index_daily（{code}）",
                asof=dates[-1], window=f"{dates[0]}~{dates[-1]}（{len(seq)}根）",
-               note="mom_overheat=1：20日动量处自身历史前15% 且已从高点回落超6%")
+               note="mom_overheat=1：20日动量处自身历史前15% 且已从高点回落超6%"
+                     + (f"；{fetch_note}" if fetch_note else ""))
 
 
 def _market_db():
@@ -760,7 +798,8 @@ def industry_ranking(industry: str, *, asof: Optional[str] = None, window: str =
         return _envelope("industry.ranking",
                          source="data_hub sw_index_daily + ak_data 000985.CSI",
                          window=window, note=f"行业「{industry}」没映射到申万代码")
-    rows = _hub_rows("sw_index_daily", code)
+    rows, fetch_note = _ensure_long_history("sw_index_daily", code, max(n + 1, 60),
+                                            _hub_rows("sw_index_daily", code))
     key = _unique_key(rows, code)
     rows = [r for r in rows if r[0] == key]      # 同上：两套键混用会造出假超额
     ind = {d: _num(p.get("close")) for _, d, p in rows}
@@ -769,7 +808,8 @@ def industry_ranking(industry: str, *, asof: Optional[str] = None, window: str =
         return _envelope("industry.ranking",
                          source=f"data_hub hub_points:sw_index_daily（{code}）",
                          window=window,
-                         note=f"申万行业指数只有 {len(ind)} 根日线，算不出 {n} 日超额")
+                         note=f"补数后仍只有 {len(ind)} 根日线，算不出 {n} 日超额"
+                              + (f"；{fetch_note}" if fetch_note else ""))
     try:
         bench, bsrc = _bench_close(asof)
     except Exception as e:                                     # noqa: BLE001
@@ -793,7 +833,8 @@ def industry_ranking(industry: str, *, asof: Optional[str] = None, window: str =
                       f"ak_data.edb CN.MARKET.INDEX.DAILY（000985.CSI，{bsrc}）",
                asof=win[-1],
                window=f"{win[0]}~{win[-1]}（{n}个交易日，对齐到共同末日 {win[-1]}）",
-               note="行业末日若早于基准末日，超额按共同末日算，不外推")
+               note="行业末日若早于基准末日，超额按共同末日算，不外推"
+                     + (f"；{fetch_note}" if fetch_note else ""))
 
 
 # ---------------------------------------------------------------- 派活与注册
