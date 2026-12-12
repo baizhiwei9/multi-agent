@@ -1111,7 +1111,25 @@ def _kb_role_lines() -> List[str]:
 
 
 #: 事件研究最多列几个篮子：每篮子一行 × 3 个窗口 + 一行分位，再多就把别的节淹掉。
+#: 缺省值；要改走 `config/detective_panel.json` 的 `tool_roles.event_study.max_baskets`。
 EVENT_STUDY_MAX_BASKETS = 8
+
+
+def _event_study_max_baskets() -> int:
+    """渲染上限：`tool_roles.event_study.max_baskets`，缺省 8（#112 问题 6）。
+
+    只影响报告里列几行，不影响 `EventStudy.run` 的算数。配错（非正整数）
+    回落缺省——一个笔误不该把整篇报告干掉。
+    """
+    try:
+        cfg = load_config()
+        raw = ((cfg.get("tool_roles") or {}).get("event_study") or {}).get("max_baskets")
+        if isinstance(raw, bool):
+            return EVENT_STUDY_MAX_BASKETS
+        value = int(raw)
+    except (AttributeError, TypeError, ValueError):
+        return EVENT_STUDY_MAX_BASKETS
+    return value if value > 0 else EVENT_STUDY_MAX_BASKETS
 
 
 #: 表格里窗口 id 的显示名（其它 id 原样出）
@@ -1145,11 +1163,14 @@ def _event_study_lines(es: Dict[str, Any]) -> List[str]:
     windows = [str(w.get("id") or f"t{w.get('end')}")
                for w in (es.get("windows") or [])]
     baskets = es.get("baskets") or []
+    limit = es.get("max_baskets")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        limit = EVENT_STUDY_MAX_BASKETS
     labels = [_WIN_LABEL.get(w, w) for w in windows]
     lines: List[str] = [""]                       # 表前空行（GFM）
     lines.append("| 篮子 | 成分 | " + " | ".join(labels) + " | 历史分位 |")
     lines.append("| --- | --- | " + " | ".join(["---"] * len(windows)) + " | --- |")
-    for b in baskets[:EVENT_STUDY_MAX_BASKETS]:
+    for b in baskets[:limit]:
         ret = b.get("returns") or {}
         excess = b.get("excess") or {}
         pct = b.get("pctile") or {}
@@ -1166,9 +1187,8 @@ def _event_study_lines(es: Dict[str, Any]) -> List[str]:
     bench = (es.get("benchmark") or {}).get("symbol") or "equal_weight"
     lines.append(f"事件日 {es.get('event_day') or '—'} · 基准 {bench} · "
                  f"{len(baskets)} 个篮子 / {len(windows)} 个窗口")
-    if len(baskets) > EVENT_STUDY_MAX_BASKETS:
-        lines.append(f"篮子共 {len(baskets)} 个，下面只列前 "
-                     f"{EVENT_STUDY_MAX_BASKETS} 个")
+    if len(baskets) > limit:
+        lines.append(f"篮子共 {len(baskets)} 个，下面只列前 {limit} 个")
     missing = sorted({m for b in baskets for m in (b.get("missing") or [])})
     if missing:
         lines.append(f"缺数据：{'、'.join(missing[:6])}")
@@ -1389,12 +1409,13 @@ class DetectivePanelReporter(MarkdownReporter):
                              [f"- 未产出验证点：{vmeta.get('note') or '无可用财务日历'}"]))
 
         # 工具席：事件研究 / 情景权重（0 token，算出来的；没产出就写清原因）
+        # 标题用内容名而不是角色名（#112 问题 5）：读者关心的是「看到什么」。
         tool_es = context.get("event_study") or {}
         if tool_es:
-            sections.append(("事件研究（事件研究官）", _event_study_lines(tool_es)))
+            sections.append(("分篮子超额", _event_study_lines(tool_es)))
         tool_sc = context.get("scenario") or {}
         if tool_sc:
-            sections.append(("情景权重（情景合成官）", _scenario_lines(tool_sc)))
+            sections.append(("情景合成与敏感性", _scenario_lines(tool_sc)))
 
         sections += [
             ("裁决", [f"- 判定：**{DECISION_TO_READABLE.get(decision, decision)}**"
@@ -1724,7 +1745,8 @@ class DetectivePanelProject(Project):
         event_day = params.get("event_day") or evidence.get("event_day")
         base = {"name": EVENT_STUDY["name"],
                 "llm": tool_roles.llm_enabled(EVENT_STUDY["capability"]),
-                "path": tool_roles.role(EVENT_STUDY["capability"]).get("path")}
+                "path": tool_roles.role(EVENT_STUDY["capability"]).get("path"),
+                "max_baskets": _event_study_max_baskets()}
         if not prices:
             return {**base, "ok": False, "degraded": True,
                     "reason": "没有价格数据：事件研究要由调用方注入 prices（DataHub/CSV），"
