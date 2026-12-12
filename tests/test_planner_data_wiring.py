@@ -109,10 +109,13 @@ def test_causes_flags_ticket_without_action():
 
 
 # ---------------------------------------------------------------- 2. 缺数 → UNJUDGEABLE
-def test_missing_data_yields_unjudgeable(industry_causes):
+def test_missing_data_yields_unjudgeable(industry_causes, monkeypatch):
     """取数层返回的 missing 只进 missing：judge 判 UNJUDGEABLE，不抛异常、不补值。"""
+    # 显式模拟「库内无 policy 表」：不依赖真实库状态（表可能已被 collector 落库）
+    monkeypatch.setattr(md, "_policy_rows_since", lambda start: ([], False))
+    monkeypatch.setattr(md, "_hub_rows", lambda *a, **k: [])
     fetched = md.industry_policy("半导体", since="20260601")
-    assert fetched["metrics"] == {}                      # 库内无 policy.events 表
+    assert fetched["metrics"] == {}
     assert set(fetched["missing"]) == {"policy_hits", "policy_recent"}
     assert fetched["source"] and fetched["window"]
 
@@ -199,3 +202,38 @@ def test_end_to_end_fixture():
     for needle in ("残差", "结论边界", verdict["claim_state"]):
         assert needle in report
     assert str(out_dir / "report.md") in proc.stdout     # 打印报告路径
+
+
+# ---------------------------------------------------------------- 6. 政策票的行业别名口径
+def test_policy_parent_industry_alias_matches(monkeypatch):
+    """表里打的是申万一级「电子」，票据问「半导体」——按别名命中，不能误判缺数。"""
+    from multi_agent.integrations import market_data as md
+
+    monkeypatch.setattr(md, "_hub_rows", lambda *a, **k: [])
+    monkeypatch.setattr(md, "_policy_rows_since", lambda start: (
+        [("电子", "20260803", {"industries": ["电子"],
+                               "title": "集成电路布图设计保护条例"})], True))
+    got = md.industry_policy("半导体", since="20260601")
+    assert got["metrics"]["policy_hits"] == 1
+    assert got["missing"] == []
+    assert got["asof"] == "20260803"
+
+
+def test_policy_zero_hits_is_judgeable(monkeypatch):
+    """表在、窗口内零条 → policy_hits=0，可判（是「没政策」，不是「没数据」）。"""
+    from multi_agent.integrations import market_data as md
+
+    monkeypatch.setattr(md, "_hub_rows", lambda *a, **k: [])
+    monkeypatch.setattr(md, "_policy_rows_since", lambda start: ([], True))
+    got = md.industry_policy("半导体", since="20260601")
+    assert got["metrics"] == {"policy_hits": 0}
+    assert got["missing"] == []
+
+
+def test_policy_missing_table_is_unjudgeable(monkeypatch):
+    from multi_agent.integrations import market_data as md
+
+    monkeypatch.setattr(md, "_hub_rows", lambda *a, **k: [])
+    monkeypatch.setattr(md, "_policy_rows_since", lambda start: ([], False))
+    got = md.industry_policy("半导体", since="20260601")
+    assert "policy_hits" in got["missing"]

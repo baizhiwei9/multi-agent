@@ -473,25 +473,119 @@ def industry_valuation(industry: str, *, window: str = "近3年分位",
                window=f"{pes[0][0]}~{latest_day}（{len(pes)}个交易日，PE 分位）")
 
 
+# 政策事件按申万一级行业打标（collector 的分类器口径），而票据常问二级/概念名。
+# 这里显式给出对照，避免「问半导体、表里是电子」被误判成没数据。
+_POLICY_IND_ALIASES = {
+    "半导体": ("电子", "集成电路", "半导体"),
+    "集成电路": ("电子", "集成电路", "半导体"),
+    "消费电子": ("电子",),
+    "光伏": ("电力设备", "新能源", "光伏"),
+    "储能": ("电力设备", "储能", "新能源"),
+    "新能源": ("电力设备", "新能源", "公用事业"),
+    "锂电池": ("电力设备", "有色金属", "锂电"),
+    "军工": ("国防军工", "军工"),
+    "白酒": ("食品饮料", "白酒"),
+}
+
+
+def _policy_alias_set(industry: str) -> set:
+    name = str(industry or "").strip()
+    aliases = {name}
+    aliases.update(_POLICY_IND_ALIASES.get(name, ()))
+    return {a for a in aliases if a}
+
+
+def _policy_key(row: Dict[str, Any]) -> str:
+    inds = row.get("industries")
+    if isinstance(inds, list):
+        return str((inds or [""])[0])
+    return str(inds or "")
+
+
+def _policy_rows_since(start: Optional[str]) -> Tuple[List[Tuple[str, str, Dict[str, Any]]], bool]:
+    """取 `policy_events` 表；返回 (rows, 表是否存在)。
+
+    这里**直读只读库文件**，不经 `import data_hub.collectors...`：
+    机器上可能通过 editable 安装指向另一份 data_hub 副本（缺该模块），
+    包导入会被 meta_path 抢先，`sys.path.insert(0, ...)` 压不过去。
+    直查同一个 DB 文件既绕开版本差异，也符合 DataHub 的「只读门面」口径。
+
+    单独成函数是为了可测：测试直接替换它，不必装 data_hub。
+    """
+    try:
+        from data_hub.core.dbpath import DB_PATH as _DB   # 旧副本也有该常量，路径一致
+    except Exception:  # noqa: BLE001
+        _DB = os.path.join(os.path.expanduser("~"), ".local", "share",
+                           "datahub", "datahub.db")
+    try:
+        con = sqlite3.connect(f"file:{_DB}?mode=ro", uri=True)
+        try:
+            raw = con.execute(
+                "select pub_date, industries, title, agency, url from policy_events"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:            # 表不存在 / 库不存在
+        return [], False
+    out: List[Tuple[str, str, Dict[str, Any]]] = []
+    for pub, inds, title, agency, url in raw:
+        if isinstance(inds, str):
+            try:
+                inds = json.loads(inds)
+            except ValueError:
+                inds = []
+        out.append((str((inds or [""])[0]) if isinstance(inds, list) else str(inds or ""),
+                    _day(pub),
+                    {"pub_date": pub, "industries": inds, "title": title,
+                     "agency": agency, "url": url}))
+    return out, True
+
+
 def industry_policy(industry: str, *, since: Optional[str] = None,
                     window: str = "近180天", **_: Any) -> Dict[str, Any]:
-    """政策事件计数（`policy.events`）；表不在就缺，不能把"没表"说成"没政策"。"""
-    rows = _hub_rows("policy.events", industry) if industry else []
-    if not rows:
-        rows = _hub_rows("policy_events", industry) if industry else []
-    if not rows:
-        return _envelope("industry.policy",
-                         source="data_hub.api.query('policy.events')（库内无该表）",
-                         window=window, note="policy 事件表未落库，policy_hits 取不到")
+    """政策事件计数（`policy_events` 表，collector 落库）。
+
+    两条口径区别（关键）：
+    - **表存在但该行业零命中 → policy_hits=0，可判**（是"没政策"，不是"没数据"）
+    - **表不存在/读不到 → missing**（缺数，走 UNJUDGEABLE）
+    匹配用「申万一级 + 别名 + 标题字面」三者任一命中，兼容票据问二级行业名。
+    """
     start = _day(since)
-    picked = [r for r in rows if not start or r[1] >= start]
-    metrics = {"policy_hits": len(picked),
-               "policy_recent": picked[-1][1] if picked else None}
-    return _ok(metrics, [k for k, v in metrics.items() if v is None],
-               source="data_hub hub_points:policy.events",
-               asof=picked[-1][1] if picked else None,
-               window=f"{start or (picked[0][1] if picked else '')}~"
-                      f"{picked[-1][1] if picked else ''}（{len(picked)}条）")
+    aliases = _policy_alias_set(industry)
+    source = "data_hub policy_events 表"
+    rows, table_exists = _policy_rows_since(start)
+    if not rows:
+        rows = _hub_rows("policy.events", industry) or _hub_rows("policy_events", industry)
+        table_exists = table_exists or bool(rows)
+
+    if not rows:
+        rows = _hub_rows("policy.events", industry) or _hub_rows("policy_events", industry)
+        table_exists = table_exists or bool(rows)
+
+    picked: List[Tuple[str, str, Dict[str, Any]]] = []
+    for key, day, payload in rows:
+        if start and day and day < start:
+            continue
+        inds = payload.get("industries")
+        inds = inds if isinstance(inds, list) else ([inds] if inds else [])
+        title = str(payload.get("title") or "")
+        if aliases & {str(x) for x in inds} or any(a and a in title for a in aliases):
+            picked.append((key, day, payload))
+
+    label = "/".join(sorted(aliases))
+    if not picked:
+        if not table_exists:
+            return _envelope("industry.policy", source=source,
+                             window=window, note="policy 表不存在且 hub_points 无政策数据")
+        return _ok({"policy_hits": 0, "policy_recent": None}, [],
+                   source=f"{source}（按 {label} 匹配）", asof=None, window=window,
+                   note="表已落库，但该行业在窗口内 0 条")
+
+    metrics = {"policy_hits": len(picked), "policy_recent": picked[-1][1] or None}
+    return _ok(metrics, [],
+               source=f"{source}（按 {label} 匹配）",
+               asof=picked[-1][1] or None,
+               window=f"{picked[0][1] or ''}~{picked[-1][1] or ''}（{len(picked)}条）")
 
 
 def _bench_close(asof: Optional[str], days: int = 400) -> Tuple[Dict[str, float], str]:
