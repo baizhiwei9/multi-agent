@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-ACTIONS = ["spec", "tickets", "pipeline", "templates", "build"]
+ACTIONS = ["spec", "tickets", "pipeline", "templates", "build", "causes"]
 
 VAGUE = ("合理", "充分", "较好", "适当", "显著改善", "差不多", "尽量", "尽可能",
          "酌情", "大概", "差不多就行", "看起来")
@@ -93,8 +93,13 @@ def _cycles(by_id: Dict[str, Dict[str, Any]]) -> List[str]:
     return errs
 
 
-def tickets(spec_doc: Dict[str, Any], items: Optional[Sequence[Dict]] = None) -> Dict[str, Any]:
-    """把规格切成票据，并校验：可独立验收、单问题、依赖诚实、无环。"""
+def tickets(spec_doc: Dict[str, Any], items: Optional[Sequence[Dict]] = None, *,
+            require_refute: bool = False) -> Dict[str, Any]:
+    """把规格切成票据，并校验：可独立验收、单问题、依赖诚实、无环。
+
+    `require_refute=True` 时每张票必须给 `refute`（可观测的证伪条件）——stock /
+    industry 模板用它，让票据一出生就能进裁决；generic 模板保持不必填。
+    """
     errs: List[str] = []
     if not spec_doc or not spec_doc.get("goal"):
         errs.append("缺少 spec（先调 spec）")
@@ -131,8 +136,17 @@ def tickets(spec_doc: Dict[str, Any], items: Optional[Sequence[Dict]] = None) ->
         if not (check.get("capability") and check.get("action")):
             errs.append(f"{tid}: 缺 check.capability/action（谁来干这张票）")
 
+        refute = raw.get("refute") or []
+        if refute and not _refute_ok(refute):
+            errs.append(f"{tid}: refute 必须是 [{{key, op, value}}, …] 列表"
+                        f"（可观测、能逐条判），当前是 {type(refute).__name__}")
+        elif require_refute and not refute:
+            errs.append(f"{tid}: 缺 refute（这张票必须给出可观测的证伪条件："
+                        f"什么数值出现就算判断被推翻）")
+
         out.append({
             "id": tid, "question": q, "produces": produces, "accept": accept,
+            "refute": [dict(x) for x in refute] if _refute_ok(refute) else [],
             "blocked_by": [str(x) for x in (raw.get("blocked_by") or [])],
             "inputs": [str(x) for x in (raw.get("inputs") or [])],
             "check": dict(check), "weight": float(raw.get("weight") or 1.0),
@@ -164,6 +178,16 @@ def tickets(spec_doc: Dict[str, Any], items: Optional[Sequence[Dict]] = None) ->
 def _produces_of(t: Dict[str, Any]) -> List[str]:
     p = t.get("produces")
     return [str(x) for x in (p if isinstance(p, (list, tuple)) else [p])]
+
+
+def _refute_ok(refute: Any) -> bool:
+    """refute 的合法形状：非空列表，每项是带 key 的 dict。空/形状不对都算不合法。"""
+    if not isinstance(refute, (list, tuple)) or not refute:
+        return False
+    return all(isinstance(x, dict) and x.get("key") for x in refute)
+
+
+OPS = ("gt", "gte", "lt", "lte", "eq", "ne")
 
 
 # ---------------------------------------------------------------- pipeline
@@ -213,6 +237,8 @@ class PlanTemplate:
 
     name = "generic"
     goal_hint = "把一件要交付的事拆成可独立验收的票"
+    #: 子框架声明"每张票必须给证伪条件"；generic 保持 False，不破坏旧用法
+    require_refute = False
 
     def acceptance(self, **ctx: Any) -> List[Dict[str, Any]]:
         return [
@@ -232,7 +258,8 @@ class PlanTemplate:
                   out_of_scope=self.out_of_scope(**ctx))
         if not sp["ok"]:
             return sp
-        tk = tickets(sp["spec"], self.candidates(goal, **ctx))
+        tk = tickets(sp["spec"], self.candidates(goal, **ctx),
+                     require_refute=self.require_refute)
         if not tk["ok"]:
             return tk
         return {"ok": True, "template": self.name, "spec": sp["spec"],
@@ -243,10 +270,17 @@ class PlanTemplate:
 
 
 class StockTemplate(PlanTemplate):
-    """判股票：多空方向 + 置信度 + 失效条件；四个面各一张票。"""
+    """判股票：多空方向 + 置信度 + 失效条件；四个面各一张票。
+
+    四张票都带 `refute`（可观测的证伪条件），accept 的 key 与取数层
+    `market_data.equity.*` 产出的指标同名——票据一出生就能进裁决。
+    accept 的取值把原来的 `op=ne`（只要求"有值"）换成有方向的阈值，
+    否则"支持"会退化成"字段非空"。
+    """
 
     name = "stock"
     goal_hint = "判断某只股票在未来一段时间的方向与依据"
+    require_refute = True
 
     def acceptance(self, **ctx: Any) -> List[Dict[str, Any]]:
         return [
@@ -256,27 +290,50 @@ class StockTemplate(PlanTemplate):
         ]
 
     def candidates(self, goal: str, **ctx: Any) -> List[Dict[str, Any]]:
+        base: Dict[str, Any] = {"goal": goal}
+        if ctx.get("code"):
+            base["code"] = str(ctx["code"])
         return [
             {"id": "fundamental", "question": f"{goal}：基本面（盈利与估值）是否支持该方向",
-             "produces": "fundamental_view", "accept": {"key": "rev_growth", "op": "ne"},
-             "check": {"capability": "equity", "action": "fundamental", "params": {"goal": goal}}},
+             "produces": "fundamental_view",
+             "accept": {"key": "rev_growth", "op": "gt", "value": 0},
+             "refute": [{"key": "rev_growth", "op": "lt", "value": 0}],
+             "check": {"capability": "equity", "action": "fundamental",
+                       "params": dict(base, window="近8个季度（PIT 日频）")}},
             {"id": "technical", "question": f"{goal}：技术面（趋势与量能）是否支持该方向",
-             "produces": "technical_view", "accept": {"rule": "trend_vote in (up, down)"},
-             "check": {"capability": "equity", "action": "technical", "params": {"goal": goal}}},
+             "produces": "technical_view",
+             "accept": {"key": "ret20", "op": "gt", "value": 0},
+             "refute": [{"key": "ma40_above_ma160", "op": "eq", "value": False}],
+             "check": {"capability": "equity", "action": "technical",
+                       "params": dict(base, window="60个交易日")}},
             {"id": "flow", "question": f"{goal}：资金面（主力与北向）是否支持该方向",
-             "produces": "flow_view", "accept": {"key": "net_inflow", "op": "ne"},
-             "check": {"capability": "equity", "action": "flow", "params": {"goal": goal}}},
+             "produces": "flow_view",
+             "accept": {"key": "main_net", "op": "gt", "value": 0},
+             "refute": [{"key": "main_net", "op": "lt", "value": 0}],
+             "check": {"capability": "equity", "action": "flow",
+                       "params": dict(base, window="最近1个交易日")}},
             {"id": "risk", "question": f"{goal}：风险面（事件与流动性）是否足以推翻该方向",
-             "produces": "risk_view", "accept": {"rule": "risk_flags is list"},
-             "check": {"capability": "equity", "action": "risk", "params": {"goal": goal}}},
+             "produces": "risk_view",
+             "accept": {"key": "risk_high", "op": "eq", "value": 0},
+             "refute": [{"key": "risk_high", "op": "gte", "value": 1}],
+             "check": {"capability": "equity", "action": "risk",
+                       "params": dict(base, window="近90天")}},
         ]
 
 
 class IndustryTemplate(PlanTemplate):
-    """判行业：强弱排序 + 驱动 + 证伪条件；景气/资金/估值/政策各一张票。"""
+    """判行业：强弱排序 + 驱动 + 证伪条件；景气/资金/估值/政策各一张票。
+
+    与 stock 模板同一条纪律：每张票都带 `refute`，accept 的 key 与
+    `market_data.industry.*` 的指标同名（prosperity_delta / net_amount /
+    pe_pct / policy_hits / excess_return），所以 `causes()` 能直接转成裁决原因。
+    估值票的 accept 用"低分位（≤35）= 有安全边际"，高分位（≥65）是反证——
+    原来的 `pe_pct gte 0` 只等于"字段有值"，不构成判据。
+    """
 
     name = "industry"
     goal_hint = "判断某个行业未来一段时间的相对强弱与驱动"
+    require_refute = True
 
     def acceptance(self, **ctx: Any) -> List[Dict[str, Any]]:
         return [
@@ -286,24 +343,42 @@ class IndustryTemplate(PlanTemplate):
         ]
 
     def candidates(self, goal: str, **ctx: Any) -> List[Dict[str, Any]]:
+        base: Dict[str, Any] = {"goal": goal}
+        if ctx.get("industry"):
+            base["industry"] = str(ctx["industry"])
         return [
             {"id": "prosperity", "question": f"{goal}：景气度（量价与订单）是否走强",
-             "produces": "prosperity_view", "accept": {"key": "prosperity_delta", "op": "ne"},
-             "check": {"capability": "industry", "action": "prosperity", "params": {"goal": goal}}},
-            {"id": "flow", "question": f"{goal}：资金流（行业 ETF 净申购）是否转为流入",
-             "produces": "flow_view", "accept": {"key": "etf_net", "op": "ne"},
-             "check": {"capability": "industry", "action": "flow", "params": {"goal": goal}}},
+             "produces": "prosperity_view",
+             "accept": {"key": "prosperity_delta", "op": "gt", "value": 0},
+             "refute": [{"key": "prosperity_delta", "op": "lt", "value": 0}],
+             "check": {"capability": "industry", "action": "prosperity",
+                       "params": dict(base, window="近13个月（同比口径）")}},
+            {"id": "flow", "question": f"{goal}：资金流（行业净额与排名）是否转为流入",
+             "produces": "flow_view",
+             "accept": {"key": "net_amount", "op": "gt", "value": 0},
+             "refute": [{"key": "net_amount", "op": "lt", "value": 0}],
+             "check": {"capability": "industry", "action": "flow",
+                       "params": dict(base, window="最近1个交易日")}},
             {"id": "valuation", "question": f"{goal}：估值分位是否提供了安全边际",
-             "produces": "valuation_view", "accept": {"key": "pe_pct", "op": "gte", "value": 0},
-             "check": {"capability": "industry", "action": "valuation", "params": {"goal": goal}}},
+             "produces": "valuation_view",
+             "accept": {"key": "pe_pct", "op": "lte", "value": 35},
+             "refute": [{"key": "pe_pct", "op": "gte", "value": 65}],
+             "check": {"capability": "industry", "action": "valuation",
+                       "params": dict(base, window="近3年分位")}},
             {"id": "policy", "question": f"{goal}：政策与外部冲击是否改变行业逻辑",
-             "produces": "policy_view", "accept": {"rule": "policy_events is list"},
-             "check": {"capability": "industry", "action": "policy", "params": {"goal": goal}}},
+             "produces": "policy_view",
+             "accept": {"key": "policy_hits", "op": "gte", "value": 1},
+             "refute": [{"key": "policy_hits", "op": "eq", "value": 0}],
+             "check": {"capability": "industry", "action": "policy",
+                       "params": dict(base, window="近180天")}},
             {"id": "ranking", "question": f"{goal}：相对基准的强弱排序与超额是多少",
-             "produces": "ranking_view", "accept": {"key": "excess_return", "op": "ne"},
+             "produces": "ranking_view",
+             "accept": {"key": "excess_return", "op": "gt", "value": 0},
+             "refute": [{"key": "excess_return", "op": "lt", "value": 0}],
              "inputs": ["prosperity_view", "flow_view", "valuation_view", "policy_view"],
              "blocked_by": ["prosperity", "flow", "valuation", "policy"],
-             "check": {"capability": "industry", "action": "ranking", "params": {"goal": goal}}},
+             "check": {"capability": "industry", "action": "ranking",
+                       "params": dict(base, window="近20个交易日")}},
         ]
 
 
@@ -330,6 +405,93 @@ def templates() -> Dict[str, Any]:
     ]}
 
 
+# ---------------------------------------------------------------- 票据 → 原因
+REPRO_FALLBACK = {"source": "market_data", "window": "见票据"}
+
+
+def causes(ticket_doc: Dict[str, Any], *, asof: Optional[str] = None,
+           entry_prefix: str = "market_data.") -> Dict[str, Any]:
+    """票据 → 裁决原因（adjudicate 的 causes）。
+
+    映射是逐字段的、不做任何"聪明"的转换：
+
+    | 原因字段 | 来自票据 |
+    | --- | --- |
+    | `id` / `statement` | `id` / `question` |
+    | `expect` | `accept`（必须是 `{key, op, value}`；rule 型转不了就报错） |
+    | `refute` | `refute`（缺就报错，不猜） |
+    | `reproducibility` | `check.params.source|window` + `entry_prefix+check.action` + asof |
+    | `check` | 原样带过（下游按它派活） |
+
+    rule 型 accept 一律不猜：进 `note` 并让本次转换失败——宁可拒，也不编一个
+    metrics 键出来，否则裁决会把"没测"当成"测过了"。
+    """
+    errs: List[str] = []
+    doc = ticket_doc or {}
+    tks = doc.get("tickets") or []
+    if not tks:
+        return {"ok": False, "errors": ["ticket_doc 里没有 tickets（先调 tickets 或 build）"]}
+    spec_doc = doc.get("spec") or {}
+    statement = str(spec_doc.get("goal") or "").strip()
+    if not statement:
+        errs.append("ticket_doc 缺 spec.goal（claim.statement 取它）")
+
+    out: List[Dict[str, Any]] = []
+    thin: List[str] = []
+    for t in tks:
+        tid = str(t.get("id") or "")
+        chk = t.get("check") or {}
+        action = str(chk.get("action") or "")
+        params = chk.get("params") or {}
+        accept = t.get("accept")
+        note = ""
+        expect: List[Dict[str, Any]] = []
+        if isinstance(accept, dict) and accept.get("key"):
+            cond = {"key": accept["key"], "op": accept.get("op") or "gt",
+                    "value": accept.get("value")}
+            if cond["op"] not in OPS:
+                errs.append(f"{tid}: accept.op={cond['op']!r} 不在 {list(OPS)} 里")
+            expect = [cond]
+        elif isinstance(accept, dict):
+            note = f"accept 是 rule 型（{accept.get('rule')}），无法自动判"
+            errs.append(f"{tid}: accept 是 rule 型（{accept.get('rule')}）——"
+                        f"转不成 expect，请改成 key+阈值的取数判据")
+        else:
+            note = f"accept 是文本判据：{accept}"
+            errs.append(f"{tid}: accept 是文本判据——转不成 expect，请改成 key+阈值")
+
+        refute = [dict(x) for x in (t.get("refute") or []) if isinstance(x, dict)]
+        if not refute:
+            errs.append(f"{tid}: 缺 refute（不可证伪的原因不许进裁决）")
+        for cond in refute:
+            if cond.get("op") and cond["op"] not in OPS:
+                errs.append(f"{tid}: refute.op={cond['op']!r} 不在 {list(OPS)} 里")
+
+        entry = f"{entry_prefix}{action}" if action else ""
+        rep = {"source": str(params.get("source") or REPRO_FALLBACK["source"]),
+               "window": str(params.get("window") or REPRO_FALLBACK["window"]),
+               "entry": entry, "asof": asof}
+        if not all(rep.get(k) for k in ("source", "window", "entry")):
+            thin.append(tid)
+
+        c: Dict[str, Any] = {"id": tid, "statement": str(t.get("question") or ""),
+                             "expect": expect, "refute": refute,
+                             "weight": float(t.get("weight") or 1.0),
+                             "reproducibility": rep, "check": dict(chk)}
+        if note:
+            c["note"] = note
+        out.append(c)
+
+    if thin:
+        errs.append("reproducibility 三要素不全（source/window/entry）："
+                    + "、".join(sorted(set(thin))))
+    if errs:
+        return {"ok": False, "errors": errs}
+    return {"ok": True,
+            "claim": {"statement": statement, "asof": asof, "horizon": None},
+            "causes": out}
+
+
 def register(runtime: Any) -> None:
     runtime.add_handler("planner", "spec", lambda p, c: spec(
         p.get("goal"), p.get("acceptance"), p.get("out_of_scope"), p.get("deliverable")))
@@ -341,3 +503,6 @@ def register(runtime: Any) -> None:
         p.get("template") or "generic", p.get("goal") or "",
         **(p.get("ctx") or {})))
     runtime.add_handler("planner", "templates", lambda p, c: templates())
+    runtime.add_handler("planner", "causes", lambda p, c: causes(
+        p.get("tickets") or p.get("ticket_doc") or {}, asof=p.get("asof"),
+        entry_prefix=p.get("entry_prefix") or "market_data."))

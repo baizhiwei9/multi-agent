@@ -229,6 +229,27 @@ out = adj.verdict(plan["causes"], evidence_by_cause)
 生成物就是 coordinator 能跑的 spec：叶子票同波并行（`concurrency` = 无阻塞票数），
 终审依赖全部叶子，`audit` 判不过可 `reflow` 回终审一次。
 
+### 2.10 票据 → 原因 → 取数 → 裁决（最后一公里）
+
+2.8 与 2.9 各说一半：裁决层要 `{id, statement, expect, refute, reproducibility, check}`，
+拆解层产出 `{id, question, accept, refute, check}`。中间的转换**只做逐字段映射，不做解释**：
+
+| 原因字段 | 来自票据 |
+| --- | --- |
+| `id` / `statement` | `id` / `question` |
+| `expect` | `accept`（必须是 `{key, op, value}`；rule 型转不了就报错，不编 metrics） |
+| `refute` | `refute`（stock / industry 模板**必填**，缺票即拒收） |
+| `reproducibility` | `check.params.source|window` + `entry_prefix+check.action` + asof |
+| `check` | 原样带过 |
+
+取数由 `multi_agent/integrations/market_data.py` 承接（九个 `equity.*` / `industry.*` 动作），
+每条返回 `{metrics, missing, source, asof, window}`：**取不到只进 `missing`，不补 0/默认值**，
+外部依赖（DataHub / ak-data）惰性 import，缺仓时该票的 key 全进 missing → `UNJUDGEABLE`。
+`market_data.evidence(cause, fetched)` 再按这条原因自己要的 key 裁一刀——缺别的键不拖累它。
+
+端到端样例：`examples/industry_verdict/run.py`（`--fixture` 离线可复现，`--live` 走本地数据仓，
+缺数不算失败）。产物 `out/verdict.json`（四值 + 逐条判定 + 残差）与 `out/report.md`。
+
 ## 3. 有意不学的三件
 
 | LangGraph 能力 | 为什么不照搬 |

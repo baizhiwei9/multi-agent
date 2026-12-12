@@ -1,0 +1,629 @@
+"""取数层：把票据声明的 `capability/action` 接到真实数据源。
+
+为什么单独一层
+--------------
+planner 只声明"这张票要回答什么、谁来干"（`check.capability/action`），
+adjudicate 只认 `{"metrics": {...}, "missing": [...]}`。中间这一层负责把
+"谁来干"变成"拿到哪几个数"，并且**只做取数，不做判断、不做叙事**。
+
+三条硬口径
+----------
+1. **取不到就进 `missing`**：不补 0、不补默认值、不拿上一期冒充本期。
+   缺失是信息（→ UNJUDGEABLE），填一个数才是错误。
+2. **外部依赖惰性 import**：`data_hub` / `ak_data` 没装或不在 `sys.path` 时，
+   只把该票需要的 key 全丢进 `missing`，不抛异常打断编排。
+3. **每个返回都写清 `source` / `asof` / `window`**：报告要能回溯到接口与窗口；
+   日期一律 `YYYYMMDD`。
+
+动作与数据源（与 `planner` 票据一一对应）
+----------------------------------------
+| capability.action | 数据源 | 指标 |
+| --- | --- | --- |
+| `equity.fundamental` | `ak_data.factors.fundamental.build_fundamental_panel`（PIT 日频） | revenue_growth / roe / gross_profitability |
+| `equity.technical` | `data_hub` 日线 `stock_daily`（`api.query("micro.stock")` 同源） | ma40_above_ma160 / ret20 / vol_ratio |
+| `equity.flow` | `data_hub` `micro.moneyflow`（新表） | main_net / main_net_ratio |
+| `equity.risk` | `data_hub` `risk.events` | risk_high / risk_mid |
+| `industry.prosperity` | `ak_data.edb` PPI 分项 / PMI（代理口径） | prosperity_delta |
+| `industry.flow` | `ak_data.edb.get_dataset("CN.MARKET.INDUSTRY.FLOW")` | net_amount / net_ratio / rank |
+| `industry.valuation` | `data_hub` 申万估值 `sw_index_valuation` | pe_pct |
+| `industry.policy` | `data_hub` `policy.events` | policy_hits / policy_recent |
+| `industry.ranking` | 申万行业指数日线 + 中证全A `000985.CSI`（`CN.MARKET.INDEX.DAILY`） | excess_return |
+
+用法
+----
+```python
+from multi_agent.integrations import market_data
+market_data.register(runtime)                        # 挂 equity/industry 九个动作
+ev = market_data.equity_technical("600519.SH")        # {"metrics","missing","source","asof","window"}
+ev = market_data.evidence(cause, fetched)             # 按原因要的 key 裁一刀，喂给 adjudicate.judge
+```
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sqlite3
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+HUB_DB_ENV = ("DB_PATH", "DB_Path", "DATAHUB_DB_PATH")
+DEFAULT_DB = Path.home() / ".local" / "share" / "datahub" / "datahub.db"
+
+#: 各动作负责的指标（取数失败时按这张表把 key 全丢进 missing）
+KEYS = {
+    "equity.fundamental": ["revenue_growth", "roe", "gross_profitability"],
+    "equity.technical": ["ma40_above_ma160", "ret20", "vol_ratio"],
+    "equity.flow": ["main_net", "main_net_ratio"],
+    "equity.risk": ["risk_high", "risk_mid"],
+    "industry.prosperity": ["prosperity_delta"],
+    "industry.flow": ["net_amount", "net_ratio", "rank"],
+    "industry.valuation": ["pe_pct"],
+    "industry.policy": ["policy_hits", "policy_recent"],
+    "industry.ranking": ["excess_return"],
+}
+
+#: 行业名 → 景气代理序列（PPI 分项, PMI）。**都是代理口径，不是该行业专项指标**
+PROSPERITY_PROXY: Dict[str, Tuple[str, str]] = {
+    "煤炭": ("CN.PPI.IND.COAL.YOY", "CN.PMI.MFG"),
+    "钢铁": ("CN.PPI.IND.FERROUS.YOY", "CN.PMI.MFG"),
+    "有色": ("CN.PPI.IND.NONFERROUS.YOY", "CN.PMI.MFG"),
+    "化工": ("CN.PPI.IND.CHEM.YOY", "CN.PMI.MFG"),
+    "石油": ("CN.PPI.IND.OILGAS.YOY", "CN.PMI.MFG"),
+    "建材": ("CN.PPI.IND.NONMETAL.YOY", "CN.PMI.MFG"),
+}
+PROSPERITY_DEFAULT = ("CN.PPI.PROC.YOY", "CN.PMI.NEW.ORDER")
+
+
+# ---------------------------------------------------------------- 基建
+def _env(name: str) -> Optional[str]:
+    """读环境变量；空串按没设处理（否则会把 '' 当路径）。"""
+    v = os.environ.get(name)
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+def _hub_api():
+    """进程内加载 DataHub 的 `api.py`（复用 datahub_gateway 的路径解析）；没有就 None。"""
+    try:
+        from .datahub_gateway import load_api
+        return load_api()
+    except Exception:                     # noqa: BLE001 - 缺仓/缺文件都不该打断裁决
+        return None
+
+
+def _db_file() -> Path:
+    for k in HUB_DB_ENV:
+        v = _env(k)
+        if v:
+            return Path(os.path.expanduser(v))
+    api = _hub_api()
+    if api is not None:
+        try:
+            return Path(api.db_path())
+        except Exception:                 # noqa: BLE001
+            pass
+    return DEFAULT_DB
+
+
+def _hub_rows(data_type: str, key: str) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """从统一库 `hub_points` 按 `data_type × series_key 前缀` 取历史（只读）。
+
+    返回 `[(series_key, YYYYMMDD, payload), …]` 按日期升序；库/表/标的缺失一律
+    返回空列表（调用方据此进 missing，不猜）。
+    """
+    db = _db_file()
+    if not db.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        raw = con.execute(
+            "select series_key, obs_date, payload from hub_points "
+            "where data_type=? and series_key like ? order by obs_date",
+            (data_type, f"{key}%")).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    out: List[Tuple[str, str, Dict[str, Any]]] = []
+    for k, d, p in raw:
+        try:
+            payload = json.loads(p or "{}")
+        except (TypeError, ValueError):
+            continue
+        out.append((str(k), _day(d), payload))
+    return out
+
+
+def _day(value: Any) -> str:
+    s = str(value or "").strip().replace("-", "").replace("/", "")
+    return s[:8] if re.match(r"^\d{8}$", s[:8]) else ""
+
+
+def _num(value: Any) -> Optional[float]:
+    """转 float；None / NaN / 非数一律 None（→ missing，不当 0）。"""
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) or math.isinf(f) else f
+
+
+def _ok(metrics: Dict[str, Any], missing: Sequence[str], *, source: str,
+        asof: Optional[str], window: str, note: str = "") -> Dict[str, Any]:
+    got = {k: v for k, v in metrics.items() if v is not None}
+    out: Dict[str, Any] = {"metrics": got,
+                           "missing": sorted({m for m in missing if m not in got}),
+                           "source": source, "asof": asof, "window": window}
+    if note:
+        out["note"] = note
+    return out
+
+
+def _envelope(action: str, *, source: str, window: str, note: str = "") -> Dict[str, Any]:
+    """一条也没取到时的统一返回：该票的 key 全进 missing。"""
+    return _ok({}, KEYS[action], source=source, asof=None, window=window, note=note)
+
+
+def _unique_key(rows: Sequence[Tuple[str, str, Dict[str, Any]]], code: str) -> str:
+    """把 `600519` / `600519.SH` 归一：精确命中优先，其次唯一前缀命中。"""
+    keys = {r[0] for r in rows}
+    if code in keys:
+        return code
+    cand = sorted(k for k in keys if k.startswith(code))
+    return cand[0] if len(cand) == 1 else ""
+
+
+def _tail(rows: List[Tuple[str, str, Dict[str, Any]]], n: int):
+    return rows[-n:] if n else rows
+
+
+# ---------------------------------------------------------------- equity
+def equity_fundamental(code: str, *, window: str = "近8个季度（PIT 日频）",
+                       asof: Optional[str] = None, **_: Any) -> Dict[str, Any]:
+    """财务 PIT 日频面板：取最后一行，给 revenue_growth / roe / gross_profitability。"""
+    try:
+        import pandas as pd                                    # noqa: F401 - 面板依赖
+        from ak_data.factors import fundamental as F
+    except Exception:                                          # noqa: BLE001
+        return _envelope("equity.fundamental",
+                         source="ak_data.factors.fundamental（未安装/未在 sys.path）",
+                         window=window, note="惰性 import 失败，未取数")
+    if not code:
+        return _envelope("equity.fundamental", source="ak_data.factors.fundamental",
+                         window=window, note="票据没给 code")
+    try:
+        end = _day(asof)
+        if end:
+            end_ts = pd.Timestamp(year=int(end[:4]), month=int(end[4:6]), day=int(end[6:]))
+        else:
+            end_ts = pd.Timestamp.today().normalize()
+        idx = pd.bdate_range(end=end_ts, periods=8)
+        panel = F.build_fundamental_panel([code], idx)
+    except Exception as e:                                     # noqa: BLE001
+        return _envelope("equity.fundamental",
+                         source="ak_data.factors.fundamental.build_fundamental_panel",
+                         window=window, note=f"{type(e).__name__}: {e}")
+
+    metrics: Dict[str, Any] = {}
+    for col, key in (("fund:revenue_growth", "revenue_growth"), ("fund:roe", "roe"),
+                     ("fund:gross_profitability", "gross_profitability")):
+        df = (panel or {}).get(col)
+        val = None
+        if df is not None and len(df) and code in df.columns:
+            series = df[code].dropna()
+            val = _num(series.iloc[-1]) if len(series) else None
+        metrics[key] = val
+    last = None
+    for col in ("fund:revenue_growth", "fund:roe"):
+        df = (panel or {}).get(col)
+        if df is not None and len(df):
+            last = _day(df.index[-1])
+            if last:
+                break
+    return _ok(metrics, [k for k, v in metrics.items() if v is None],
+               source="ak_data.factors.fundamental.build_fundamental_panel（TuShare PIT）",
+               asof=last, window=window)
+
+
+def equity_technical(code: str, *, window: str = "60个交易日", **_: Any) -> Dict[str, Any]:
+    """日线 → 均线关系 / 20 日动量 / 量能比；bar 数不够就缺那个指标，不外推。"""
+    rows = _hub_rows("stock_daily", code) if code else []
+    if not rows:
+        return _envelope("equity.technical",
+                         source="data_hub hub_points:stock_daily（本地库无该标的）",
+                         window=window, note="日线取不到（表/标的缺失）")
+    key = _unique_key(rows, code)
+    rows = [r for r in rows if r[0] == key]
+    rows = _tail(rows, 240)
+    closes = [_num(p.get("close")) for _, _, p in rows]
+    vols = [_num(p.get("vol")) for _, _, p in rows]
+    dates = [d for _, d, _ in rows]
+    n = len(rows)
+
+    metrics: Dict[str, Any] = {}
+    ma40 = sum(closes[-40:]) / 40 if n >= 40 and all(c is not None for c in closes[-40:]) else None
+    ma160 = (sum(closes[-160:]) / 160
+             if n >= 160 and all(c is not None for c in closes[-160:]) else None)
+    metrics["ma40_above_ma160"] = (ma40 > ma160) if (ma40 is not None and ma160 is not None) else None
+    metrics["ret20"] = (round((closes[-1] / closes[-21] - 1) * 100, 2)
+                        if n >= 21 and closes[-1] and closes[-21] else None)
+    v5 = [v for v in vols[-5:] if v is not None]
+    v20 = [v for v in vols[-20:] if v is not None]
+    if len(v5) == 5 and len(v20) >= 15 and sum(v20) > 0:
+        metrics["vol_ratio"] = round(sum(v5) / 5 / (sum(v20) / len(v20)), 3)
+    else:
+        metrics["vol_ratio"] = None
+
+    missing = [k for k, v in metrics.items() if v is None]
+    note = ""
+    if "ma40_above_ma160" in missing:
+        note = f"只有 {n} 根日线，算不出 MA40/MA160（需要 160 根）"
+    return _ok(metrics, missing,
+               source=f"data_hub hub_points:stock_daily（{key or code}，api.query('micro.stock') 同源）",
+               asof=dates[-1] if dates else None,
+               window=f"{dates[0]}~{dates[-1]}（{n}根，取最近60/240根）", note=note)
+
+
+def equity_flow(code: str, *, trade_date: Optional[str] = None,
+                window: str = "最近1个交易日", **_: Any) -> Dict[str, Any]:
+    """个股资金流（新表 `micro.moneyflow`）；表不在就缺，不拿涨跌幅反推。"""
+    rows = _hub_rows("micro.moneyflow", code) if code else []
+    if not rows:
+        rows = _hub_rows("stock_moneyflow", code) if code else []
+    if not rows:
+        return _envelope("equity.flow",
+                         source="data_hub.api.query('micro.moneyflow')（库内无该表）",
+                         window=window, note="moneyflow 表未落库，main_net 取不到")
+    day = _day(trade_date)
+    picked = [r for r in rows if not day or r[1] <= day]
+    if not picked:
+        return _envelope("equity.flow", source="data_hub.api.query('micro.moneyflow')",
+                         window=window, note=f"截至 {day} 无记录")
+    key, asof, payload = picked[-1]
+    net = _num(payload.get("net_mf_amount"))
+    ratio = _num(payload.get("net_mf_ratio"))
+    metrics = {"main_net": None if net is None else round(net / 1e4, 2),   # 万元 → 亿元
+               "main_net_ratio": ratio}
+    return _ok(metrics, [k for k, v in metrics.items() if v is None],
+               source=f"data_hub hub_points:micro.moneyflow（{key}）",
+               asof=asof, window=f"{asof}（单日）",
+               note="net_mf_amount 单位万元，已折算亿元" if net is not None else "")
+
+
+def equity_risk(code: str, *, since: Optional[str] = None,
+                window: str = "近90天", **_: Any) -> Dict[str, Any]:
+    """风险事件计数（`risk.events`）；表不在就缺——"没有事件"与"没有表"必须分开。"""
+    rows = _hub_rows("risk.events", code) if code else []
+    if not rows:
+        rows = _hub_rows("risk_events", code) if code else []
+    if not rows:
+        return _envelope("equity.risk",
+                         source="data_hub.api.query('risk.events')（库内无该表）",
+                         window=window, note="risk 事件表未落库，不能据此说'无风险'")
+    start = _day(since)
+    picked = [r for r in rows if not start or r[1] >= start]
+    high = sum(1 for _, _, p in picked if str(p.get("level") or "").lower() in ("high", "高"))
+    mid = sum(1 for _, _, p in picked if str(p.get("level") or "").lower() in ("mid", "中"))
+    metrics = {"risk_high": high, "risk_mid": mid}          # 表在、窗口内没事件 → 真的是 0
+    span = f"{start or (picked[0][1] if picked else '')}~{picked[-1][1] if picked else ''}"
+    return _ok(metrics, [], source="data_hub hub_points:risk.events",
+               asof=picked[-1][1] if picked else None,
+               window=f"{span}（{len(picked)}条事件）")
+
+
+# ---------------------------------------------------------------- industry
+def _sw_code(industry: str) -> Optional[str]:
+    """行业名 → 申万代码（从本地 `sw_index_valuation` 的 sw_name 反查）。"""
+    if not industry:
+        return None
+    rows = _hub_rows("sw_index_valuation", "")
+    mapping: Dict[str, str] = {}
+    for key, _, payload in rows:
+        name = str(payload.get("sw_name") or "").strip()
+        if key and name:
+            mapping.setdefault(name, key)
+    if industry in mapping:
+        return mapping[industry]
+    cand = sorted({code for name, code in mapping.items() if industry in name or name in industry})
+    return cand[0] if len(cand) == 1 else None
+
+
+def industry_prosperity(industry: str, *, window: str = "近13个月（同比口径）",
+                        **_kw: Any) -> Dict[str, Any]:
+    """景气代理：PPI 分项同比 + PMI 的边际变化（**代理口径，不是行业专项**）。"""
+    try:
+        from ak_data import edb
+    except Exception:                                          # noqa: BLE001
+        return _envelope("industry.prosperity",
+                         source="ak_data.edb（未安装/未在 sys.path）",
+                         window=window, note="惰性 import 失败，未取数")
+    ppi_sid, pmi_sid = PROSPERITY_DEFAULT
+    for name, (p, m) in PROSPERITY_PROXY.items():
+        if name in (industry or ""):
+            ppi_sid, pmi_sid = p, m
+            break
+    try:
+        res = edb.get_series_result(ppi_sid)
+        df = res.get("data")
+    except Exception as e:                                     # noqa: BLE001
+        return _envelope("industry.prosperity", source=f"ak_data.edb {ppi_sid}",
+                         window=window, note=f"{type(e).__name__}: {e}")
+    if df is None or not len(df):
+        return _envelope("industry.prosperity", source=f"ak_data.edb {ppi_sid}",
+                         window=window, note=f"{ppi_sid} 无有效行")
+    vals = [_num(v) for v in df["value"].tolist()]
+    vals = [v for v in vals if v is not None]
+    if len(vals) < 13:
+        return _envelope("industry.prosperity", source=f"ak_data.edb {ppi_sid}",
+                         window=window, note=f"只有 {len(vals)} 期，同比变化需 ≥13 期")
+    delta = round(vals[-1] - vals[-13], 2)
+    metrics: Dict[str, Any] = {"prosperity_delta": delta,
+                               "ppi_yoy": round(vals[-1], 2),
+                               "ppi_yoy_prev_year": round(vals[-13], 2)}
+    try:
+        pmi = edb.get_series_result(pmi_sid).get("data")
+        if pmi is not None and len(pmi):
+            series = [_num(v) for v in pmi["value"].tolist()]
+            series = [v for v in series if v is not None]
+            if series:
+                metrics["pmi"] = round(series[-1], 2)
+    except Exception:                                          # noqa: BLE001 - PMI 是加分项
+        pass
+    last = _day(df["date"].iloc[-1]) if "date" in df.columns else _day(res.get("latest_date"))
+    return _ok(metrics, [k for k, v in metrics.items() if v is None],
+               source=f"ak_data.edb {ppi_sid}+{pmi_sid}（代理口径，非行业专项）",
+               asof=last, window=f"{_day(df['date'].iloc[-13])}~{last}（同比边际）"
+               if "date" in df.columns else window,
+               note="prosperity_delta = 最新 PPI 同比 − 去年同期 PPI 同比（pp）")
+
+
+def _industry_flow_frame(trade_date: str):
+    """取行业资金流单日横截面（ak_data.edb 数据集）；失败抛异常由调用方兜。"""
+    from ak_data import edb
+    res = edb.get_dataset_result("CN.MARKET.INDUSTRY.FLOW", trade_date=trade_date)
+    if not res.get("ok"):
+        raise RuntimeError(str(res.get("error") or "CN.MARKET.INDUSTRY.FLOW 取数失败"))
+    return res.get("data"), str(res.get("source") or "ak_data.edb")
+
+
+def industry_flow(industry: str, *, trade_date: Optional[str] = None,
+                  window: str = "最近1个交易日", **_: Any) -> Dict[str, Any]:
+    """行业资金流单日横截面 → net_amount / net_ratio / rank（同花顺/东财口径）。"""
+    try:
+        from ak_data import edb                                       # noqa: F401
+    except Exception:                                                 # noqa: BLE001
+        return _envelope("industry.flow",
+                         source="ak_data.edb.get_dataset('CN.MARKET.INDUSTRY.FLOW')"
+                                "（未安装/未在 sys.path）",
+                         window=window, note="惰性 import 失败，未取数")
+    day = _day(trade_date)
+    if not day:
+        return _envelope("industry.flow",
+                         source="ak_data.edb CN.MARKET.INDUSTRY.FLOW",
+                         window=window, note="票据没给 trade_date")
+    last_err, hard_errs = "", 0
+    for back in range(0, 11):                     # 非交易日/当日未更新时往前找，最多 10 天
+        try:
+            d = (date(int(day[:4]), int(day[4:6]), int(day[6:])) - timedelta(days=back))
+        except ValueError:
+            break
+        td = d.strftime("%Y%m%d")
+        try:
+            df, src = _industry_flow_frame(td)
+        except Exception as e:                                        # noqa: BLE001
+            last_err = f"{type(e).__name__}: {e}"
+            hard_errs += 1
+            if hard_errs >= 2:                    # 同一个异常重复出现，往前找也没新东西
+                break
+            continue
+        if df is None or not len(df):
+            last_err = f"{td} 返回空表"
+            continue
+        names = [str(x) for x in df["industry"].tolist()]
+        hit = [x for x in names if x == industry]
+        if not hit:
+            hit = [x for x in names if industry and (industry in x or x in industry)]
+        if not hit:
+            last_err = f"{td} 的 {len(names)} 个行业里没有「{industry}」"
+            continue
+        row = df[df["industry"] == hit[0]].iloc[0].to_dict()
+        net = _num(row.get("net_amount"))
+        metrics = {"net_amount": None if net is None else round(net / 1e8, 2),   # 元 → 亿元
+                   "net_ratio": _num(row.get("net_ratio")),
+                   "rank": _num(row.get("rank"))}
+        n_ind = len(df)
+        return _ok(metrics, ["net_ratio"] if metrics["net_ratio"] is None else [],
+                   source=f"ak_data.edb CN.MARKET.INDUSTRY.FLOW（{src}）",
+                   asof=td, window=f"{td}（单日横截面，{n_ind} 个行业）",
+                   note=("net_amount 单位元，已折算亿元；net_ratio 该源为空，"
+                         "不用它当判据" if metrics["net_ratio"] is None else ""))
+    return _envelope("industry.flow",
+                     source="ak_data.edb CN.MARKET.INDUSTRY.FLOW",
+                     window=window, note=f"近 11 天内没取到该行业：{last_err}")
+
+
+def industry_valuation(industry: str, *, window: str = "近3年分位",
+                       **_: Any) -> Dict[str, Any]:
+    """申万行业 PE 的历史分位（本地 `sw_index_valuation`，tushare sw_daily 口径）。"""
+    code = _sw_code(industry)
+    if not code:
+        return _envelope("industry.valuation",
+                         source="data_hub hub_points:sw_index_valuation（本地库）",
+                         window=window, note=f"行业「{industry}」没映射到申万代码")
+    rows = _hub_rows("sw_index_valuation", code)
+    pes = [(d, _num(p.get("pe"))) for _, d, p in rows]
+    pes = [(d, v) for d, v in pes if v is not None and d]
+    if len(pes) < 60:
+        return _envelope("industry.valuation",
+                         source=f"data_hub hub_points:sw_index_valuation（{code}）",
+                         window=window, note=f"只有 {len(pes)} 个 PE 点，分位不可靠（需 ≥60）")
+    latest_day, latest = pes[-1]
+    pct = 100.0 * sum(1 for _, v in pes if v <= latest) / len(pes)
+    metrics = {"pe_pct": round(pct, 1), "pe": round(latest, 2)}
+    return _ok(metrics, [],
+               source=f"data_hub hub_points:sw_index_valuation（{code}，tushare sw_daily）",
+               asof=latest_day,
+               window=f"{pes[0][0]}~{latest_day}（{len(pes)}个交易日，PE 分位）")
+
+
+def industry_policy(industry: str, *, since: Optional[str] = None,
+                    window: str = "近180天", **_: Any) -> Dict[str, Any]:
+    """政策事件计数（`policy.events`）；表不在就缺，不能把"没表"说成"没政策"。"""
+    rows = _hub_rows("policy.events", industry) if industry else []
+    if not rows:
+        rows = _hub_rows("policy_events", industry) if industry else []
+    if not rows:
+        return _envelope("industry.policy",
+                         source="data_hub.api.query('policy.events')（库内无该表）",
+                         window=window, note="policy 事件表未落库，policy_hits 取不到")
+    start = _day(since)
+    picked = [r for r in rows if not start or r[1] >= start]
+    metrics = {"policy_hits": len(picked),
+               "policy_recent": picked[-1][1] if picked else None}
+    return _ok(metrics, [k for k, v in metrics.items() if v is None],
+               source="data_hub hub_points:policy.events",
+               asof=picked[-1][1] if picked else None,
+               window=f"{start or (picked[0][1] if picked else '')}~"
+                      f"{picked[-1][1] if picked else ''}（{len(picked)}条）")
+
+
+def _bench_close(asof: Optional[str], days: int = 400) -> Tuple[Dict[str, float], str]:
+    """中证全A（000985.CSI）收盘序列：`CN.MARKET.INDEX.DAILY`（多标的区间）。"""
+    end = _day(asof) or date.today().strftime("%Y%m%d")
+    start = (date(int(end[:4]), int(end[4:6]), int(end[6:])) - timedelta(days=days)
+             ).strftime("%Y%m%d")
+    from ak_data import edb
+    res = edb.get_dataset_result("CN.MARKET.INDEX.DAILY", codes="000985.CSI",
+                                 start_date=start, end_date=end)
+    if not res.get("ok"):
+        raise RuntimeError(str(res.get("error") or "CN.MARKET.INDEX.DAILY 取数失败"))
+    df = res.get("data")
+    if df is None or not len(df):
+        raise RuntimeError("000985.CSI 返回空表")
+    out: Dict[str, float] = {}
+    for _, r in df.iterrows():
+        d = _day(r.get("trade_date"))
+        c = _num(r.get("close"))
+        if d and c is not None:
+            out[d] = c
+    return out, str(res.get("source") or "ak_data.edb")
+
+
+def industry_ranking(industry: str, *, asof: Optional[str] = None, window: str = "近20个交易日",
+                     **_: Any) -> Dict[str, Any]:
+    """行业指数 vs 中证全A（000985）的区间超额；两条序列对齐到共同末日才算。"""
+    n = 20
+    m = re.search(r"(\d+)\s*个?交易日", window or "")
+    if m:
+        n = max(1, int(m.group(1)))
+    code = _sw_code(industry)
+    if not code:
+        return _envelope("industry.ranking",
+                         source="data_hub sw_index_daily + ak_data 000985.CSI",
+                         window=window, note=f"行业「{industry}」没映射到申万代码")
+    rows = _hub_rows("sw_index_daily", code)
+    ind = {d: _num(p.get("close")) for _, d, p in rows}
+    ind = {d: c for d, c in ind.items() if c is not None and d}
+    if len(ind) < n + 1:
+        return _envelope("industry.ranking",
+                         source=f"data_hub hub_points:sw_index_daily（{code}）",
+                         window=window,
+                         note=f"申万行业指数只有 {len(ind)} 根日线，算不出 {n} 日超额")
+    try:
+        bench, bsrc = _bench_close(asof)
+    except Exception as e:                                     # noqa: BLE001
+        return _envelope("industry.ranking",
+                         source="ak_data.edb CN.MARKET.INDEX.DAILY（000985.CSI）",
+                         window=window, note=f"{type(e).__name__}: {e}")
+    common = sorted(set(ind) & set(bench))
+    if len(common) < n + 1:
+        return _envelope("industry.ranking",
+                         source="data_hub sw_index_daily + ak_data 000985.CSI",
+                         window=window,
+                         note=f"行业与基准只有 {len(common)} 个共同交易日，不足 {n + 1}")
+    win = common[-(n + 1):]
+    ind_ret = (ind[win[-1]] / ind[win[0]] - 1) * 100
+    bench_ret = (bench[win[-1]] / bench[win[0]] - 1) * 100
+    metrics = {"excess_return": round(ind_ret - bench_ret, 2),
+               "industry_return": round(ind_ret, 2),
+               "bench_return": round(bench_ret, 2)}
+    return _ok(metrics, [],
+               source=f"data_hub hub_points:sw_index_daily（{code}）+ "
+                      f"ak_data.edb CN.MARKET.INDEX.DAILY（000985.CSI，{bsrc}）",
+               asof=win[-1],
+               window=f"{win[0]}~{win[-1]}（{n}个交易日，对齐到共同末日 {win[-1]}）",
+               note="行业末日若早于基准末日，超额按共同末日算，不外推")
+
+
+# ---------------------------------------------------------------- 派活与注册
+HANDLERS = {
+    ("equity", "fundamental"): equity_fundamental,
+    ("equity", "technical"): equity_technical,
+    ("equity", "flow"): equity_flow,
+    ("equity", "risk"): equity_risk,
+    ("industry", "prosperity"): industry_prosperity,
+    ("industry", "flow"): industry_flow,
+    ("industry", "valuation"): industry_valuation,
+    ("industry", "policy"): industry_policy,
+    ("industry", "ranking"): industry_ranking,
+}
+
+
+def _dispatch(cap: str, action: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    fn = HANDLERS[(cap, action)]
+    p = dict(params or {})
+    p.pop("goal", None)                        # goal 是叙述，不是取数参数
+    if cap == "equity":
+        p.setdefault("code", p.pop("ts_code", ""))
+    else:
+        p.setdefault("industry", p.pop("name", ""))
+    return fn(**p)
+
+
+def run_action(cap: str, action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """按 `capability.action` 派活；取数抛异常也不打断编排——该票的 key 全进 missing。"""
+    name = f"{cap}.{action}"
+    if (cap, action) not in HANDLERS:
+        return {"metrics": {}, "missing": [], "source": name,
+                "asof": None, "window": "", "note": "没有这个动作的取数实现"}
+    try:
+        return _dispatch(cap, action, params or {})
+    except Exception as e:                                     # noqa: BLE001
+        return {"metrics": {}, "missing": list(KEYS.get(name, [])), "source": name,
+                "asof": None, "window": "", "note": f"{type(e).__name__}: {e}"}
+
+
+def evidence(cause: Dict[str, Any], fetched: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """按一条原因**自己要的 key** 裁取数结果，再喂 `adjudicate.judge`。
+
+    为什么必须裁：`judge` 见 `missing` 非空就判 UNJUDGEABLE，所以一条原因只该
+    关心自己 expect/refute 用到的键——别的键缺了不该拖累它。
+    """
+    keys = [c.get("key") for c in (cause.get("expect") or []) + (cause.get("refute") or [])
+            if isinstance(c, dict) and c.get("key")]
+    fetched = fetched or {}
+    have = fetched.get("metrics") or {}
+    metrics = {k: have[k] for k in keys if k in have and have[k] is not None}
+    missing = [k for k in keys if k not in metrics]
+    for m in fetched.get("missing") or []:
+        if m in keys and m not in missing:
+            missing.append(m)
+    ev: Dict[str, Any] = {"metrics": metrics, "missing": sorted(set(missing))}
+    for k in ("source", "asof", "window", "note"):
+        if fetched.get(k):
+            ev[k] = fetched[k]
+    return ev
+
+
+def register(runtime: Any) -> None:
+    """把九个动作挂到 `equity` / `industry` 两个能力上（handler 签名 `(p, c)`）。"""
+    for (cap, action) in HANDLERS:
+        runtime.add_handler(cap, action,
+                            lambda p, c, cp=cap, ac=action: run_action(cp, ac, p or {}))
