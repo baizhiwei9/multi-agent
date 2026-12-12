@@ -91,3 +91,11 @@ def test_no_reasoning_config_sends_nothing(monkeypatch):
     call("hi")
     for k in ("reasoning_effort", "reasoning", "thinking"):
         assert k not in seen["payload"]                # 不配就不发，旧行为不变
+
+def test_chat_with_tools_type_hints_resolve():
+    """#131 回归：llm.py 的 List 注解必须能被 typing.get_type_hints 解析。"""
+    import typing
+
+    hints = typing.get_type_hints(L._chat_with_tools)
+    assert "tools" in hints
+    assert typing.get_origin(hints["tools"]) is list
