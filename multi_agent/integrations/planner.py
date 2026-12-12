@@ -318,6 +318,15 @@ class StockTemplate(PlanTemplate):
              "refute": [{"key": "risk_high", "op": "gte", "value": 1}],
              "check": {"capability": "equity", "action": "risk",
                        "params": dict(base, window="近90天")}},
+            # 动量单独一票：技术面的 ret20 只回答"涨没涨"，这一票回答
+            # "是不是已经涨到透支、开始回撤"（科创50 式：涨太快 → 最近跌很多）。
+            {"id": "momentum", "question": f"{goal}：动量温度是否健康（涨得稳，还是已过热将回撤）",
+             "produces": "momentum_view",
+             "accept": {"key": "mom_ret20", "op": "gt", "value": 0},
+             "refute": [{"key": "mom_overheat", "op": "gte", "value": 1},
+                        {"key": "mom_drawdown", "op": "lt", "value": -8}],
+             "check": {"capability": "equity", "action": "momentum",
+                       "params": dict(base, window="60个交易日（含20日分位）")}},
         ]
 
 
@@ -371,6 +380,15 @@ class IndustryTemplate(PlanTemplate):
              "refute": [{"key": "policy_hits", "op": "eq", "value": 0}],
              "check": {"capability": "industry", "action": "policy",
                        "params": dict(base, window="近180天")}},
+            # 与 stock 同一条纪律：动量单独一票。超额为正只说明"跑赢基准"，
+            # 不说明"还能追"——涨最快且已回落（mom_overheat=1）必须作反证。
+            {"id": "momentum", "question": f"{goal}：动量温度是否健康（持续走强，还是涨太多要回撤）",
+             "produces": "momentum_view",
+             "accept": {"key": "mom_ret20", "op": "gt", "value": 0},
+             "refute": [{"key": "mom_overheat", "op": "gte", "value": 1},
+                        {"key": "mom_drawdown", "op": "lt", "value": -8}],
+             "check": {"capability": "industry", "action": "momentum",
+                       "params": dict(base, window="60个交易日（含20日分位）")}},
             {"id": "ranking", "question": f"{goal}：相对基准的强弱排序与超额是多少",
              "produces": "ranking_view",
              "accept": {"key": "excess_return", "op": "gt", "value": 0},

@@ -41,7 +41,8 @@ def industry_causes(industry_built):
 # ---------------------------------------------------------------- 1. 票据 → 原因
 def test_causes_maps_expect_refute_and_reproducibility(industry_causes):
     causes = {c["id"]: c for c in industry_causes["causes"]}
-    assert sorted(causes) == ["flow", "policy", "prosperity", "ranking", "valuation"]
+    assert sorted(causes) == ["flow", "momentum", "policy", "prosperity",
+                              "ranking", "valuation"]
     c = causes["ranking"]
     # expect 来自 accept（key 型直传），refute 来自票据，不做任何"聪明"转换
     assert c["expect"] == [{"key": "excess_return", "op": "gt", "value": 0}]
@@ -58,7 +59,7 @@ def test_causes_are_accepted_by_adjudicate_plan(industry_causes):
     """causes() 的产物必须直接能进裁决：plan() 的不可证伪/不可复现检查全过。"""
     out = adj.plan(industry_causes["claim"], industry_causes["causes"], asof="2026-12-11")
     assert out["ok"], out
-    assert len(out["causes"]) == 5
+    assert len(out["causes"]) == 6          # 五票 + momentum 动量票
 
 
 def test_industry_ticket_without_refute_is_rejected(industry_built):

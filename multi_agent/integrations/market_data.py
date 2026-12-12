@@ -63,6 +63,8 @@ KEYS = {
     "industry.valuation": ["pe_pct"],
     "industry.policy": ["policy_hits", "policy_recent"],
     "industry.ranking": ["excess_return"],
+    "equity.momentum": ["mom_ret20", "mom_ret5", "mom_drawdown", "mom_overheat"],
+    "industry.momentum": ["mom_ret20", "mom_ret5", "mom_drawdown", "mom_overheat"],
 }
 
 #: 行业名 → 景气代理序列（PPI 分项, PMI）。**都是代理口径，不是该行业专项指标**
@@ -271,6 +273,93 @@ def equity_technical(code: str, *, window: str = "60个交易日", **_: Any) -> 
                source=f"data_hub hub_points:stock_daily（{key or code}，api.query('micro.stock') 同源）",
                asof=dates[-1] if dates else None,
                window=f"{dates[0]}~{dates[-1]}（{n}根，取最近60/240根）", note=note)
+
+
+def _momentum_metrics(closes: Sequence[Optional[float]]) -> Dict[str, Any]:
+    """动量温度四件套：20日/5日动量、距区间高点回撤、是否"涨太快已回落"。
+
+    `mom_overheat` 只在两个前提都算得出时才给 0/1：20 日动量处于自身历史
+    前 15%（`mom_ret20_pct > 0.85`）**且** 已从高点回落超 6%。缺任一项就给
+    None（进 missing → 该票 UNJUDGEABLE），不默认判"不过热"。
+    """
+    cl = [c for c in closes if c is not None]
+    n = len(cl)
+    m: Dict[str, Any] = {"mom_ret20": None, "mom_ret5": None,
+                         "mom_drawdown": None, "mom_overheat": None}
+    if n >= 21 and cl[-21]:
+        m["mom_ret20"] = round((cl[-1] / cl[-21] - 1) * 100, 2)
+    if n >= 6 and cl[-6]:
+        m["mom_ret5"] = round((cl[-1] / cl[-6] - 1) * 100, 2)
+    if n >= 2:
+        m["mom_drawdown"] = round((cl[-1] / max(cl[-60:]) - 1) * 100, 2)
+    if n >= 60:
+        hist = []
+        for i in range(21, n + 1):
+            base = cl[i - 21]
+            if base:
+                hist.append(cl[i - 1] / base - 1)
+        if hist:
+            cur = hist[-1]
+            tail = hist[-250:]
+            pct = round(sum(1 for x in tail if x <= cur) / len(tail), 3)
+            m["mom_ret20_pct"] = pct
+            if m["mom_drawdown"] is not None:
+                m["mom_overheat"] = 1 if (pct > 0.85 and m["mom_drawdown"] < -6) else 0
+    elif m["mom_ret20"] is not None and m["mom_drawdown"] is not None:
+        # 历史不足 60 根（如申万行业日线只有 40 根）算不出分位：降级为绝对阈值
+        # （20 日涨幅 > 15% 且已回落 > 6%）。不给 None，否则该票长期 UNJUDGEABLE；
+        # 口径在 note 里声明，可与分位口径区分。
+        m["mom_ret20_pct"] = None
+        m["mom_overheat"] = 1 if (m["mom_ret20"] > 15 and m["mom_drawdown"] < -6) else 0
+    return m
+
+
+def equity_momentum(code: str, *, window: str = "60个交易日（含20日分位）",
+                    **_: Any) -> Dict[str, Any]:
+    """个股动量温度：涨得多不多、是不是已经从高点回落（科创50 式透支）。"""
+    rows = _hub_rows("stock_daily", code) if code else []
+    if not rows:
+        return _envelope("equity.momentum",
+                         source="data_hub hub_points:stock_daily（本地库无该标的）",
+                         window=window, note="日线取不到（表/标的缺失）")
+    key = _unique_key(rows, code)
+    rows = [r for r in rows if r[0] == key]
+    rows = _tail(rows, 250)
+    dates = [d for _, d, _ in rows]
+    closes = [_num(p.get("close")) for _, _, p in rows]
+    m = _momentum_metrics(closes)
+    missing = [k for k, v in m.items() if v is None]
+    return _ok(m, missing,
+               source=f"data_hub hub_points:stock_daily（{key or code}）",
+               asof=dates[-1] if dates else None,
+               window=f"{dates[0]}~{dates[-1]}（{len(rows)}根）",
+               note="mom_overheat=1：20日动量处自身历史前15% 且已从高点回落超6%")
+
+
+def industry_momentum(industry: str, *, asof: Optional[str] = None,
+                      window: str = "60个交易日（含20日分位）", **_: Any) -> Dict[str, Any]:
+    """行业动量温度：与个股同口径，用于识别"涨最快、已开始回撤"的行业。"""
+    code = _sw_code(industry)
+    if not code:
+        return _envelope("industry.momentum", source="data_hub sw_index_daily",
+                         window=window, note=f"行业「{industry}」没映射到申万代码")
+    rows = _hub_rows("sw_index_daily", code)
+    key = _unique_key(rows, code)
+    rows = [r for r in rows if r[0] == key]      # 同一指数可能有 801120 与 801120.SI 两套键，混用会造出假跳变
+    closes = {d: _num(p.get("close")) for _, d, p in rows}
+    seq = [(d, closes[d]) for d in sorted(closes) if closes[d] is not None]
+    if len(seq) < 25:
+        return _envelope("industry.momentum",
+                         source=f"data_hub hub_points:sw_index_daily（{code}）",
+                         window=window, note=f"申万行业指数只有 {len(seq)} 根日线，算不出动量")
+    seq = seq[-250:]
+    dates = [d for d, _ in seq]
+    m = _momentum_metrics([c for _, c in seq])
+    missing = [k for k, v in m.items() if v is None]
+    return _ok(m, missing,
+               source=f"data_hub hub_points:sw_index_daily（{code}）",
+               asof=dates[-1], window=f"{dates[0]}~{dates[-1]}（{len(seq)}根）",
+               note="mom_overheat=1：20日动量处自身历史前15% 且已从高点回落超6%")
 
 
 def _market_db():
@@ -672,6 +761,8 @@ def industry_ranking(industry: str, *, asof: Optional[str] = None, window: str =
                          source="data_hub sw_index_daily + ak_data 000985.CSI",
                          window=window, note=f"行业「{industry}」没映射到申万代码")
     rows = _hub_rows("sw_index_daily", code)
+    key = _unique_key(rows, code)
+    rows = [r for r in rows if r[0] == key]      # 同上：两套键混用会造出假超额
     ind = {d: _num(p.get("close")) for _, d, p in rows}
     ind = {d: c for d, c in ind.items() if c is not None and d}
     if len(ind) < n + 1:
@@ -716,6 +807,8 @@ HANDLERS = {
     ("industry", "valuation"): industry_valuation,
     ("industry", "policy"): industry_policy,
     ("industry", "ranking"): industry_ranking,
+    ("equity", "momentum"): equity_momentum,
+    ("industry", "momentum"): industry_momentum,
 }
 
 
