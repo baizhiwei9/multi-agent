@@ -259,7 +259,7 @@ class Coordinator:
 
                 # 同波可并行，但参数引用了"同波还没落定"的步骤时必须等下一波：
                 # 串行时这条约束自动满足，并行后不检查会读到兄弟步骤的空结果。
-                if not self._refs_ready(step.get("params"), ctx):
+                if not self._refs_ready(step.get("params"), run_id):
                     continue
                 batch.append((name, step, params))
 
@@ -424,11 +424,18 @@ class Coordinator:
         except (TypeError, ValueError):
             return 1
 
-    @staticmethod
-    def _refs_ready(value: Any, ctx: Dict[str, Any]) -> bool:
+    # 步骤"已落定"（不会再产出结果）的终态；只有 pending/running 才算没落定。
+    _SETTLED = ("succeeded", "failed", "skipped", "canceled", "timeout")
+
+    def _refs_ready(self, value: Any, run_id: str) -> bool:
         """参数里引用的 `${steps.X...}` 必须都已落定，才允许进同一波。
 
         串行时这条约束是自动满足的；并行后不检查，会读到同波兄弟步骤的空结果。
+
+        判据必须取运行期真实状态，不能用 ctx["steps"]：那是启动时的快照，
+        运行期才被跳过/失败的步骤不在里面，会被误判成"永远没落定"，最后整步
+        按 deadlock 收成 skipped——规范门禁失败时 report 仍要出"未拆包"报告，
+        就踩在这里（step 先 skipped，report 再被引用守卫判死锁）。
         """
         names: set = set()
 
@@ -456,9 +463,10 @@ class Coordinator:
         walk(value)
         if not names:
             return True
-        done = {n for n, s in (ctx.get("steps") or {}).items()
-                if (s or {}).get("state") in ("succeeded", "skipped")}
-        return names.issubset(done)
+        with self._lock:
+            steps = self._runs[run_id]["steps"]
+            return all((steps.get(n) or {}).get("state") in self._SETTLED
+                       for n in names)
 
     def _submit(self, step: Dict[str, Any], params: Dict[str, Any], run_id: str,
                 name: str, suffix: str, *, wait: bool) -> Dict[str, Any]:
