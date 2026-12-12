@@ -15,7 +15,7 @@ LangGraph 的节点在同进程里读写一份共享 state；我们的节点是�
 | 执行单元 | 节点 = 同进程函数，读 state 返回增量 | 步骤 = 一条 `capability/action` 任务，由 Hub 派给某个 Agent 进程 |
 | 共享状态 | `State` schema + channels，节点直接读写 | 步骤结果进 run 记录；业务数据走 DBManager（唯一写入口） |
 | 分支合并 | channel 的 **reducer**（默认 last-write-wins，可 append/自定义） | 各步骤各写各的 key，join 靠 `depends_on`；写同一份数据靠 `db/append` |
-| 并行 | 一个节点多条出边 → 同一 super-step 并行 | `depends_on` 同时满足即并行提交（Hub 内多个 worker 抢任务） |
+| 并行 | 一个节点多条出边 → 同一 super-step 并行 | 同波就绪的步骤按 `concurrency` 并行提交（缺省 1 = 串行）；见 §2.4 |
 | 动态扇出 | `Send` 按列表派发 N 个分支 | 之前只能手写 N 个步骤 → 本轮加 **`foreach`** |
 | 条件路由 | 条件边 / `Command`（节点内决定下一步） | 声明式 `when`（协调者判断，节点不能私自跳步） |
 | 断点续跑 | checkpointer + `thread_id`，`interrupt()` 可停数天 | run 状态落 `pipeline_runs`，本轮加 **`resume(run_id)`** |
@@ -30,7 +30,7 @@ LangGraph 的节点在同进程里读写一份共享 state；我们的节点是�
 
 ---
 
-## 2. 本轮学过来的三件
+## 2. 本轮学过来的四件
 
 ### 2.1 通道 + 合并策略（对应 State channel / reducer）
 
@@ -96,6 +96,26 @@ coord.resume(run_id)                 # 进程内；崩溃遗留的 running 要 f
   `resume()`（CLI `pipeline --resume r_… --force` 走的就是这条链路）。
 
 ---
+
+### 2.4 并行度可配（对应 super-step 并行）
+
+以前 `depends_on` 同时满足只是"可以派"，实现里却是逐步骤 `wait=True`——同波仍然串行，
+文档写着并行、代码没并行。现在同波就绪的步骤会真的并行提交，但**上限可配**：
+
+| 配置 | 位置 | 语义 |
+| --- | --- | --- |
+| `concurrency` | pipeline 定义 | 这条流程同一波最多几个任务在飞；缺省 1 = 与旧行为完全一致 |
+| `MULTI_AGENT_MAX_INFLIGHT` | 环境变量 | 全局兜底，pipeline 没写时用它 |
+
+串行还是并行，判据是数据依赖，不是框架名：读上一轮或上一步的产出 → 必须串行；
+写同一个 DB key → 必须串行（last-write-wins）；只读自己的入参、写自己的 key → 可并行。
+
+两条内置流程已按此标注：`balance_sheet` 用 3（build 后两分支、news 后两分支），
+`stock_daily` 用 2（macro 与 micro 互不依赖）。**debate 例外**：轮内 con 读 pro 的草稿、
+轮间读上一轮 critique、token 预算按轮判，所以它保持单任务，不拆并行。
+
+并行是否真的发生可以核对：每批会写一条 `pipeline_events`（`kind=wave`），
+带 `inflight_peak` 与 `parallel` 字段——避免再出现"文档说并行、实际串行"。
 
 ## 3. 有意不学的三件
 

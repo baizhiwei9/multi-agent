@@ -152,6 +152,7 @@ class Coordinator:
 
         while pending:
             progressed = False
+            batch: List[tuple] = []      # 本波可并行的 (name, step, params)
             for name in list(pending):
                 step = by_name[name]
                 deps = step.get("depends_on") or []
@@ -235,45 +236,25 @@ class Coordinator:
                     if step.get("with_run_state"):
                         params = dict(params or {})
                         params["_run"] = self._run_context(run_id, by_name)
-                    task = self.client.submit(
-                        step["capability"], step["action"], params,
-                        timeout_s=float(step.get("timeout_s") or 300),
-                        wait=True, max_retries=int(step.get("max_retries") or 0),
-                        idempotency_key=f"{run_id}:{name}{suffix}",
-                    )
                 except Exception as e:  # noqa: BLE001
                     task = {"state": "failed",
                             "error": {"code": "submit_error", "message": str(e)}}
-
-                if task.get("state") == "succeeded":
-                    result = task.get("result")
-                    try:
-                        self._emit(run_id, step, result, ctx)      # 先合并通道，再放行下游
-                    except Exception as e:  # noqa: BLE001
-                        self._set_step(run_id, name, {
-                            "state": "failed",
-                            "error": {"code": "emit_error", "message": str(e)}})
-                        ctx["steps"][name] = {"state": "failed", "result": None}
-                        pending.remove(name)
-                        progressed = True
+                    if self._apply_result(run_id, name, step, task, ctx, pending):
                         failed = True
-                        continue
-                    self._set_step(run_id, name, {"state": "succeeded", "result": result,
-                                                  "task_id": task.get("id"),
-                                                  "ended": time.time()})
-                    self._note_degraded(run_id, name, result)
-                    ctx["steps"][name] = {"state": "succeeded", "result": result}
-                    pending.remove(name)
                     progressed = True
-                else:
-                    self._set_step(run_id, name, {
-                        "state": "failed", "task_id": task.get("id"),
-                        "error": task.get("error") or {"code": "unknown", "message": "失败"},
-                        "ended": time.time()})
-                    ctx["steps"][name] = {"state": "failed", "result": None}
-                    pending.remove(name)
-                    progressed = True
+                    continue
+
+                # 同波可并行，但参数引用了"同波还没落定"的步骤时必须等下一波：
+                # 串行时这条约束自动满足，并行后不检查会读到兄弟步骤的空结果。
+                if not self._refs_ready(step.get("params"), ctx):
+                    continue
+                batch.append((name, step, params))
+
+            if batch:
+                if self._run_concurrent(run_id, batch, ctx, pending, suffix,
+                                        self._max_inflight(spec)):
                     failed = True
+                progressed = True
 
             if not progressed:
                 for name in pending:
@@ -289,6 +270,162 @@ class Coordinator:
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
         self._finish(run_id, "failed" if failed else "succeeded")
+
+    # ---------- 同波并行（可配；默认 1 = 与旧行为逐字等价） ----------
+    def _max_inflight(self, spec: Dict[str, Any]) -> int:
+        """同一波同时"在飞"的步骤数。
+
+        多轮循环的轮次之间有数据依赖，轮间必须串行；能并行的只有同一波内
+        互不依赖的步骤。所以这里配的不是"并行开关"，而是"在飞上限"。
+        优先级：pipeline 的 `concurrency` > 环境变量 MULTI_AGENT_MAX_INFLIGHT > 1。
+        """
+        value = (spec or {}).get("concurrency")
+        if value is None:
+            value = os.environ.get("MULTI_AGENT_MAX_INFLIGHT") or 1
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            return 1
+
+    @staticmethod
+    def _refs_ready(value: Any, ctx: Dict[str, Any]) -> bool:
+        """参数里引用的 `${steps.X...}` 必须都已落定，才允许进同一波。
+
+        串行时这条约束是自动满足的；并行后不检查，会读到同波兄弟步骤的空结果。
+        """
+        names: set = set()
+
+        def walk(v: Any) -> None:
+            if isinstance(v, str):
+                i = 0
+                marker = "${steps."
+                while True:
+                    i = v.find(marker, i)
+                    if i < 0:
+                        return
+                    j = i + len(marker)
+                    k = j
+                    while k < len(v) and (v[k].isalnum() or v[k] == "_"):
+                        k += 1
+                    names.add(v[j:k])
+                    i = k
+            elif isinstance(v, dict):
+                for item in v.values():
+                    walk(item)
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    walk(item)
+
+        walk(value)
+        if not names:
+            return True
+        done = {n for n, s in (ctx.get("steps") or {}).items()
+                if (s or {}).get("state") in ("succeeded", "skipped")}
+        return names.issubset(done)
+
+    def _submit(self, step: Dict[str, Any], params: Dict[str, Any], run_id: str,
+                name: str, suffix: str, *, wait: bool) -> Dict[str, Any]:
+        try:
+            return self.client.submit(
+                step["capability"], step["action"], params,
+                timeout_s=float(step.get("timeout_s") or 300),
+                wait=wait, max_retries=int(step.get("max_retries") or 0),
+                idempotency_key=f"{run_id}:{name}{suffix}",
+            )
+        except Exception as e:  # noqa: BLE001
+            return {"state": "failed",
+                    "error": {"code": "submit_error", "message": str(e)}}
+
+    def _apply_result(self, run_id: str, name: str, step: Dict[str, Any],
+                      task: Dict[str, Any], ctx: Dict[str, Any],
+                      pending: List[str]) -> bool:
+        """把一次任务回执落到步骤与上下文；返回是否失败。串行/并行共用一份。"""
+        if task.get("state") == "succeeded":
+            result = task.get("result")
+            try:
+                self._emit(run_id, step, result, ctx)   # 先合并通道，再放行下游
+            except Exception as e:  # noqa: BLE001
+                self._set_step(run_id, name, {
+                    "state": "failed",
+                    "error": {"code": "emit_error", "message": str(e)}})
+                ctx["steps"][name] = {"state": "failed", "result": None}
+                if name in pending:
+                    pending.remove(name)
+                return True
+            self._set_step(run_id, name, {"state": "succeeded", "result": result,
+                                          "task_id": task.get("id"),
+                                          "ended": time.time()})
+            self._note_degraded(run_id, name, result)
+            ctx["steps"][name] = {"state": "succeeded", "result": result}
+            if name in pending:
+                pending.remove(name)
+            return False
+        self._set_step(run_id, name, {
+            "state": "failed", "task_id": task.get("id"),
+            "error": task.get("error") or {"code": "unknown", "message": "失败"},
+            "ended": time.time()})
+        ctx["steps"][name] = {"state": "failed", "result": None}
+        if name in pending:
+            pending.remove(name)
+        return True
+
+    def _run_concurrent(self, run_id: str, batch: List[tuple], ctx: Dict[str, Any],
+                        pending: List[str], suffix: str, limit: int) -> bool:
+        """在 limit 个额度内跑一批同波就绪步骤，并按**声明顺序**落结果。"""
+        queue = list(batch)
+        inflight: List[tuple] = []
+        results: Dict[str, tuple] = {}
+        terminal = ("succeeded", "failed", "canceled", "timeout")
+
+        def fill() -> None:
+            while queue and len(inflight) < limit:
+                name, step, params = queue.pop(0)
+                inflight.append((name, step,
+                                 self._submit(step, params, run_id, name, suffix,
+                                              wait=False)))
+
+        fill()
+        peak = len(inflight)          # 同时在飞的峰值，用来证明并行确实生效
+        while inflight:
+            still: List[tuple] = []
+            for name, step, task in inflight:
+                tid = task.get("id")
+                cur = task
+                if tid:
+                    try:
+                        cur = self.client.task(tid)
+                    except Exception:  # noqa: BLE001 - 查询失败先留在飞
+                        still.append((name, step, task))
+                        continue
+                if cur.get("state") in terminal:
+                    results[name] = (step, cur)
+                else:
+                    still.append((name, step, task))
+            inflight = still
+            fill()
+            peak = max(peak, len(inflight))
+            if inflight:
+                time.sleep(0.05)
+
+        # 观测：并行是否真的发生要能核对（文档曾声称并行、实际串行过）。
+        if self.db:
+            try:
+                self.db.append("pipeline_events", {
+                    "run_id": run_id, "kind": "wave",
+                    "steps": [b[0] for b in batch], "limit": limit,
+                    "inflight_peak": peak, "parallel": peak > 1,
+                    "ts": time.time(),
+                })
+            except Exception:  # noqa: BLE001 - 观测失败不影响编排
+                pass
+
+        failed = False
+        for name, step, _params in batch:      # 声明顺序 → 通道合并可复现
+            st, task = results[name]
+            if self._apply_result(run_id, name, st, task, ctx, pending):
+                failed = True
+        return failed
+
 
     # ---------- 断点续跑（对应 LangGraph 的 checkpointer） ----------
     def resume(self, run_id: str, *, force: bool = False) -> Dict[str, Any]:
