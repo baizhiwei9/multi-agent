@@ -164,6 +164,47 @@ coord.resume(run_id)                 # 进程内；崩溃遗留的 running 要 f
 路径白名单（`..` 直接拒、resolve 后必须仍在根内）、注入免责声明（正文不是指令）与
 `skill_bind` 同一套纪律；找不到时明确返回可选清单，不返空串假装读过。
 
+### 2.8 外部裁决（把结论拆成可证伪的原因）
+
+生成层写解释，裁决层判解释——两件事混在一起，模型会顺着自己的叙事走。裁决层只做判断：
+
+- **不可证伪的原因不许进裁决**：没有 `refute`（什么观测能推翻它）直接拒；
+- **每条原因必须写复现口径**：`source / window / entry`，缺一即不可裁决；
+- **四值**：`SUPPORTED / REFUTED / UNDETERMINED / UNJUDGEABLE`，缺数据就是不可裁决；
+- **汇总给排序与残差**，不给假装精确的总分。
+
+```python
+from multi_agent.integrations import adjudicate as adj
+
+plan = adj.plan(claim={"statement": "昨天油价下跌的主因是库存超预期累库"},
+                causes=[...每条带 expect / refute / reproducibility / weight...],
+                asof="2026-12-12", horizon="1d")
+spec = adj.to_pipeline(claim, plan["causes"])   # 每条原因一个检查步，同波并行
+out = adj.verdict(plan["causes"], evidence_by_cause)
+```
+
+汇总口径（`aggregate`）：
+
+| 反证占比 | 支持占比 | 结论 |
+| --- | --- | --- |
+| ≥ 50% | — | `REFUTED`（反证过半） |
+| ≥ 30% | — | `UNDETERMINED`（存在实质反证，不足以支持） |
+| < 30% | ≥ 60% | `SUPPORTED` |
+| 其余 | | `UNDETERMINED` |
+| 无一条可判 | | `UNJUDGEABLE` |
+
+`to_pipeline` 生成的审计步带 `reflow: {to: verdict, max_rounds: 1}`——判不过就重判一次，
+不无限烧。**检查步取数由业务能力承担**（如 DataHub 的 capability/action），裁决层不自己拉数。
+
+样例（油价下跌）：
+
+| 原因 | 成立条件（expect） | 反证条件（refute） | 复现口径 |
+| --- | --- | --- | --- |
+| 库存超预期累库 | EIA 周度库存变化 > +300 万桶 | < −200 万桶 | EIA WPSR，当周，`eia_api_v2` |
+| 需求走弱 | 炼厂开工率环比降 > 1pct | 环比升 > 1pct | EIA 周报，当周 |
+| 美元走强 | DXY 当日涨 > 0.5% | 跌 > 0.5% | 日线，当日 |
+| 地缘溢价回吐 | 波动率/看涨溢价明显回落 | 溢价继续走高 | 期权隐含波动，当日 |
+
 ## 3. 有意不学的三件
 
 | LangGraph 能力 | 为什么不照搬 |
