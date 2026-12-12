@@ -1,0 +1,69 @@
+{
+  "_doc": "模型写出来的一张计划图：药物研发。它只描述'有哪些任务、谁等谁、每个任务怎么验'，不写执行代码。框架用 plan_graph.validate() 验图后转 pipeline。",
+  "goal": "评估一个小分子创新药从靶点到临床申报的可行性",
+  "nodes": [
+    {
+      "id": "target",
+      "question": "靶点在肿瘤生物学上是否成立（有独立文献与人类遗传学证据）",
+      "produces": "target_evidence",
+      "accept": {"key": "independent_sources", "op": "gte", "value": 2},
+      "refute": [{"key": "human_genetics_support", "op": "eq", "value": false}],
+      "reproducibility": {"source": "PubMed + ClinVar", "window": "近5年", "asof": "2026-12-11"},
+      "blocked_by": []
+    },
+    {
+      "id": "compound",
+      "question": "是否有可成药的先导化合物（活性与选择性达标）",
+      "produces": "lead_compounds",
+      "accept": {"key": "ic50_nm", "op": "lte", "value": 50},
+      "refute": [{"key": "off_target_hits", "op": "gte", "value": 3}],
+      "reproducibility": {"source": "ChEMBL", "window": "近3年", "asof": "2026-12-11"},
+      "blocked_by": ["target"]
+    },
+    {
+      "id": "in_vitro",
+      "question": "体外细胞模型上是否观察到剂量相关抑制",
+      "produces": "in_vitro_data",
+      "accept": {"key": "ic50_nm", "op": "lte", "value": 100},
+      "refute": [{"key": "cytotoxicity_window", "op": "lt", "value": 3}],
+      "reproducibility": {"source": "内部实验记录", "window": "本年度", "asof": "2026-12-11"},
+      "blocked_by": ["compound"]
+    },
+    {
+      "id": "pk",
+      "question": "药代动力学是否支持每日一次给药（半衰期与暴露量）",
+      "produces": "pk_params",
+      "accept": {"key": "half_life_h", "op": "gte", "value": 8},
+      "refute": [{"key": "oral_bioavailability", "op": "lt", "value": 0.15}],
+      "reproducibility": {"source": "内部 PK 实验", "window": "本年度", "asof": "2026-12-11"},
+      "blocked_by": ["compound"]
+    },
+    {
+      "id": "safety",
+      "question": "毒理上是否存在剂量限制性毒性",
+      "produces": "tox_report",
+      "accept": {"key": "dlt_events", "op": "eq", "value": 0},
+      "refute": [{"key": "dlt_events", "op": "gte", "value": 1}],
+      "reproducibility": {"source": "GLP 毒理报告", "window": "近1年", "asof": "2026-12-11"},
+      "blocked_by": ["in_vitro"]
+    },
+    {
+      "id": "clinical",
+      "question": "I 期临床方案是否可执行（终点、样本量、入排标准）",
+      "produces": "protocol",
+      "accept": {"expr": "endpoints 非空 且 sample_size >= 20 且 入排标准已列"},
+      "refute": [{"key": "protocol_conflicts", "op": "gte", "value": 1}],
+      "reproducibility": {"source": "方案草案", "window": "本版", "asof": "2026-12-11"},
+      "blocked_by": ["pk", "safety"]
+    },
+    {
+      "id": "regulatory",
+      "question": "申报路径与所需材料是否明确",
+      "produces": "reg_path",
+      "accept": {"key": "required_docs", "op": "gte", "value": 5},
+      "refute": [{"key": "unmet_requirements", "op": "gte", "value": 1}],
+      "reproducibility": {"source": "监管指南", "window": "现行版", "asof": "2026-12-11"},
+      "blocked_by": ["clinical"]
+    }
+  ]
+}
