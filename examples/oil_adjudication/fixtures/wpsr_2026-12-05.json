@@ -1,0 +1,8 @@
+{
+  "note": "样例快照：合成数据，仅用于演示裁决链路，不是真实 EIA 发布值",
+  "source": "EIA WPSR（示意）",
+  "week_ending": "2026-12-05",
+  "crude_change_mmbbl": 4.2,
+  "refinery_util_pct": 89.1,
+  "refinery_util_prev_pct": 91.3
+}
