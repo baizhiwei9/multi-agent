@@ -573,7 +573,7 @@ def industry_flow(industry: str, *, trade_date: Optional[str] = None,
                   window: str = "最近1个交易日", **_: Any) -> Dict[str, Any]:
     """行业资金流单日横截面 → net_amount / net_ratio / rank（同花顺/东财口径）。"""
     try:
-        from ak_data import edb                                       # noqa: F401
+        from ak_data import edb  # noqa: F401  # 仅探测可用性，实际取数在 _industry_flow_frame
     except Exception:                                                 # noqa: BLE001
         return _envelope("industry.flow",
                          source="ak_data.edb.get_dataset('CN.MARKET.INDUSTRY.FLOW')"

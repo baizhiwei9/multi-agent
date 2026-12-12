@@ -43,7 +43,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 LLM_ACTIONS = ("chat",)
 

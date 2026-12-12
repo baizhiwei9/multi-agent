@@ -26,8 +26,7 @@
 """
 from __future__ import annotations
 
-import re
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional
 
 #: 出现即退回——这些词不可判定，留着就等于没验收标准
 VAGUE = ("合理", "充分", "较好", "适当", "尽可能", "大概", "也许",
