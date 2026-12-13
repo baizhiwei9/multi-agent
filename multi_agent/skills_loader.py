@@ -144,11 +144,63 @@ def _source_allowed(source: str) -> bool:
     return any(source.startswith(p) or source.rstrip("/") == p.rstrip("/") for p in pats)
 
 
+def _is_archive(source: str) -> bool:
+    return source.lower().endswith((".zip", ".tar.gz", ".tgz", ".tar"))
+
+
+def _safe_extract(archive: Path, dest: Path) -> None:
+    """解压时挡路径穿越（绝对路径与 `..` 一律跳过）。"""
+    import tarfile
+    import zipfile
+
+    dest.mkdir(parents=True, exist_ok=True)
+    if zipfile.is_zipfile(archive):        # 临时文件名没有后缀，靠 magic 判断而非后缀
+        with zipfile.ZipFile(archive) as z:
+            for m in z.infolist():
+                p = Path(m.filename)
+                if p.is_absolute() or ".." in p.parts:
+                    continue
+                z.extract(m, dest)
+        return
+    with tarfile.open(archive) as t:
+        for m in t.getmembers():
+            p = Path(m.name)
+            if p.is_absolute() or ".." in p.parts:
+                continue
+            t.extract(m, dest, filter="data")
+
+
+def _download(url: str, dest: Path, timeout: float) -> None:
+    import urllib.request
+
+    with urllib.request.urlopen(url, timeout=timeout) as r, open(dest, "wb") as f:
+        while True:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+
+
+def _locate_skill_root(base: Path) -> Path:
+    """解压/拷贝后找真正的技能根：自身有 SKILL.md 就是它，否则取唯一子目录。"""
+    if (base / "SKILL.md").is_file():
+        return base
+    subs = [d for d in base.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    if len(subs) == 1 and (subs[0] / "SKILL.md").is_file():
+        return subs[0]
+    return base
+
+
 def fetch(source: str, *, dest: Optional[str] = None, timeout: float = 180) -> Dict[str, Any]:
     """从白名单源拉一个技能到 `_incoming/`，**不挂载**，返回待审信息。
 
-    源白名单由 `MULTI_AGENT_SKILL_SOURCES` 提供（逗号分隔，按前缀匹配，
-    如 `https://github.com/baizhiwei9/` 或本地 `/opt/skills-src`）。
+    支持三种源，覆盖 ClawHub / Hermes / 私有仓：
+    - `https://…/x.git`（或任意 git URL）→ `git clone --depth 1`
+    - `https://…/x.zip|tar.gz|tgz` → 下载后**安全解压**（挡 `..` 与绝对路径）
+    - 本地目录 → `copytree`
+
+    源白名单由 `MULTI_AGENT_SKILL_SOURCES` 提供（逗号分隔、前缀匹配）。
+    无论哪种源，结果都落在 `skills/_incoming/`，`pending_review=True`，**绝不自动挂载**。
     """
     if not _source_allowed(source):
         return {"ok": False, "error": f"源不在白名单（{SOURCES_ENV} 未配置或不匹配）",
@@ -157,25 +209,56 @@ def fetch(source: str, *, dest: Optional[str] = None, timeout: float = 180) -> D
     incoming = root / "_incoming"
     incoming.mkdir(parents=True, exist_ok=True)
     name = dest or source.rstrip("/").split("/")[-1].replace(".git", "")
+    name = name.rsplit(".", 1)[0] if _is_archive(name + ".zip") else name
     target = incoming / name
     if target.exists():
         return {"ok": False, "error": f"目标已存在: {target}", "pending_review": False}
-    try:
-        p = subprocess.run(["git", "clone", "--depth", "1", source, str(target)],
-                           capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"clone 超时（{timeout}s）", "pending_review": False}
-    except (FileNotFoundError, OSError) as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "pending_review": False}
-    if p.returncode != 0:
-        return {"ok": False, "error": (p.stderr or "")[:400], "pending_review": False}
-    found = scan(target)
+
+    if os.path.isdir(source):
+        try:
+            shutil.copytree(source, target)
+        except OSError as e:
+            return {"ok": False, "error": f"复制失败: {e}", "pending_review": False}
+        how = "local-dir"
+    elif _is_archive(source):
+        tmp = incoming / f".{name}.download"
+        try:
+            if source.startswith(("http://", "https://", "file://")):
+                _download(source, tmp, timeout)
+            else:
+                shutil.copyfile(source, tmp)      # 本地包是文件路径，不当 URL 处
+            _safe_extract(tmp, target)
+        except Exception as e:                                  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}", "pending_review": False}
+        finally:
+            tmp.unlink(missing_ok=True)
+        how = "archive"
+    else:
+        try:
+            p = subprocess.run(["git", "clone", "--depth", "1", source, str(target)],
+                               capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"clone 超时（{timeout}s）", "pending_review": False}
+        except (FileNotFoundError, OSError) as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}", "pending_review": False}
+        if p.returncode != 0:
+            return {"ok": False, "error": (p.stderr or "")[:400], "pending_review": False}
+        how = "git"
+
+    skill_root = _locate_skill_root(target)
+    found = scan(skill_root)
     review = []
     for it in found["items"]:
-        body = (target / it["dir"] / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+        body = (skill_root / it["dir"] / "SKILL.md").read_text(encoding="utf-8", errors="replace")
         review.append({"name": it["name"], "chars": len(body),
                        "ok": it["ok"], "reasons": it["reasons"],
                        "needs_human_read": True})   # 正文必须人读一遍再挂
-    return {"ok": True, "path": str(target), "skills": review,
-            "pending_review": True,
+    if not review and (skill_root / "SKILL.md").is_file():
+        body = (skill_root / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+        meta = _parse(body, skill_root.name)
+        review.append({"name": meta["name"], "chars": len(body), "ok": False,
+                       "reasons": ["单技能包：需移动到 skills/<name>/ 后再挂载"],
+                       "needs_human_read": True})
+    return {"ok": True, "how": how, "path": str(target), "skill_root": str(skill_root),
+            "skills": review, "pending_review": True,
             "note": "已拉取但未挂载：先人读 SKILL.md 正文，确认无外发/提权指令后再移出 _incoming"}

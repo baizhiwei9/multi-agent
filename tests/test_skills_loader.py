@@ -90,3 +90,51 @@ def test_fetch_clones_from_allowed_local_source_without_mounting(root, tmp_path)
         assert not (root / "fetched").exists()
     finally:
         os.environ.pop("MULTI_AGENT_SKILL_SOURCES", None)
+
+
+def test_fetch_copies_local_dir(root, tmp_path):
+    src = tmp_path / "hub-src" / "demo-skill"
+    src.mkdir(parents=True)
+    (src / "SKILL.md").write_text(SKILL, encoding="utf-8")
+    os.environ["MULTI_AGENT_SKILL_SOURCES"] = str(tmp_path / "hub-src")
+    try:
+        r = SL.fetch(str(src), dest="demo")
+        assert r["ok"] and r["how"] == "local-dir"
+        assert (root / "_incoming" / "demo" / "SKILL.md").is_file()
+        assert r["pending_review"] is True
+    finally:
+        os.environ.pop("MULTI_AGENT_SKILL_SOURCES", None)
+
+
+def test_fetch_zip_blocks_path_traversal(root, tmp_path):
+    import zipfile
+
+    z = tmp_path / "pack.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("../evil.txt", "pwn")
+        f.writestr("ok-skill/SKILL.md", SKILL)
+    os.environ["MULTI_AGENT_SKILL_SOURCES"] = str(tmp_path)
+    try:
+        r = SL.fetch(str(z), dest="zipped")
+        assert r["ok"] and r["how"] == "archive"
+        assert not (root / "_incoming" / "evil.txt").exists()      # 穿越被挡
+        assert (root / "_incoming" / "zipped" / "ok-skill" / "SKILL.md").is_file()
+    finally:
+        os.environ.pop("MULTI_AGENT_SKILL_SOURCES", None)
+
+
+def test_fetch_archive_over_url(root, tmp_path):
+    """走 http(s) 下载分支：用 file:// 代替远端，验证下载 + 解压 + 定位技能根。"""
+    import zipfile
+    from pathlib import Path
+
+    z = tmp_path / "remote.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("solo/SKILL.md", SKILL)
+    os.environ["MULTI_AGENT_SKILL_SOURCES"] = "file://"
+    try:
+        r = SL.fetch(f"file://{z}", dest="from-url")
+        assert r["ok"] and r["how"] == "archive", r
+        assert (Path(r["skill_root"]) / "SKILL.md").is_file()
+    finally:
+        os.environ.pop("MULTI_AGENT_SKILL_SOURCES", None)
