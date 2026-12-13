@@ -187,6 +187,35 @@ def _fail(code: str, message: str, **detail: Any) -> Dict[str, Any]:
 
 
 # ───────────────────────────────────────────── 单个校验
+#: 从运行参数里推断"要几条"的键（第一个能转成正整数的生效）。
+#: 故意不含 `limit` / `size` / `page`——这三个常常是"最多返回几条"或分页大小，
+#: 当成分母会把合法结果判成不足。
+TARGET_KEYS = ("target_count", "target", "expected_count", "expected",
+               "want", "want_count", "count", "total", "n")
+
+
+def target_count_of(params: Optional[Dict[str, Any]]) -> Optional[int]:
+    """从步骤参数里推断目标条数；推不出返回 None（不猜）。"""
+    for key in TARGET_KEYS:
+        n = _num((params or {}).get(key))
+        if n is not None and n > 0:
+            return n
+    return None
+
+
+def _null_result(result: Any) -> Optional[str]:
+    """判"什么都没做"：None / 空串。
+
+    空容器（`{}` / `[]`）**不算**——`{"records": []}` 可能是合法的"今天没有事件"，
+    武断判失败会把正常流水线打挂。要判空列表，得给出分母（`min`）。
+    """
+    if result is None:
+        return "结果为空（None）——这一步什么都没产出"
+    if isinstance(result, str) and not result.strip():
+        return "结果为空字符串——这一步什么都没产出"
+    return None
+
+
 def _check_shape(result: Any, spec: Dict[str, Any]) -> Tuple[Optional[List], Optional[Dict]]:
     """取列表；空/取不到统一给 missing。"""
     items = items_of(result, spec.get("path"))
@@ -345,11 +374,18 @@ def evaluate(result: Any, spec: Any = None) -> Dict[str, Any]:
     """跑一遍验证器，返回 `{ok, verdict, code, message, findings}`。
 
     `spec` 支持简写（`min`/`unique_by`/`required`/`sources`/`forbid`/
-    `forbid_estimate`/`expected_calls`）或显式 `checks: [...]`。
+    `forbid_estimate`/`expected_calls`/`require_nonempty`）或显式 `checks: [...]`。
     多个检查全过才算过；不过时 `findings` 带全部问题，不只第一条。
     """
     spec = normalize(spec)
     findings: List[Dict[str, Any]] = []
+
+    # 默认闸门的第一课：**没产出**。返回 None / 空串等于什么都没做，
+    # 这是唯一不需要分母就能判的一类，也是"模型悄悄跳过一步"最常见的形态。
+    if spec.get("require_nonempty"):
+        empty = _null_result(result)
+        if empty:
+            findings.append(_fail("missing", empty))
 
     explicit = _checks_of(spec)
     if explicit:
@@ -555,25 +591,78 @@ def sha256_of(value: Any) -> str:
 
 # ───────────────────────────────────────────── 协调者侧入口
 class Guard:
-    """步骤结果的判定入口：读 `step["guard"]`，跑内置校验 + 自定义钩子。"""
+    """步骤结果的判定入口：**默认对所有步骤生效**，写 `guard: false` 才关。
+
+    三档模式（`mode`）：
+
+    | 模式 | 触发 | 判什么 |
+    | --- | --- | --- |
+    | `off` | 步骤 `"guard": false` / `"off"`，或环境 `MULTI_AGENT_GUARD=off` | 不判 |
+    | `auto`（默认） | 其余情况 | 结果不能是 None/空串；能从参数推断出目标条数时按条数判 |
+    | `strict` | 环境 `MULTI_AGENT_GUARD=strict` | auto + 有列表就不许空 + 禁估算词 |
+
+    显式声明（`"guard": {...}` 或预设名）优先于 auto——声明了就按声明判。
+    """
 
     def __init__(self, hooks: Optional[Hooks] = None):
         self.hooks = hooks if hooks is not None else HOOKS
 
-    def enabled(self, step: Dict[str, Any]) -> bool:
-        if isinstance(step, dict) and step.get("guard") is not None:
-            return True
-        return str(os.environ.get("MULTI_AGENT_GUARD") or "").lower() in \
-            ("1", "true", "on", "strict")
+    def mode(self, step: Optional[Dict[str, Any]] = None) -> str:
+        """解析生效模式：步骤声明 > 环境变量 > auto。"""
+        raw = (step or {}).get("guard") if isinstance(step, dict) else None
+        if raw is False:
+            return "off"
+        if isinstance(raw, str) and raw.strip().lower() in \
+                ("off", "false", "none", "0", "no"):
+            return "off"
+        if isinstance(raw, dict) and raw.get("enabled") is False:
+            return "off"
+        env = str(os.environ.get("MULTI_AGENT_GUARD") or "auto").strip().lower()
+        if env in ("off", "false", "none", "0", "no"):
+            return "off"
+        if env in ("strict", "1", "true", "on"):
+            return "strict"
+        return "auto"
+
+    def enabled(self, step: Optional[Dict[str, Any]] = None) -> bool:
+        return self.mode(step) != "off"
+
+    def auto_spec(self, step: Dict[str, Any], result: Any,
+                  params: Optional[Dict[str, Any]] = None,
+                  mode: str = "auto") -> Dict[str, Any]:
+        """零声明时的默认闸门：只在**判得了**的时候判，不乱判。
+
+        判得了 = 结果里有列表 + 参数里有目标条数。这是"要 1000 条只做 300 条"
+        唯一能机械判定的形态；判不了（写入类步骤返回 null、空新闻日返回空列表）
+        一律放行——武断判失败会把正常流水线打挂。
+
+        `strict` 模式才额外要求"结果非空 + 有列表就不许空 + 禁估算词"。
+        """
+        spec: Dict[str, Any] = {}
+        target = target_count_of(params)
+        if target and items_of(result, None) is not None:
+            spec["min"] = target
+        if mode == "strict":
+            spec["require_nonempty"] = True
+            if items_of(result, None) is not None:
+                spec["min"] = max(int(spec.get("min") or 0), 1)
+            spec["forbid_estimate"] = True
+        return spec
 
     def check(self, step: Dict[str, Any], result: Any,
-              ctx: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        if not self.enabled(step):
+              ctx: Optional[Dict[str, Any]] = None,
+              params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        mode = self.mode(step)
+        if mode == "off":
             return None
-        spec = step.get("guard")
-        if spec is None:
-            # 环境变量兜底：只查"有没有产出"，不判业务字段
-            spec = {"preset": "nonempty"}
+        raw = (step or {}).get("guard")
+        if raw is None or raw is True:
+            spec = self.auto_spec(step, result, params, mode)
+        else:
+            spec = raw
+        if not spec:
+            # auto 判不了（没列表、也没分母）：不判、不留字段，避免凭空造失败
+            return None
         verdict = evaluate(result, spec)
         detail = dict(verdict.get("detail") or {})
         detail.setdefault("step", (step or {}).get("name"))
