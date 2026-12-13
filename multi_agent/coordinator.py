@@ -498,12 +498,17 @@ class Coordinator:
 
     # ---------- 防偷懒闸门（纯代码判定，不调模型） ----------
     def _guard_spec_of(self, step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """取出并校验步骤的 guard 声明；配错直接抛（建 run 时就暴露）。"""
+        """取出并校验步骤的 guard 声明；配错直接抛（建 run 时就暴露）。
+
+        `guard: false` / `guard: true` 是"关掉 / 用默认"，不是配错，直接返回 None。
+        """
         raw = (step or {}).get("guard")
-        if raw is None:
+        if raw is None or raw is False or raw is True:
             return None
         name = (step or {}).get("name")
         if isinstance(raw, str):
+            if raw.strip().lower() in ("off", "false", "none", "0", "no"):
+                return None
             raw = {"preset": raw}
         if not isinstance(raw, dict):
             raise ValueError(f"步骤 {name} 的 guard 必须是对象或预设名（nonempty/complete/strict）")
@@ -528,15 +533,18 @@ class Coordinator:
         return spec
 
     def _guard_check(self, run_id: str, name: str, step: Dict[str, Any],
-                     result: Any, ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """跑 guard；返回判定结果（None 表示这一步没启用闸门）。
+                     result: Any, ctx: Dict[str, Any],
+                     params: Optional[Dict[str, Any]] = None
+                     ) -> Optional[Dict[str, Any]]:
+        """跑 guard；返回判定结果（None 表示这一步被显式关掉了）。
 
-        判定写进步骤的 `guard` 字段，`status` 里能直接看到"哪一步被判不过、为什么"。
+        默认对所有步骤生效（auto）：结果不能是 None/空串，能从步骤参数推断出
+        目标条数时按条数判。判定写进步骤的 `guard` 字段，`status` 里能直接看到。
         """
         if not self._guard.enabled(step):
             return None
         raw = step.get("guard")
-        if raw is not None:
+        if raw is not None and raw is not True:
             try:
                 raw = _resolve(raw, ctx)      # 支持 min: "${params.target_count}"
             except Exception:  # noqa: BLE001 - 模板展开失败按原样判，不阻断
@@ -544,7 +552,7 @@ class Coordinator:
         shadow = dict(step)
         shadow["guard"] = raw
         try:
-            verdict = self._guard.check(shadow, result, ctx)
+            verdict = self._guard.check(shadow, result, ctx, params=params)
         except Exception as e:  # noqa: BLE001 - 判定器自身出错也必须留痕且不放行
             verdict = {"ok": False, "verdict": "missing", "code": "guard_error",
                        "message": f"guard 执行异常：{type(e).__name__}: {e}"}
@@ -615,14 +623,15 @@ class Coordinator:
 
     def _apply_result(self, run_id: str, name: str, step: Dict[str, Any],
                       task: Dict[str, Any], ctx: Dict[str, Any],
-                      pending: List[str]) -> bool:
+                      pending: List[str],
+                      params: Optional[Dict[str, Any]] = None) -> bool:
         """把一次任务回执落到步骤与上下文；返回是否失败。串行/并行共用一份。"""
         if task.get("state") == "succeeded":
             result = task.get("result")
             # ★ 防偷懒闸门：结果先过 guard，过了才允许合并通道 / 落 succeeded。
             # 放在 _emit 之前——否则"只做了一半"的中间结果已经污染共享通道，
             # 下游读到的是脏数据，再判也判不回来。
-            guard_verdict = self._guard_check(run_id, name, step, result, ctx)
+            guard_verdict = self._guard_check(run_id, name, step, result, ctx, params)
             if guard_verdict is not None and not guard_verdict.get("ok"):
                 return self._guard_fail(run_id, name, step, result, guard_verdict,
                                         ctx, pending)
@@ -712,7 +721,7 @@ class Coordinator:
         failed = False
         for name, step, _params in batch:      # 声明顺序 → 通道合并可复现
             st, task = results[name]
-            if self._apply_result(run_id, name, st, task, ctx, pending):
+            if self._apply_result(run_id, name, st, task, ctx, pending, _params):
                 failed = True
         return failed
 

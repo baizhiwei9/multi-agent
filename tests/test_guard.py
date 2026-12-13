@@ -279,3 +279,73 @@ def test_env_default_nonempty(stack, monkeypatch):
     snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
     assert snap["state"] == "failed"
     assert snap["steps"]["fetch"]["guard"]["verdict"] == "missing"
+
+# ───────────────────────────────────────────── 默认就开（不需要任何声明）
+def test_default_auto_catches_short_collection(stack):
+    """不写 guard：参数里有目标条数，默认就按条数拦。"""
+    _, coord, state = stack
+    state["sizes"] = [2]
+    spec = {"name": "auto", "steps": [
+        {"name": "fetch", "capability": "col", "action": "fetch",
+         "params": {"target": 3}}]}
+    snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
+    assert snap["state"] == "failed"
+    assert snap["steps"]["fetch"]["guard"]["verdict"] == "incomplete"
+    assert snap["steps"]["fetch"]["error"]["code"] == "guard_failed"
+
+
+def test_default_auto_passes_when_enough(stack):
+    _, coord, _ = stack
+    spec = {"name": "auto2", "steps": [
+        {"name": "fetch", "capability": "col", "action": "fetch",
+         "params": {"target": 3}}]}
+    snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
+    assert snap["state"] == "succeeded"
+    assert snap["steps"]["fetch"]["guard"]["verdict"] == "pass"
+
+
+def test_default_auto_ignores_steps_without_target(stack):
+    """没有分母、结果也不是列表：不判，不留字段——不凭空造失败。"""
+    _, coord, state = stack
+    spec = {"name": "auto3", "steps": [
+        {"name": "seed", "capability": "col", "action": "seed", "params": {}}]}
+    snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
+    assert snap["state"] == "succeeded"
+    assert "guard" not in snap["steps"]["seed"]
+    assert "guard" not in snap
+
+
+def test_guard_false_turns_it_off(stack):
+    """手空手关：一个 false 就关掉这一步。"""
+    _, coord, state = stack
+    state["sizes"] = [2]
+    spec = {"name": "off1", "steps": [
+        {"name": "fetch", "capability": "col", "action": "fetch",
+         "params": {"target": 3}, "guard": False}]}
+    snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
+    assert snap["state"] == "succeeded"
+    assert "guard" not in snap["steps"]["fetch"]
+
+
+def test_env_off_disables_default(stack, monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT_GUARD", "off")
+    _, coord, state = stack
+    state["sizes"] = [2]
+    spec = {"name": "off2", "steps": [
+        {"name": "fetch", "capability": "col", "action": "fetch",
+         "params": {"target": 3}}]}
+    snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
+    assert snap["state"] == "succeeded"
+    assert "guard" not in snap["steps"]["fetch"]
+
+
+def test_strict_env_flags_empty_result(stack, monkeypatch):
+    """strict 才把"空产出"当失败；默认 auto 不这么做。"""
+    monkeypatch.setenv("MULTI_AGENT_GUARD", "strict")
+    _, coord, state = stack
+    state["sizes"] = [0]
+    spec = {"name": "strict1", "steps": [
+        {"name": "fetch", "capability": "col", "action": "fetch", "params": {}}]}
+    snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
+    assert snap["state"] == "failed"
+    assert snap["steps"]["fetch"]["guard"]["verdict"] == "missing"
