@@ -138,3 +138,103 @@ def test_fetch_archive_over_url(root, tmp_path):
         assert (Path(r["skill_root"]) / "SKILL.md").is_file()
     finally:
         os.environ.pop("MULTI_AGENT_SKILL_SOURCES", None)
+
+
+def _make_skill(path):
+    path.mkdir(parents=True)
+    (path / "SKILL.md").write_text(SKILL, encoding="utf-8")
+    return path
+
+
+def test_fetch_dest_must_stay_single_component(root, tmp_path, monkeypatch):
+    src = _make_skill(tmp_path / "src-dest")
+    monkeypatch.setenv("MULTI_AGENT_SKILL_SOURCES", str(tmp_path))
+    for dest in ("../escape", "nested/name", ".."):
+        r = SL.fetch(str(src), dest=dest)
+        assert r["ok"] is False and "dest" in r["error"], dest
+    assert not (root.parent / "escape").exists()
+
+
+def test_source_prefix_does_not_allow_sibling_bypass(root, tmp_path, monkeypatch):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    evil = _make_skill(tmp_path / "allowed-evil")
+    monkeypatch.setenv("MULTI_AGENT_SKILL_SOURCES", str(allowed))
+    r = SL.fetch(str(evil), dest="evil")
+    assert r["ok"] is False and "白名单" in r["error"]
+    assert not (root / "_incoming" / "evil").exists()
+
+
+def test_fetch_archive_member_cap(root, tmp_path, monkeypatch):
+    import zipfile
+
+    z = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        for i in range(6):
+            f.writestr(f"pack/file{i}.txt", "x")
+        f.writestr("pack/SKILL.md", SKILL)
+    monkeypatch.setenv("MULTI_AGENT_SKILL_SOURCES", str(tmp_path))
+    monkeypatch.setenv("MULTI_AGENT_FETCH_MAX_MEMBERS", "2")
+    r = SL.fetch(str(z), dest="bomb")
+    assert r["ok"] is False and "成员数" in r["error"]
+    assert not (root / "_incoming" / "bomb").exists()
+
+
+def test_fetch_download_size_cap(root, tmp_path, monkeypatch):
+    import zipfile
+
+    z = tmp_path / "big.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("solo/SKILL.md", SKILL)
+        f.writestr("solo/blob.bin", "x" * 4096)
+    monkeypatch.setenv("MULTI_AGENT_SKILL_SOURCES", "file://")
+    monkeypatch.setenv("MULTI_AGENT_FETCH_MAX_BYTES", "64")
+    r = SL.fetch(f"file://{z}", dest="big")
+    assert r["ok"] is False and "上限" in r["error"]
+    assert not (root / "_incoming" / "big").exists()
+
+
+def test_fetch_archive_symlink_member_skipped(root, tmp_path, monkeypatch):
+    import zipfile
+
+    z = tmp_path / "link.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        link = zipfile.ZipInfo("solo/link")
+        link.external_attr = 0o120777 << 16
+        f.writestr(link, "/etc/passwd")
+        f.writestr("solo/SKILL.md", SKILL)
+    monkeypatch.setenv("MULTI_AGENT_SKILL_SOURCES", str(tmp_path))
+    r = SL.fetch(str(z), dest="linky")
+    assert r["ok"], r
+    assert not (root / "_incoming" / "linky" / "solo" / "link").exists()
+
+
+def test_fetch_local_dir_skips_symlinks(root, tmp_path, monkeypatch):
+    src = _make_skill(tmp_path / "src-links")
+    try:
+        (src / "leak").symlink_to("/etc/passwd")
+    except OSError:
+        pytest.skip("当前平台不允许创建软链接")
+    monkeypatch.setenv("MULTI_AGENT_SKILL_SOURCES", str(tmp_path))
+    r = SL.fetch(str(src), dest="linked")
+    assert r["ok"], r
+    assert not (root / "_incoming" / "linked" / "leak").exists()
+
+
+def test_role_manifest_and_register(root):
+    from multi_agent.integrations import shell as S
+
+    roles = {r["name"]: r["actions"] for r in SL.role_manifest()}
+    assert roles == {"skills": ["fetch"]}
+
+    class RT:
+        def __init__(self):
+            self.reg = {}
+
+        def add_handler(self, cap, action, fn):
+            self.reg[(cap, action)] = fn
+
+    rt = RT()
+    SL.register(rt)
+    S.register(rt)
+    assert set(rt.reg) == {("skills", "fetch"), ("shell", "run"), ("shell", "ssh")}
