@@ -154,3 +154,97 @@ def to_pipeline(plan: Dict[str, Any], *, verified: Optional[Dict[str, Any]] = No
         })
     return {"ok": True, "steps": steps, "waves": res["waves"],
             "topo": res["topo"], "leaves": res["leaves"]}
+
+
+# ═══════════════════════════════════════════════════════════ 1. 验不过就回灌重修
+def refine(plan: Dict[str, Any],
+           creator: Any,
+           max_rounds: int = 2) -> Dict[str, Any]:
+    """验图失败 → 把**结构化错误清单**回灌 creator 重出，最多 `max_rounds` 轮。
+
+    `creator(plan, errors) -> plan`：拿上一版和错误清单，返回新版。清单长这样：
+    `["clinical: accept 缺 value（op=gte 必须有阈值）", "pk: 依赖不存在的节点 x"]`——
+    具体到节点和规则，弱模型也能照着改；比"重来一次"有效。
+
+    返回 `{ok, plan, rounds, history}`；`rounds` 是实际重出次数（0 表示一次就过）。
+    不做无限循环：到顶就返回最后一版与它的问题，让上层决定要不要人工看。
+    """
+    res = validate(plan)
+    history = [{"round": 0, "ok": res["ok"], "errors": res["errors"]}]
+    if res["ok"]:
+        return {"ok": True, "plan": plan, "rounds": 0, "history": history}
+    for i in range(1, max_rounds + 1):
+        plan = creator(plan, res["errors"])
+        res = validate(plan)
+        history.append({"round": i, "ok": res["ok"], "errors": res["errors"]})
+        if res["ok"]:
+            return {"ok": True, "plan": plan, "rounds": i, "history": history}
+    return {"ok": False, "plan": plan, "rounds": max_rounds, "history": history}
+
+
+# ═══════════════════════════════════════════════════════════ 2. 计划审计（对抗）
+def audit(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """审 `refute` 是不是真能证伪——只判可观测性与方向，不判真假（无证据）。
+
+    典型毛病：`accept` 和 `refute` 用同一个 key、同一个算子，等于"通过条件"和
+    "推翻条件"重合，那条反证永远不会独立成立。这类问题 `validate` 查不出，
+    必须单独审一遍。
+    """
+    problems: List[str] = []
+    for n in plan.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        nid = n.get("id")
+        acc = n.get("accept") if isinstance(n.get("accept"), dict) else {}
+        for r in n.get("refute") or []:
+            if not isinstance(r, dict):
+                problems.append(f"{nid}: refute 项不是对象")
+                continue
+            key = r.get("key")
+            if not key:
+                problems.append(f"{nid}: refute 缺 key")
+                continue
+            if r.get("op") not in OPS:
+                problems.append(f"{nid}: refute.op 非法 {r.get('op')}")
+            if acc.get("key") == key and acc.get("op") == r.get("op"):
+                problems.append(
+                    f"{nid}: refute 与 accept 同 key 同算子（{key} {r.get('op')}），"
+                    f"重复条件不构成反证")
+    return {"ok": not problems, "problems": problems}
+
+
+# ═══════════════════════════════════════════════════════════ 3. 多采样 + 验后选优
+def score(plan: Dict[str, Any]) -> float:
+    """合格计划的打分：并行宽度（省时）+ 带 check 的节点占比（可跑）。
+
+    只在 `validate` 通过的图上用——**先验后选**，否则是在一堆错图里挑"最像对的"。
+    """
+    nodes = plan.get("nodes") or []
+    if not nodes:
+        return 0.0
+    width = validate(plan).get("parallel_width") or 1
+    checked = sum(1 for n in nodes if isinstance(n, dict) and n.get("check")) / len(nodes)
+    return round(0.5 * width + 0.5 * checked, 3)
+
+
+def sample(creator: Any, n: int = 3, goal: str = "") -> Dict[str, Any]:
+    """让 planner 出 n 份图，先用 `validate` 淘汰，再按 `score` 选最优。
+
+    `creator(goal, i) -> plan`。不合格的候选保留错误（便于 `refine` 回灌），
+    但不参与选优——投票不能替代校验。
+    """
+    cands: List[Dict[str, Any]] = []
+    for i in range(n):
+        try:
+            p = creator(goal, i)
+        except Exception as e:                                    # noqa: BLE001
+            cands.append({"index": i, "ok": False, "score": None,
+                          "errors": [f"{type(e).__name__}: {e}"]})
+            continue
+        res = validate(p)
+        cands.append({"index": i, "ok": res["ok"],
+                      "score": score(p) if res["ok"] else None,
+                      "errors": res["errors"], "plan": p, "waves": res["waves"]})
+    good = [c for c in cands if c["ok"]]
+    best = max(good, key=lambda c: c["score"]) if good else None
+    return {"ok": best is not None, "best": best, "candidates": cands}
