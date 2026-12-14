@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional
 
 from .client import HubClient
 from .dbmanager import DBClient
+from .frameworks import closure
 from .guard import GUARD, normalize as _guard_normalize
 from .pipelines import PIPELINES
 
@@ -290,6 +291,15 @@ class Coordinator:
         # 必须在 _finish 之前：否则客户端看到终态就去读 manifest，会读到旧哈希。
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
+        # 收口闸门：契约没过、或没长出知识，就不能报成功——只判 step succeeded 不够。
+        contract = spec.get("contract")
+        hypotheses = spec.get("hypotheses") or (spec.get("params") or {}).get("hypotheses")
+        if contract is not None or hypotheses:
+            verdict = closure.check(contract, hypotheses)
+            with self._lock:
+                self._runs[run_id]["closure"] = verdict
+            if not failed and not verdict["ok"]:
+                failed = True
         self._finish(run_id, "failed" if failed else "succeeded")
 
     # ---------- 自动回流（判不过 → 打回上游重做，轮次封顶） ----------

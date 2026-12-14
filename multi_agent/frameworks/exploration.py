@@ -59,6 +59,8 @@ DEFAULTS: Dict[str, Any] = {
     "breadth": 3,
     "depth": 2,
     "max_evals": 12,
+    # 同一评估重复几次取均值：单次波动大时，一次好运不该变成结论
+    "repeat": 1,
     "ucb_c": 1.2,
     "prune_below": None,
     "timeout_s": 300,
@@ -75,7 +77,7 @@ TRIGGERS: tuple = (
 _KEYS = set(DEFAULTS)
 
 _INT_BOUNDS = {"breadth": (1, 12), "depth": (1, 6), "max_evals": (1, 500),
-               "timeout_s": (1, 86400)}
+               "repeat": (1, 5), "timeout_s": (1, 86400)}
 _FLOAT_BOUNDS = {"ucb_c": (0.0, 10.0), "prune_below": (None, None)}
 
 
@@ -167,7 +169,8 @@ def _as_int(value: Any) -> int:
 def _node(spec: Any, depth: int, parent: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return {"id": "", "spec": spec, "depth": depth, "parent": parent,
             "children": [], "visits": 0, "value": 0.0, "total": 0.0,
-            "evaluations": 0, "ok": None, "score": None, "pruned": False,
+            "evaluations": 0, "ok": None, "score": None, "score_std": 0.0,
+            "scores": [], "objectives": {}, "pruned": False,
             "expanded": False, "reasons": [], "detail": {}, "expand_error": None,
             # 成功判定不看这些分，只看"有没有回答原问题 / 长出知识"
             "answered": False, "new_facts": 0, "refuted": 0}
@@ -183,41 +186,99 @@ def _ucb(node: Dict[str, Any], parent_visits: int, c: float) -> float:
 
 
 def _evaluate(node: Dict[str, Any], evaluate: Callable[[Any], Dict[str, Any]],
-              prune_below: Optional[float]) -> Dict[str, Any]:
-    try:
-        raw = evaluate(node["spec"])
-    except Exception as e:                                       # noqa: BLE001
-        node.update(ok=False, score=0.0, pruned=True, evaluations=1,
-                    reasons=[f"验证器报错：{type(e).__name__}: {e}"])
+              prune_below: Optional[float], repeat: int = 1) -> Dict[str, Any]:
+    """跑 `repeat` 次评估并取均值：单次分数波动大时，一次好运不该变成结论。
+
+    `ok` 按多数票；`score` 取均值、`score_std` 记标准差——剪枝与择优都看均值，
+    标准差同时留档，便于事后判断"这条分支是不是纯噪声"。
+    """
+    times = max(1, int(repeat))
+    raws: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for _ in range(times):
+        try:
+            raw = evaluate(node["spec"])
+        except Exception as e:                                       # noqa: BLE001
+            errors.append(f"验证器报错：{type(e).__name__}: {e}")
+            continue
+        if not isinstance(raw, dict):
+            errors.append(f"验证器必须返回对象，当前 {type(raw).__name__}")
+            continue
+        raws.append(raw)
+    if not raws:
+        node.update(ok=False, score=0.0, score_std=0.0, scores=[], evaluations=1,
+                    pruned=True, reasons=errors[:3] or ["没有取得任何有效评估"])
         return node
-    if not isinstance(raw, dict):
-        node.update(ok=False, score=0.0, pruned=True, evaluations=1,
-                    reasons=[f"验证器必须返回对象，当前 {type(raw).__name__}"])
-        return node
-    score = raw.get("score")
-    ok = raw.get("ok")
-    if ok is None:
-        ok = score is not None
-    try:
-        score = float(score) if score is not None else 0.0
-    except (TypeError, ValueError):
-        score = 0.0
-    reasons = raw.get("reasons") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
-    pruned = (not ok) or (prune_below is not None and score < prune_below)
-    # 多目标结果：`detail` 原样保留，不折进 `score`——折了又变成单目标。
-    detail = raw.get("detail")
-    if detail is None:
-        detail = raw.get("details")
+    scores: List[float] = []
+    for raw in raws:
+        try:
+            scores.append(float(raw.get("score")))
+        except (TypeError, ValueError):
+            scores.append(0.0)
+    ok_votes = [bool(raw.get("ok", raw.get("score") is not None)) for raw in raws]
+    ok = sum(ok_votes) * 2 > len(ok_votes)
+    mean = sum(scores) / len(scores)
+    std = (sum((x - mean) ** 2 for x in scores) / len(scores)) ** 0.5
+    reasons: List[str] = []
+    for raw in raws:
+        r = raw.get("reasons") or []
+        if isinstance(r, str):
+            r = [r]
+        reasons.extend(r)
+    if errors:
+        reasons = errors[:2] + reasons
+    objectives: Dict[str, float] = {}
+    for raw in raws:
+        obj = raw.get("objectives")
+        if isinstance(obj, dict):
+            objectives = {str(k): float(v) for k, v in obj.items()
+                          if isinstance(v, (int, float))}
+    pruned = (not ok) or (prune_below is not None and mean < prune_below)
+    detail = raws[-1].get("detail", raws[-1].get("details"))
     if not isinstance(detail, dict):
         detail = {"value": detail} if detail is not None else {}
-    node.update(ok=bool(ok), score=score, pruned=bool(pruned),
-                evaluations=1, reasons=list(reasons)[:5], detail=dict(detail),
-                answered=bool(raw.get("answered", False)),
-                new_facts=_as_int(raw.get("new_facts")),
-                refuted=_as_int(raw.get("refuted")))
+    node.update(ok=bool(ok), score=mean, score_std=std, scores=[round(x, 4) for x in scores],
+                objectives=objectives, pruned=bool(pruned), evaluations=times,
+                reasons=reasons[:5], detail=dict(detail),
+                answered=any(bool(r.get("answered")) for r in raws),
+                new_facts=max([_as_int(r.get("new_facts")) for r in raws] or [0]),
+                refuted=max([_as_int(r.get("refuted")) for r in raws] or [0]))
     return node
+
+
+def _pareto(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """不可支配解集（目标全部按"越大越好"处理，调用方负责把回撤取负）。
+
+    单标量 best 会把"高收益高回撤"与"低收益低回撤"折成一个数，折完就丢信息；
+    Pareto 把两者都留着，交给调用方按约束裁。
+    """
+    cands = [n for n in nodes
+             if n["evaluations"] and n["ok"] and not n["pruned"] and n.get("objectives")]
+    out: List[Dict[str, Any]] = []
+    for n in cands:
+        dominated = False
+        for m in cands:
+            if m is n:
+                continue
+            keys = set(n["objectives"]) & set(m["objectives"])
+            if not keys:
+                continue
+            better_eq = all(m["objectives"][k] >= n["objectives"][k] for k in keys)
+            strictly = any(m["objectives"][k] > n["objectives"][k] for k in keys)
+            if better_eq and strictly:
+                dominated = True
+                break
+        if not dominated:
+            out.append(n)
+    # 同一份 spec 可能经不同路径反复到达：前沿里只留一份，按 objectives 去重
+    seen, uniq = set(), []
+    for n in out:
+        key = repr(sorted((k, round(v, 6)) for k, v in (n.get("objectives") or {}).items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(n)
+    return uniq
 
 
 def _backprop(node: Dict[str, Any]) -> None:
@@ -250,7 +311,10 @@ def _summary(node: Dict[str, Any]) -> Dict[str, Any]:
             "visits": node["visits"], "value": round(node["value"], 4),
             "score": round(float(node["score"]), 4) if node["score"] is not None else None,
             "ok": node["ok"], "pruned": node["pruned"], "expanded": node["expanded"],
-            "evaluations": node["evaluations"], "reasons": list(node["reasons"]),
+            "evaluations": node["evaluations"],
+            "score_std": round(float(node.get("score_std") or 0.0), 4),
+            "objectives": dict(node.get("objectives") or {}),
+            "reasons": list(node["reasons"]),
             "detail": dict(node.get("detail") or {}),
             "answered": node.get("answered", False),
             "new_facts": node.get("new_facts", 0),
@@ -284,6 +348,7 @@ def search(expand: Callable[[Any, int, Dict[str, Any]], List[Any]],
     cfg = globals()["settings"](settings)
     breadth, depth = int(cfg["breadth"]), int(cfg["depth"])
     max_evals, c = int(cfg["max_evals"]), float(cfg["ucb_c"])
+    repeat = int(cfg.get("repeat") or 1)
     prune_below, timeout_s = cfg.get("prune_below"), cfg.get("timeout_s")
 
     t0 = time.monotonic()
@@ -295,8 +360,8 @@ def search(expand: Callable[[Any, int, Dict[str, Any]], List[Any]],
 
     if root is not None:
         root_node.update(id="n0")
-        _evaluate(root_node, evaluate, prune_below)
-        evals += 1
+        _evaluate(root_node, evaluate, prune_below, repeat)
+        evals += repeat
         _backprop(root_node)
         if root_node["pruned"]:
             pruned += 1
@@ -327,8 +392,8 @@ def search(expand: Callable[[Any, int, Dict[str, Any]], List[Any]],
             child["id"] = f"n{len(nodes)}"
             nodes.append(child)
             parent["children"].append(child)
-            _evaluate(child, evaluate, prune_below)
-            evals += 1
+            _evaluate(child, evaluate, prune_below, repeat)
+            evals += repeat
             made += 1
             _backprop(child)
             if child["pruned"]:
@@ -368,7 +433,11 @@ def search(expand: Callable[[Any, int, Dict[str, Any]], List[Any]],
                   "depth_reached": max((n["depth"] for n in nodes), default=0),
                   "elapsed_s": round(time.monotonic() - t0, 3),
                   "stopped": stopped or ("budget" if evals >= max_evals else "exhausted")},
-        "budget": {k: cfg[k] for k in ("breadth", "depth", "max_evals", "ucb_c",
+        "pareto": [{"id": n["id"], "score": round(float(n["score"]), 4),
+                    "objectives": dict(n.get("objectives") or {}),
+                    "score_std": round(float(n.get("score_std") or 0.0), 4),
+                    "spec": n["spec"]} for n in _pareto(nodes)],
+        "budget": {k: cfg[k] for k in ("breadth", "depth", "max_evals", "repeat", "ucb_c",
                                        "prune_below", "timeout_s")},
     }
 

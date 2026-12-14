@@ -36,11 +36,13 @@ class HypothesisError(ValueError):
 
 
 def make(claim: str, test: str, falsify_if: str, *,
-         kind: str = "claim", refs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+         kind: str = "claim", refs: Optional[Sequence[str]] = None,
+         contradicts: Optional[str] = None) -> Dict[str, Any]:
     """建一条假设并立刻校验；不合法直接抛，不留一条"看起来像假设"的空壳。"""
     h = {"claim": (claim or "").strip(), "test": (test or "").strip(),
          "falsify_if": (falsify_if or "").strip(), "kind": kind,
-         "refs": list(refs or []), "status": "pending", "evidence": [],
+         "refs": list(refs or []), "contradicts": contradicts,
+         "status": "pending", "evidence": [],
          "missing": [], "note": ""}
     issues = validate(h)
     if issues:
@@ -91,6 +93,22 @@ def resolve(h: Dict[str, Any], status: str, *, evidence: Any = None,
     return out
 
 
+def conflicts(hypotheses: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """互斥假设同时成立 = 证据冲突：至少有一条是错的，不能两边都算知识。"""
+    hs = list(hypotheses or [])
+    by_claim = {h.get("claim"): h for h in hs}
+    out: List[Dict[str, Any]] = []
+    for h in hs:
+        rival = h.get("contradicts")
+        if not rival or rival not in by_claim:
+            continue
+        r = by_claim[rival]
+        if h.get("status") == "supported" and r.get("status") == "supported":
+            out.append({"claims": [h.get("claim"), r.get("claim")],
+                        "note": "两条互斥假设同时成立：先核证据，不要两边都当结论"})
+    return out
+
+
 def knowledge(hypotheses: Sequence[Dict[str, Any]], *, new_facts: int = 0) -> Dict[str, Any]:
     """把一批假设结案情况折成"有没有长知识"的判定。
 
@@ -103,13 +121,17 @@ def knowledge(hypotheses: Sequence[Dict[str, Any]], *, new_facts: int = 0) -> Di
     i = sum(1 for h in hs if h.get("status") == "inconclusive")
     p = sum(1 for h in hs if h.get("status", "pending") == "pending")
     closed = s + r
-    if closed:
+    cs = conflicts(hs)
+    if cs:
+        verdict = "conflict"
+    elif closed:
         verdict = "answered_question"
     elif i or p:
         verdict = "new_knowledge" if (new_facts > 0) else "no_gain"
     else:
         verdict = "no_gain"
     return {"total": len(hs), "supported": s, "refuted": r, "inconclusive": i,
+            "conflicts": cs,
             "pending": p, "answered": closed > 0, "new_facts": int(new_facts),
             "verdict": verdict}
 
