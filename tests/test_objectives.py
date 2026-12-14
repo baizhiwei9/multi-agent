@@ -64,3 +64,22 @@ def test_utility_penalizes_near_constraint():
     # 两者收益不同，但"贴约束"的额外惩罚必须存在：同收益下 edge 更低
     edge = dict(CANDS[2]); safe = dict(CANDS[2], mdd=15.0)
     assert spec.utility(safe, [safe, edge]) > spec.utility(edge, [safe, edge])
+
+
+def test_missing_hard_constraint_is_not_feasible():
+    spec = ObjectiveSpec(metrics=[Metric("full")],
+                         constraints=[Constraint("mdd", "<=", 25)])
+    rec = {"name": "missing_mdd", "full": 20.0}
+    assert spec.feasible(rec) is False
+    assert "mdd=missing" in spec.violations(rec)[0]
+
+
+def test_pareto_preference_skips_records_missing_metrics():
+    spec = ObjectiveSpec(metrics=[Metric("full"), Metric("mdd", "min")],
+                         constraints=[Constraint("mdd", "<=", 25)],
+                         mode="pareto")
+    recs = [{"name": "a", "full": 10.0, "mdd": 20.0},
+            {"name": "b", "full": 20.0}]
+    # b 缺 mdd，不能因 KeyError 把选择器打崩。
+    chosen = spec.select(recs, preference={"full": 1.0, "mdd": 1.0})
+    assert chosen is not None

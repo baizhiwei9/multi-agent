@@ -349,3 +349,16 @@ def test_strict_env_flags_empty_result(stack, monkeypatch):
     snap = coord.wait(coord.start(spec, {})["run_id"], timeout=15)
     assert snap["state"] == "failed"
     assert snap["steps"]["fetch"]["guard"]["verdict"] == "missing"
+
+
+def test_require_nonempty_scalar_is_not_missing():
+    """strict 的非空检查不能把合法标量结果当成缺少列表。"""
+    assert evaluate("done", {"require_nonempty": True})["ok"]
+    assert evaluate(123, {"require_nonempty": True})["ok"]
+    assert not evaluate("", {"require_nonempty": True})["ok"]
+
+
+def test_forbid_estimate_scalar_still_scans_text():
+    assert evaluate("done", {"forbid_estimate": True})["ok"]
+    v = evaluate("其余按比例推算", {"forbid_estimate": True})
+    assert not v["ok"] and v["verdict"] == "drift"

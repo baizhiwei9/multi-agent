@@ -370,6 +370,18 @@ def _checks_of(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
     return []
 
 
+_SHAPE_KEYS = ("path", "min", "target", "unique_by", "required", "sources")
+
+
+def _shape_requested(spec: Dict[str, Any]) -> bool:
+    """只有真的声明了列表形状约束时才要求结果是列表。
+
+    `require_nonempty` / `forbid_estimate` 对字符串、数字等标量结果同样有效；
+    不能因为没取到列表就把正常标量步骤误判成 missing。
+    """
+    return any(key in spec for key in _SHAPE_KEYS)
+
+
 def evaluate(result: Any, spec: Any = None) -> Dict[str, Any]:
     """跑一遍验证器，返回 `{ok, verdict, code, message, findings}`。
 
@@ -418,13 +430,14 @@ def evaluate(result: Any, spec: Any = None) -> Dict[str, Any]:
             else:
                 findings.append(_fail("missing", f"未知检查类型 {kind!r}"))
     else:
-        items, bad = _check_shape(result, spec)
-        findings.extend(x for x in (bad,) if x)
-        if items is not None:
-            findings.extend(x for x in (_check_min(items, spec),
-                                        _check_unique(items, spec),
-                                        _check_required(items, spec),
-                                        _check_sources(items, spec)) if x)
+        if _shape_requested(spec):
+            items, bad = _check_shape(result, spec)
+            findings.extend(x for x in (bad,) if x)
+            if items is not None:
+                findings.extend(x for x in (_check_min(items, spec),
+                                            _check_unique(items, spec),
+                                            _check_required(items, spec),
+                                            _check_sources(items, spec)) if x)
         findings.extend(x for x in (_check_forbid(result, spec),
                                     _check_estimate(result, spec),
                                     _check_call_count(result, spec)) if x)

@@ -52,6 +52,9 @@ class ObjectiveSpec:
         out = []
         for c in self.constraints:
             if c.name not in rec:
+                # 硬约束指标缺失 = 无法证明满足，不能当作通过。
+                if c.hard:
+                    out.append(f"{c.name}=missing 不满足硬约束")
                 continue
             v = float(rec[c.name])
             ok = {"<=": v <= c.value, ">=": v >= c.value,
@@ -128,11 +131,16 @@ class ObjectiveSpec:
                 # 偏好 = 指标权重，在 Pareto 前沿上做加权
                 best, best_v = None, -1e18
                 for r in front:
-                    v = sum(preference.get(m.name, 0.0) *
-                            self._norm(m.name, float(r[m.name]),
-                                       min(float(x[m.name]) for x in front),
-                                       max(float(x[m.name]) for x in front))
-                            for m in self.metrics if m.name in r)
+                    score = 0.0
+                    for m in self.metrics:
+                        if m.name not in r:
+                            continue
+                        vals = [float(x[m.name]) for x in front if m.name in x]
+                        if not vals:
+                            continue
+                        score += preference.get(m.name, 0.0) * self._norm(
+                            m.name, float(r[m.name]), min(vals), max(vals))
+                    v = score
                     if v > best_v:
                         best, best_v = r, v
                 return best
