@@ -258,6 +258,11 @@ class Coordinator:
                     if (run["steps"].get(name) or {}).get("reflow_round"):
                         params = dict(params or {})
                         params["_reflow"] = dict(ctx.get("reflow") or {})
+                    # 项目级并行口径落到每一次 LLM 工具调用；步骤自己显式给了就不覆盖
+                    par = (spec.get("parallel") or {})
+                    if isinstance(params, dict):
+                        params.setdefault("parallel_tools", par.get("tool_calls", 1))
+                        params.setdefault("only_readonly", par.get("only_readonly", True))
                 except Exception as e:  # noqa: BLE001
                     task = {"state": "failed",
                             "error": {"code": "submit_error", "message": str(e)}}
@@ -433,9 +438,12 @@ class Coordinator:
 
         多轮循环的轮次之间有数据依赖，轮间必须串行；能并行的只有同一波内
         互不依赖的步骤。所以这里配的不是"并行开关"，而是"在飞上限"。
-        优先级：pipeline 的 `concurrency` > 环境变量 MULTI_AGENT_MAX_INFLIGHT > 1。
+        优先级：pipeline 的 `concurrency` > 项目 `parallel.waves` > 环境变量 > 1。
+        后者是项目级声明（`Project.default_params["parallel"]`），不声明就是 1。
         """
         value = (spec or {}).get("concurrency")
+        if value is None:
+            value = ((spec or {}).get("parallel") or {}).get("waves")
         if value is None:
             value = os.environ.get("MULTI_AGENT_MAX_INFLIGHT") or 1
         try:
