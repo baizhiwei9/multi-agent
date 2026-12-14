@@ -18,3 +18,12 @@ def test_make_defaults_are_empty():
     assert h["experiment_id"] == ""
     assert h["routes"] == []
     assert h["meta"] == {}
+
+
+def test_english_action_words_and_case_insensitive_validation():
+    h = make(
+        "A regime-aware mixture should reduce drawdown",
+        "Run shadow version; implement dynamic volatility thresholds and measure MDD",
+        "Full return <= 10 or MDD >= 20",
+    )
+    assert h["claim"] and h["test"]
