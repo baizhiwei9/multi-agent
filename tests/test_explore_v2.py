@@ -2,7 +2,7 @@
 import pytest
 
 from multi_agent.frameworks import closure, contract, hypothesis
-from multi_agent.frameworks import exploration as EX
+from multi_agent.projects.researcher import exploration as EX
 
 
 def test_repeat_measures_and_records_spread():

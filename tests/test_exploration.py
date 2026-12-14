@@ -4,8 +4,9 @@
 """
 import pytest
 
-from multi_agent.frameworks import exploration as EX
+from multi_agent.projects.researcher import exploration as EX
 from multi_agent import plan_graph as PG
+from multi_agent.projects.researcher import plan_search as PS
 
 
 # ---------------------------------------------------------------- 开关
@@ -179,7 +180,7 @@ def test_plan_search_prunes_bad_plans():
             return {"nodes": [{"id": "x"}]}          # 缺 accept/refute → 拒收
         return _plan(width=1 if i % 2 else 2)
 
-    out = PG.search(creator, goal="找一份能跑的计划", breadth=3, depth=2, max_evals=9)
+    out = PS.search(creator, goal="找一份能跑的计划", breadth=3, depth=2, max_evals=9)
     assert out["ok"] is True
     assert all(n["score"] is None or n["score"] >= 0 for n in out["nodes"])
     assert out["stats"]["pruned"] >= 1
@@ -187,12 +188,12 @@ def test_plan_search_prunes_bad_plans():
 
 
 def test_plan_search_accepts_two_arg_creator():
-    out = PG.search(lambda goal, i: _plan(width=1 + i % 2), goal="g",
+    out = PS.search(lambda goal, i: _plan(width=1 + i % 2), goal="g",
                     breadth=2, depth=1, max_evals=4)
-    assert out["ok"] and out["triggered_by"] == "plan_graph.search"
+    assert out["ok"] and out["triggered_by"] == "researcher.plan_search"
 
 
 def test_plan_search_no_valid_plan_reports_false():
-    out = PG.search(lambda goal, i: {"nodes": []}, goal="g",
+    out = PS.search(lambda goal, i: {"nodes": []}, goal="g",
                     breadth=2, depth=1, max_evals=3)
     assert out["ok"] is False and out["best"] is None
