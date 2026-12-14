@@ -202,7 +202,15 @@ def _collect_via_cli(codes: List[str], concurrency: int, timeout: Optional[float
                 "failed": {c: f"找不到 DataHub：请设置 {DATAHUB_ROOT_ENV}" for c in codes},
                 "skipped": {}, "elapsed_s": 0.0, "groups": {}, "complete": True,
                 "error": f"找不到 DataHub：请设置 {DATAHUB_ROOT_ENV} 或安装 data_hub"}
-    from data_hub.core.private_edb import PKG as _AK_PKG
+    try:
+        from data_hub.core.private_edb import PKG as _AK_PKG
+    except Exception as exc:  # noqa: BLE001 - 旧版 data_hub 没有 PKG/私有桥
+        return {"requested": len(codes), "ok": [],
+                "failed": {c: "DataHub 私有桥不可用，需升级 datahub-multi-tier" for c in codes},
+                "skipped": {}, "elapsed_s": 0.0, "groups": {}, "complete": False,
+                "error": ("data_hub.core.private_edb 不可用"
+                          f"（{type(exc).__name__}: {str(exc)[:160]}）；"
+                          "请升级 datahub-multi-tier 到含 PKG/collect_refresh 的版本")}
     cmd = [sys.executable, "-m", _AK_PKG + ".edb", "collect",
            "--codes", ",".join(codes), "--json",
            "--concurrency", str(concurrency), "--retries", str(retries)]

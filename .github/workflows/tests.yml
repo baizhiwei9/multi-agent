@@ -74,3 +74,31 @@ jobs:
             exit 1
           fi
           echo "0 skipped"
+
+  browser:
+    # web_run 的核心承诺（真 chromium 截图、with_js 抓 console）在无浏览器环境里只会走
+    # degraded 分支；单开一个装了 chromium 的 job，避免「CI 绿 = 截图从没验证过」。
+    name: browser (playwright chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 装 playwright + chromium
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[flow]" pytest playwright
+          python -m playwright install --with-deps chromium
+
+      - name: 跑浏览器核心路径
+        run: |
+          set -o pipefail
+          python -m pytest tests/test_tools_web.py -q -p no:warnings -rs | tee browser.log
+          if grep -qE '^SKIPPED' browser.log; then
+            echo "::error::浏览器 job 里仍出现 skip"
+            grep -E '^SKIPPED' browser.log
+            exit 1
+          fi

@@ -32,6 +32,7 @@ from multi_agent.frameworks.netdev.framework import BugWatchFramework  # noqa: E
 from multi_agent.integrations import game_server_bugfix as BF           # noqa: E402
 from multi_agent.integrations import game_server_dev as DEV             # noqa: E402
 from multi_agent.integrations.game_server_audit import audit_code       # noqa: E402
+from multi_agent.integrations import plan_audit                        # noqa: E402
 from multi_agent.integrations.supervisor import assign                  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -177,7 +178,11 @@ def main() -> int:
           len(workstreams) == 1 and any(e.get("file") == "server/auth.py" for e in edits),
           f"workstreams={len(workstreams)} edits={len(edits)}")
 
-    asg = assign({"workstreams": workstreams})
+    gate_c = plan_audit.gate({"items": workstreams})
+    check("C5a 规划已冻结（判据可机器判定）",
+          gate_c.get("frozen") is True,
+          str(gate_c.get("reason") or gate_c.get("message") or ""))
+    asg = assign({"workstreams": workstreams, "plan_gate": gate_c})
     check("C5 经理派单给 dev/implement",
           asg.get("count") == 1
           and asg["assignments"][0].get("capability") == "dev"

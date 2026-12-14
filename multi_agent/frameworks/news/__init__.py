@@ -21,3 +21,10 @@ from .framework import NewsWatchFramework
 
 __all__ = ["NewsCollector", "NullNewsCollector", "DataHubNewsCollector",
            "RuleNewsCollector", "StaticNewsCollector", "NewsWatchFramework"]
+
+# ── 加载即注册：新闻类判据与口径挂进 core（不加载本包的任务看不到它们）
+from . import checks as _checks  # noqa: E402
+from . import profiles as _profiles  # noqa: E402
+
+_checks.register()
+_profiles.register_all()

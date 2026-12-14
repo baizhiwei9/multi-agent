@@ -26,6 +26,9 @@
 """
 from __future__ import annotations
 
+# 辩论属文本论证类：加载新闻框架以注册引用/时效/通稿类判据与口径
+from ..frameworks import news as _news_pkg  # noqa: F401
+
 import json
 import re
 from typing import Any, Dict, List, Optional, Tuple

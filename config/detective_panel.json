@@ -89,7 +89,7 @@
     "name": "审计/风控"
   },
   "tool_roles": {
-    "_doc": "工具席的模型开关（读取器见 multi_agent/frameworks/tool_roles.py）。工具席靠规则、取数、算术出结论，不靠论证，所以 llm 一律 false=0 token：verifier 把证伪条件排到财务日历；event_study 算事件窗超额；scenario 按概率加权合成。llm:true 才允许再调一档模型做增强（默认关）。profile 是「哪天要开用哪档」的占位，关着不产生调用。未登记的角色按关处理。",
+    "_doc": "工具席的模型开关（读取器见 multi_agent/frameworks/tool_roles.py）。工具席靠规则、取数、算术出结论，不靠论证，所以 llm 一律 false=0 token：verifier 把证伪条件排到财务日历；event_study 算事件窗超额；scenario 按概率加权合成。llm:true 才允许再调一档模型做增强（默认关）。profile 是「哪天要开用哪档」的占位，关着不产生调用。未登记的角色按关处理。event_study.max_baskets 是报告渲染上限（最多列几个篮子，缺省 8，只影响排版、不影响算数）。",
     "verifier": {
       "name": "验证官",
       "path": "rule",
@@ -100,7 +100,8 @@
       "name": "事件研究官",
       "path": "algo",
       "profile": "chat",
-      "llm": false
+      "llm": false,
+      "max_baskets": 8
     },
     "scenario": {
       "name": "情景合成官",

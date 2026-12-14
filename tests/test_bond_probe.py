@@ -10,9 +10,17 @@ from examples.detective_panel import bond_probe
 
 
 def _missing_dep(exc: Exception) -> bool:
+    """只认「数据包缺失」：别的 ModuleNotFoundError 是真 bug，不许被当成环境问题。"""
+    name = str(getattr(exc, "name", "") or "")
     text = str(exc)
-    return ("data_hub" in text or "ak_data" in text
-            or "ModuleNotFoundError" in text or "No module named" in text)
+    return (name.split(".")[0] in ("data_hub", "ak_data")
+            or "data_hub" in text or "ak_data" in text)
+
+
+def test_missing_dep_只认数据包缺失():
+    assert _missing_dep(ModuleNotFoundError("No module named 'data_hub'", name="data_hub"))
+    assert _missing_dep(ModuleNotFoundError("No module named 'ak_data'", name="ak_data"))
+    assert not _missing_dep(ModuleNotFoundError("No module named 'requests'", name="requests"))
 
 
 def test_decide_needs_fund_direction_for_signal():

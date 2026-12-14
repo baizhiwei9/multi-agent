@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from multi_agent.integrations import batch
@@ -50,6 +52,32 @@ def test_collect_normalizes_failed(monkeypatch):
     assert res["ok"] == ["A"]
     assert res["failed"] == {"B": "TimeoutError: 单 key 超时 90s"}
     assert res["skipped"] == {"C": "无数据源"}
+
+
+def test_旧版datahub_私有桥缺PKG_返回结构化错误(tmp_path, monkeypatch):
+    """旧版 data_hub 没有 PKG/collect_refresh 时不许抛 ImportError，必须写清要升级。"""
+    root = tmp_path / "dh"
+    pkg = root / "data_hub" / "core"
+    pkg.mkdir(parents=True)
+    (root / "data_hub" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg.parent / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "private_edb.py").write_text(
+        "def get_series(series_id):\n    return None\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setattr(batch, "_import_refresh", lambda: None)
+    monkeypatch.setattr(batch, "_datahub_root", lambda: root)
+
+    try:
+        res = batch.collect(["CN.RRR"])
+    finally:
+        # 假 data_hub 会被 import 进 sys.modules；必须直接 pop（monkeypatch.delitem
+        # 会在 teardown 把假模块恢复回来），否则污染后续 bond_probe 等用例
+        for name in ("data_hub.core.private_edb", "data_hub.core", "data_hub"):
+            sys.modules.pop(name, None)
+    assert res["complete"] is False
+    assert "PKG" in res["error"] and "升级" in res["error"]
+    assert "CN.RRR" in res["failed"]
 
 
 def test_collect_empty_is_noop():

@@ -46,13 +46,19 @@ BUGFIX_FLOW: Dict[str, Any] = {
                     "llm": "${params.use_llm}"},
          "depends_on": ["locate"], "timeout_s": 300},
 
-        # 5) 经理派单：把补丁方案分给开发（谁干、干什么、验收什么）
-        {"name": "dispatch", "capability": "supervisor", "action": "assign",
-         "params": {"workstreams": "${steps.propose.result.workstreams}",
-                    "capability": "dev", "action": "implement"},
+        # 5) 规划裁决：派单前先冻结草图（判据可机器判定才放行）
+        {"name": "plan_gate", "capability": "supervisor", "action": "plan_gate",
+         "params": {"draft": {"items": "${steps.propose.result.workstreams}"}},
          "depends_on": ["propose"]},
 
-        # 6) 开发：应用 edits 到工作副本，出补丁 + 语法检查
+        # 6) 经理派单：拿冻结件+同一版 workstreams 才派；指纹不一致直接拒
+        {"name": "dispatch", "capability": "supervisor", "action": "assign",
+         "params": {"workstreams": "${steps.propose.result.workstreams}",
+                    "plan_gate": "${steps.plan_gate.result}",
+                    "capability": "dev", "action": "implement"},
+         "depends_on": ["plan_gate"]},
+
+        # 7) 开发：应用 edits 到工作副本，出补丁 + 语法检查
         {"name": "fix", "capability": "dev", "action": "implement",
          "foreach": {"from": "${steps.propose.result.workstreams}", "as": "ws", "max": 8},
          "params": {"workstream": "${ws}",
@@ -60,19 +66,19 @@ BUGFIX_FLOW: Dict[str, Any] = {
                     "out_dir": "${params.out_dir}"},
          "depends_on": ["dispatch"], "timeout_s": 600},
 
-        # 7) 经理：压送审件
+        # 8) 经理：压送审件
         {"name": "pack", "capability": "supervisor", "action": "pack",
          "params": {"payload": "${steps.fix.result}", "kind": "bugfix_bundle"},
          "depends_on": ["fix"]},
 
-        # 8) 审计官：读文档/协议/代码/迁移/配置（规则级，零 token）
+        # 9) 审计官：读文档/协议/代码/迁移/配置（规则级，零 token）
         {"name": "audit", "capability": "auditor", "action": "code",
          "params": {"repo_root": "${params.repo_root}",
                     "doc_root": "${params.doc_root}",
                     "level": "${params.audit_level}"},
          "depends_on": ["pack"], "timeout_s": 600},
 
-        # 9) 风控官：容量/回放/回滚/灰度/经济
+        # 10) 风控官：容量/回放/回滚/灰度/经济
         {"name": "gate", "capability": "server_risk", "action": "gate",
          "params": {"audit": "${steps.audit.result}",
                     "capacity": "${params.capacity}",
@@ -83,7 +89,7 @@ BUGFIX_FLOW: Dict[str, Any] = {
                     "strict": "${params.strict}"},
          "depends_on": ["audit"], "timeout_s": 300},
 
-        # 10) 经理台账
+        # 11) 经理台账
         {"name": "ledger", "capability": "supervisor", "action": "ledger",
          "params": {"pack": "${steps.pack.result}",
                     "entries": [
@@ -93,7 +99,7 @@ BUGFIX_FLOW: Dict[str, Any] = {
                          "chars": 0, "delivered": True}]},
          "depends_on": ["gate"]},
 
-        # 11) 报告官：修复报告 + 补丁 + 证据（没有 bug 时也要出"未发现 bug"的报告）
+        # 12) 报告官：修复报告 + 补丁 + 证据（没有 bug 时也要出"未发现 bug"的报告）
         {"name": "report", "capability": "report", "action": "build",
          "params": {"bugs": "${steps.bugs.result.bugs}",
                     "triage": "${steps.triage.result}",
@@ -108,7 +114,7 @@ BUGFIX_FLOW: Dict[str, Any] = {
                     "out_dir": "${params.out_dir}"},
          "depends_on": ["ledger"], "run_on_skipped": True},
 
-        # 12) 修复记录入库（唯一 DB 入口）
+        # 13) 修复记录入库（唯一 DB 入口）
         {"name": "store", "capability": "db", "action": "write",
          "params": {"collection": "game_bugfixes",
                      "key": "${params.ticket_id}:latest",

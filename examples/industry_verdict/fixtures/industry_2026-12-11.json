@@ -1,0 +1,65 @@
+{
+  "industry": "半导体",
+  "asof": "2026-12-11",
+  "note": "合成样例（非真实行情）：数字只为让四个判定值都能跑到——3 条支持、1 条反证、1 条缺数据。真实数请用 --live。",
+  "fetched": {
+    "prosperity": {
+      "metrics": {
+        "prosperity_delta": 0.8,
+        "ppi_yoy": 3.0,
+        "ppi_yoy_prev_year": 2.2,
+        "pmi": 49.4
+      },
+      "missing": [],
+      "source": "ak_data.edb CN.PPI.PROC.YOY+CN.PMI.NEW.ORDER（代理口径）",
+      "asof": "20261101",
+      "window": "20251101~20261101（同比边际）",
+      "note": "prosperity_delta = 最新 PPI 同比 − 去年同期（pp）"
+    },
+    "flow": {
+      "metrics": {
+        "net_amount": -65.4,
+        "rank": 71
+      },
+      "missing": [
+        "net_ratio"
+      ],
+      "source": "ak_data.edb CN.MARKET.INDUSTRY.FLOW（tushare:ths）",
+      "asof": "20261211",
+      "window": "20261211（单日横截面，90 个行业）",
+      "note": "net_amount 单位已折算亿元；该源 net_ratio 为空"
+    },
+    "valuation": {
+      "metrics": {
+        "pe_pct": 26.5,
+        "pe": 41.2
+      },
+      "missing": [],
+      "source": "data_hub hub_points:sw_index_valuation（801081）",
+      "asof": "20261208",
+      "window": "20260105~20261208（230个交易日，PE 分位）"
+    },
+    "policy": {
+      "metrics": {},
+      "missing": [
+        "policy_hits",
+        "policy_recent"
+      ],
+      "source": "data_hub.api.query('policy.events')（库内无该表）",
+      "asof": null,
+      "window": "近180天",
+      "note": "policy 事件表未落库"
+    },
+    "ranking": {
+      "metrics": {
+        "excess_return": 1.9,
+        "industry_return": 4.2,
+        "bench_return": 2.3
+      },
+      "missing": [],
+      "source": "data_hub sw_index_daily（801081）+ ak_data 000985.CSI",
+      "asof": "20261208",
+      "window": "20261110~20261208（20个交易日，对齐到共同末日）"
+    }
+  }
+}
