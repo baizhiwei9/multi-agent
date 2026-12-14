@@ -8,7 +8,7 @@
 import pytest
 
 from multi_agent.frameworks import contract, hypothesis
-from multi_agent.frameworks import exploration as EX
+from multi_agent.projects.researcher import exploration as EX
 
 
 # ---------- 1. 目标契约 ----------

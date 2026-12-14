@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from multi_agent.frameworks import exploration as EX      # noqa: E402
+from multi_agent.projects.researcher import exploration as EX      # noqa: E402
 
 
 # ═══════════════════════════════════════ 域一：策略收益研究（参数网格）
