@@ -248,3 +248,52 @@ def sample(creator: Any, n: int = 3, goal: str = "") -> Dict[str, Any]:
     good = [c for c in cands if c["ok"]]
     best = max(good, key=lambda c: c["score"]) if good else None
     return {"ok": best is not None, "best": best, "candidates": cands}
+
+
+# ═══════════════════════════════════════════════════════════ 4. 计划空间探索（可选）
+def search(creator: Any, goal: str = "", *, seed: Optional[Dict[str, Any]] = None,
+           breadth: int = 3, depth: int = 2, max_evals: int = 12,
+           ucb_c: float = 1.2) -> Dict[str, Any]:
+    """在计划空间里探索：**验不过即剪、分数沿父链回传、高分方向再展开一轮**。
+
+    和 `sample()` 的差别：`sample` 出 N 份、选一份就结束，分数不回传、不下钻；
+    这里借 `frameworks/exploration` 的 UCB 选择，把已探过且高分的计划再派生
+    变体，直到预算/深度用尽或没有候选。
+
+    `creator(goal, i, parent) -> plan` 出计划；只接受两参的 creator 也能跑。
+    硬验证器就是本模块自己的 `validate` + `audit`——不合格的候选不进下一层，
+    也不参与选优，探索不能替代校验。
+
+    返回同 `frameworks.exploration.search()`：`{ok, best, nodes, stats, budget}`，
+    `best.path` 是从种子到最优计划的整条回溯链。
+    """
+    from .frameworks import exploration as ex
+
+    def evaluate(plan: Any) -> Dict[str, Any]:
+        if not isinstance(plan, dict):
+            return {"ok": False, "score": 0.0, "reasons": ["计划必须是对象"]}
+        res = validate(plan)
+        if not res["ok"]:
+            return {"ok": False, "score": 0.0, "reasons": list(res["errors"])[:5]}
+        bad = audit(plan)
+        if not bad["ok"]:
+            return {"ok": False, "score": 0.0, "reasons": list(bad["problems"])[:5]}
+        return {"ok": True, "score": score(plan), "reasons": []}
+
+    def expand(plan: Any, k: int, node: Dict[str, Any]) -> List[Any]:
+        out: List[Any] = []
+        for i in range(k):
+            try:
+                out.append(creator(goal, i, plan))
+            except TypeError:
+                out.append(creator(goal, i))
+            except Exception:                                      # noqa: BLE001
+                continue
+        return out
+
+    out = ex.search(expand, evaluate,
+                    settings={"enabled": True, "breadth": breadth, "depth": depth,
+                              "max_evals": max_evals, "ucb_c": ucb_c},
+                    root=seed)
+    out["triggered_by"] = "plan_graph.search"
+    return out
