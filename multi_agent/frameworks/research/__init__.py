@@ -14,8 +14,9 @@ from .explore import ExplorationLoop, ROUND_GOALS
 from .objective import ObjectiveContract, check_artifact, check_plan, demo_contract
 from .objectives import Constraint, Metric, ObjectiveSpec, default_spec
 from .provenance import SourceRecord, check_source, find_tasks
+from .ledger import CompletionLedger, StepRecord, StepSpec
 
 __all__ = ["LazinessAuditor", "RunRecord", "ExplorationLoop", "ROUND_GOALS",
            "ObjectiveContract", "check_plan", "check_artifact", "demo_contract",
            "Metric", "Constraint", "ObjectiveSpec", "default_spec",
-           "SourceRecord", "check_source", "find_tasks"]
+           "SourceRecord", "check_source", "find_tasks", "CompletionLedger", "StepRecord", "StepSpec"]
