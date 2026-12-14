@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional
 
 from .client import HubClient
 from .dbmanager import DBClient
+from .frameworks import closure
 from .pipelines import PIPELINES
 
 TERMINAL = ("succeeded", "failed", "canceled", "degraded")
@@ -288,6 +289,16 @@ class Coordinator:
         # 必须在 _finish 之前：否则客户端看到终态就去读 manifest，会读到旧哈希。
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
+        # 收口闸门：契约没过、或没长出知识，就不能报成功——只判 step succeeded 不够。
+        contract = spec.get("contract")
+        run_params = (self._runs.get(run_id) or {}).get("params") or {}
+        hypotheses = spec.get("hypotheses") or run_params.get("hypotheses")
+        if contract is not None or hypotheses:
+            verdict = closure.check(contract, hypotheses)
+            with self._lock:
+                self._runs[run_id]["closure"] = verdict
+            if not failed and not verdict["ok"]:
+                failed = True
         self._finish(run_id, "failed" if failed else "succeeded")
 
     # ---------- 断点续跑（对应 LangGraph 的 checkpointer） ----------
