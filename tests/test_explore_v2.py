@@ -69,3 +69,21 @@ def test_closure_passes_when_answered():
     h = hypothesis.make("动量能提收益", "跑 2025 回测算年化", "年化 < 10% 则否证")
     h = hypothesis.resolve(h, "refuted", evidence="年化 3.1% < 10%")
     assert closure.gate(c, [h])["knowledge"]["verdict"] == "answered_question"
+
+def test_repeat_cannot_exceed_max_evals_hard_cap():
+    """repeat 是一次评估的真实成本，不能把 max_evals 硬上限冲穿。"""
+    calls = {"n": 0}
+
+    def expand(spec, k, node):
+        return [{"x": spec or 1}, {"x": 2}] if spec is None else []
+
+    def evaluate(spec):
+        calls["n"] += 1
+        return {"ok": True, "score": 1.0}
+
+    out = EX.search(expand, evaluate, settings={
+        "enabled": True, "repeat": 3, "max_evals": 4, "breadth": 2, "depth": 2,
+    })
+    assert out["stats"]["evaluations"] <= 4
+    assert calls["n"] == out["stats"]["evaluations"]
+    assert out["stats"]["stopped"] == "budget"

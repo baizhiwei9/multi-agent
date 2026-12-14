@@ -348,7 +348,8 @@ def search(expand: Callable[[Any, int, Dict[str, Any]], List[Any]],
     cfg = globals()["settings"](settings)
     breadth, depth = int(cfg["breadth"]), int(cfg["depth"])
     max_evals, c = int(cfg["max_evals"]), float(cfg["ucb_c"])
-    repeat = int(cfg.get("repeat") or 1)
+    # `repeat` 也是一次评估的成本：不能因为一次 child 要重复 5 次就超掉硬预算。
+    repeat = max(1, min(int(cfg.get("repeat") or 1), max_evals))
     prune_below, timeout_s = cfg.get("prune_below"), cfg.get("timeout_s")
 
     t0 = time.monotonic()
@@ -385,7 +386,9 @@ def search(expand: Callable[[Any, int, Dict[str, Any]], List[Any]],
             specs = []
         made = 0
         for spec in specs[:breadth]:
-            if evals >= max_evals:
+            # 一次 child 评估会消耗 repeat 次 evaluate；剩余预算不够
+            # 一整组时直接收口，不能先跑再让 stats 超过 max_evals。
+            if evals + repeat > max_evals:
                 stopped = "budget"
                 break
             child = _node(spec, parent["depth"] + 1, parent)
