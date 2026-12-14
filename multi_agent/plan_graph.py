@@ -232,6 +232,9 @@ def sample(creator: Any, n: int = 3, goal: str = "") -> Dict[str, Any]:
 
     `creator(goal, i) -> plan`。不合格的候选保留错误（便于 `refine` 回灌），
     但不参与选优——投票不能替代校验。
+
+    `sample` 只展开一层、选完就结束。要"探过的高分计划再加深一轮"用
+    `search()`（接 `frameworks/exploration`，带 UCB 选择与分数回传）。
     """
     cands: List[Dict[str, Any]] = []
     for i in range(n):
