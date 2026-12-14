@@ -37,11 +37,24 @@ class HypothesisError(ValueError):
 
 def make(claim: str, test: str, falsify_if: str, *,
          kind: str = "claim", refs: Optional[Sequence[str]] = None,
-         contradicts: Optional[str] = None) -> Dict[str, Any]:
-    """建一条假设并立刻校验；不合法直接抛，不留一条"看起来像假设"的空壳。"""
+         contradicts: Optional[str] = None,
+         experiment_id: Optional[str] = None,
+         routes: Optional[Sequence[Dict[str, Any]]] = None,
+         meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """建一条假设并立刻校验；不合法直接抛，不留一条"看起来像假设"的空壳。
+
+    ``experiment_id`` / ``routes`` / ``meta`` 是通用证据链路：
+    * ``experiment_id``：这条假设要由哪个实验/候选配置来检验（应用层可填候选名）；
+    * ``routes``：该假设自己的多路证据（route/verdict）；
+    * ``meta``：调用方附加信息（模型、轮次、用途等），框架不解释。
+    三者必须原样带到 evaluate / ledger，不能在建假设时被丢掉。
+    """
     h = {"claim": (claim or "").strip(), "test": (test or "").strip(),
          "falsify_if": (falsify_if or "").strip(), "kind": kind,
          "refs": list(refs or []), "contradicts": contradicts,
+         "experiment_id": str(experiment_id or "").strip(),
+         "routes": [dict(r) for r in (routes or []) if isinstance(r, dict)],
+         "meta": dict(meta or {}),
          "status": "pending", "evidence": [],
          "missing": [], "note": ""}
     issues = validate(h)

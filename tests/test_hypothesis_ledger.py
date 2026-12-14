@@ -60,3 +60,20 @@ def test_summary_counts(tmp_path):
     led.record(_h("b"), "supported")
     led.record(_h("c"), "inconclusive")
     assert led.summary() == {"supported": 2, "inconclusive": 1}
+
+def test_evidence_link_fields_and_feedback(tmp_path):
+    led = HypothesisLedger(tmp_path / "h.jsonl")
+    h = {**_h("因子 A 有效"), "experiment_id": "cfg_a",
+         "routes": [{"route": "s1", "verdict": "supported"}]}
+    row = led.record(h, "inconclusive", scope="s", reason="待验",
+                     experiment_id="cfg_a", round_no=2,
+                     meta={"model": "deepseek-r1"})
+    assert row["experiment_id"] == "cfg_a"
+    assert row["round"] == 2
+    assert row["meta"] == {"model": "deepseek-r1"}
+    led.record(h, "supported", scope="s", reason="两段都改善",
+               experiment_id="cfg_a", round_no=2)
+    fb = led.feedback(scope="s", limit=10)
+    assert len(fb) == 1
+    assert fb[0]["verdict"] == "supported"
+    assert fb[0]["experiment_id"] == "cfg_a"
