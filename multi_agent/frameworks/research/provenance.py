@@ -57,7 +57,8 @@ def check_source(rec: SourceRecord, *,
     if not rec.repo_path or not os.path.isdir(rec.repo_path):
         add("no_repo", f"没有可用的仓库目录：{rec.repo_path!r}")
         return {"ok": False, "findings": findings}
-    if not os.path.isdir(os.path.join(rec.repo_path, ".git")):
+    git_marker = os.path.join(rec.repo_path, ".git")
+    if not (os.path.isdir(git_marker) or os.path.isfile(git_marker)):
         add("not_a_repo", f"{rec.repo_path} 不是 git 仓库（旧快照/压缩包）")
     if not rec.commit:
         add("no_commit", "没有记录 commit，无法证明跑的是哪一版")

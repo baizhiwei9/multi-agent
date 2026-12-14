@@ -35,3 +35,23 @@ def test_old_snapshot_without_git_is_rejected(tmp_path):
     rep=check_source(rec)
     codes={f["code"] for f in rep["findings"]}
     assert "not_a_repo" in codes and "no_task_json" in codes
+
+
+def test_check_source_accepts_git_worktree_file(tmp_path):
+    """git worktree 的 .git 是文件，不是目录，不能误判成非仓库。"""
+    from multi_agent.frameworks.research.provenance import SourceRecord, check_source
+
+    repo = tmp_path / "precious-task"
+    case = repo / "case" / "industry_rotation_dynamic"
+    case.mkdir(parents=True)
+    (repo / ".git").write_text("gitdir: /tmp/real-repo/.git/worktrees/precious\n", encoding="utf-8")
+    (case / "task.json").write_text(
+        '{"key":"industry_rotation_dynamic","title":"流形因子映射"}',
+        encoding="utf-8",
+    )
+    rec = SourceRecord(repo_path=str(repo), commit="abc1234",
+                       task_key="industry_rotation_dynamic",
+                       task_title="流形因子映射")
+    rep = check_source(rec)
+    assert not any(f["code"] == "not_a_repo" for f in rep["findings"])
+    assert rep["ok"] is True
