@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from .keywords import KeywordGroup, KeywordSet, judge_via_llm
 from .event_study import EventStudy
+from .research import ExplorationLoop, LazinessAuditor, RunRecord
 from .scenario import ScenarioBook
 
 __all__ = ["KeywordGroup", "KeywordSet", "judge_via_llm",
-           "EventStudy", "ScenarioBook"]
+           "EventStudy", "ScenarioBook",
+           "ExplorationLoop", "LazinessAuditor", "RunRecord"]
