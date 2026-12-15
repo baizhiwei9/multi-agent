@@ -36,6 +36,40 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 Handler = Callable[[Dict[str, Any], Dict[str, Any]], Any]
 
+#: 项目级并行参数的**唯一口径**：不声明就是全串行。
+#: - waves：同一波最多几个步骤同时在飞（Coordinator 的 `_max_inflight` 读它）
+#: - tool_calls：同轮 tool_call 的最大并发数（llm 层读，1=串行）
+#: - only_readonly：只并发只读工具（写工具永远保序）
+#: - evaluate_workers：研究评估的并发数（1=串行）
+PARALLEL_DEFAULTS: Dict[str, Any] = {
+    "waves": 1, "tool_calls": 1, "only_readonly": True, "evaluate_workers": 1,
+}
+_PARALLEL_BOUNDS = {"waves": (1, 32), "tool_calls": (1, 8), "evaluate_workers": (1, 16)}
+
+
+def normalize_parallel(raw: Any = None) -> Dict[str, Any]:
+    """项目声明的 `parallel` 与默认值合并后校验：不合法直接抛，不静默降级。"""
+    out = dict(PARALLEL_DEFAULTS)
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        raise ValueError(f"parallel 必须是对象，当前 {type(raw).__name__}")
+    for k, v in raw.items():
+        if k == "only_readonly":
+            out[k] = bool(v)
+            continue
+        if k not in _PARALLEL_BOUNDS:
+            raise ValueError(f"parallel 不支持 {k!r}，可用：{sorted(PARALLEL_DEFAULTS)}")
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"parallel.{k} 必须是整数，当前 {v!r}") from None
+        lo, hi = _PARALLEL_BOUNDS[k]
+        if not lo <= n <= hi:
+            raise ValueError(f"parallel.{k} 超出 [{lo}, {hi}]：{n}")
+        out[k] = n
+    return out
+
 
 @dataclass
 class RoleSpec:
@@ -76,11 +110,17 @@ class Project:
     # 流水线默认参数（可被调用方覆盖）
     # 注意：Project 不是 dataclass，这里不能写 field(default_factory=dict)，
     # 否则类属性会是一个 Field 对象，describe() 一读就 TypeError（角色项目尤其容易踩）。
+    # 流水线默认参数（可被调用方覆盖）；并行口径写在 `default_params["parallel"]`，
+    # 不写就是全串行（见模块级 `PARALLEL_DEFAULTS` / `normalize_parallel`）。
     default_params: Dict[str, Any] = {}
     # 额外流水线：同一项目提供多套流程（如"简版"与"多轮评议版"），install 时一并装入
     extra_pipelines: Sequence[Dict[str, Any]] = ()
 
     # ---------------- 角色 / 协议 ----------------
+    def parallel_config(self) -> Dict[str, Any]:
+        """本项目声明的并行口径；没写 `parallel` 就是全串行（默认关）。"""
+        return normalize_parallel((self.default_params or {}).get("parallel"))
+
     def role_specs(self) -> List[RoleSpec]:
         return [r if isinstance(r, RoleSpec) else RoleSpec(**r) for r in self.roles]
 
@@ -239,6 +279,7 @@ class Project:
             "reporter": getattr(rep, "name", None),
             "implemented": sorted(self.handlers().keys()),
             "default_params": dict(self.default_params or {}),
+            "parallel": self.parallel_config(),
         }
 
     def validate(self) -> List[str]:
@@ -322,6 +363,8 @@ def install_pipelines(registry: Optional[ProjectRegistry] = None) -> List[str]:
             continue
         spec = dict(project.pipeline)
         spec.setdefault("project", project.name)
+        # 项目级并行口径随流水线一起登记：没声明就是全串行（waves/tool_calls 均为 1）
+        spec.setdefault("parallel", project.parallel_config())
         if project.audit_project:
             spec.setdefault("audit_project", project.audit_project)
         P.PIPELINES[spec["name"]] = spec
@@ -331,6 +374,7 @@ def install_pipelines(registry: Optional[ProjectRegistry] = None) -> List[str]:
                 continue
             spec_extra = dict(extra)
             spec_extra.setdefault("project", project.name)
+            spec_extra.setdefault("parallel", project.parallel_config())
             if project.audit_project:
                 spec_extra.setdefault("audit_project", project.audit_project)
             P.PIPELINES[spec_extra["name"]] = spec_extra

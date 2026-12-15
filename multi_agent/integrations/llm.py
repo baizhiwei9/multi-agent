@@ -44,6 +44,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 LLM_ACTIONS = ("chat",)
@@ -71,6 +72,10 @@ def emit_usage(event: Dict[str, Any]) -> None:
             fn(event)
         except Exception:
             pass
+#: 只读工具的前缀名单：名字命中就走并发（调用方可用 `readonly_tools` / `write_tools` 覆盖）。
+#: 只收“看一眼”类动词，不收 check/diff/run 这类可能执行命令的。
+_READONLY_PREFIXES = ("read", "search", "get", "list", "query", "fetch", "lookup",
+                      "scan", "describe", "inspect", "peek", "stat", "grep", "glob")
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CONFIG_REL = os.path.join("config", "llm.json")
@@ -614,6 +619,8 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
     trace: List[Dict[str, Any]] = []
+    parallel_used = 0        # 真正发生过并发的轮数（用来证明开关生效，不是“声明并行”
+    calls_total = 0          # 工具调用总数（含串行执行的）
 
     for round_no in range(max_rounds + 1):
         try:
@@ -636,6 +643,7 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
                     "prompt_truncated": prompt_cut,
                     "output_truncated": len(content) > max_out,
                     "degraded": False, "reason": "",
+                    "tool_parallel": parallel_used, "tool_calls": calls_total,
                     "tool_rounds": round_no, "tool_trace": trace,
                     "tools_offered": [str((t.get("function") or {}).get("name"))
                                       for t in tools]}
@@ -652,43 +660,117 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
                                       for t in tools]}
 
         messages.append({"role": "assistant", "content": content, "tool_calls": calls})
-        for idx, call in enumerate(calls):
-            call = call if isinstance(call, dict) else {}
-            fn_spec = call.get("function") if isinstance(call.get("function"), dict) else {}
-            name = str(fn_spec.get("name") or "")
-            raw_args = fn_spec.get("arguments")
-            call_id = str(call.get("id") or f"call-{round_no}-{idx}")
-            args, bad_args = None, False
-            if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args or "{}")
-                except ValueError:
-                    bad_args = True
-            elif isinstance(raw_args, dict):
-                args = raw_args
-            else:
-                args = {}
-
-            if bad_args:
-                outcome = {"error": "bad_arguments", "detail": "arguments 不是合法 JSON"}
-            elif name not in impls or not callable(impls.get(name)):
-                outcome = {"error": "unknown_tool", "name": name,
-                           "available": sorted(impls.keys())}
-            else:
-                try:
-                    outcome = impls[name](args or {})
-                except Exception as e:  # noqa: BLE001 - 工具自己炸了也只回错误
-                    outcome = {"error": f"{type(e).__name__}: {e}"}
-
+        batch = _exec_calls(calls, impls, round_no, p)
+        calls_total += len(calls)
+        if batch["parallel"]:
+            parallel_used += 1
+        for item in batch["items"]:
+            name, args, call_id = item["name"], item["args"], item["call_id"]
+            outcome = item["outcome"]
             text_out = json.dumps(outcome, ensure_ascii=False, default=str)
             failed = isinstance(outcome, dict) and bool(outcome.get("error"))
             trace.append({"round": round_no, "tool": name, "args": args,
                           "ok": not failed, "result_chars": len(text_out),
+                          "parallel": bool(item["parallel"]),
                           "error": (outcome.get("error") if isinstance(outcome, dict) else "")})
             messages.append({"role": "tool", "tool_call_id": call_id,
                              "content": text_out[:2000]})
 
     return _fail("工具循环异常结束", backend, prompt_cut, trace)
+
+
+def _parallel_plan(p: Dict[str, Any]) -> Dict[str, Any]:
+    """同轮工具调用的并行口径：`parallel_tools` = 最大并发数（1=串行，默认）。
+
+    只并发“只读”工具；`only_readonly=False` 时连写工具也并发（调用方显式承担竞态）。
+    `readonly_tools` 给了就只认名单，`write_tools` 命中一律串行。
+    """
+    try:
+        workers = int(p.get("parallel_tools") or 1)
+    except (TypeError, ValueError):
+        workers = 1
+    ro, wr = p.get("readonly_tools"), p.get("write_tools")
+    return {"workers": max(1, min(workers, 8)),
+            "only_readonly": bool(p.get("only_readonly", True)),
+            "readonly": set(map(str, ro)) if isinstance(ro, (list, tuple)) else None,
+            "write": set(map(str, wr)) if isinstance(wr, (list, tuple)) else set()}
+
+
+def _split_call(call: Any, idx: int, round_no: int) -> Dict[str, Any]:
+    """把一条 tool_call 拆成可执行的东西；参数坏掉也照样回一条错误结果。"""
+    call = call if isinstance(call, dict) else {}
+    fn_spec = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(fn_spec.get("name") or "")
+    raw_args = fn_spec.get("arguments")
+    call_id = str(call.get("id") or f"call-{round_no}-{idx}")
+    args, bad_args = {}, False
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args or "{}")
+        except ValueError:
+            bad_args = True
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    return {"name": name, "args": args, "call_id": call_id, "bad_args": bad_args}
+
+
+def _invoke(item: Dict[str, Any], impls: Dict[str, Any]) -> Dict[str, Any]:
+    """执行一条调用；四类失败都变成结果回给模型，不炸整轮（与串行版逐字一致）。"""
+    name = item["name"]
+    if item["bad_args"]:
+        return {"error": "bad_arguments", "detail": "arguments 不是合法 JSON"}
+    if name not in impls or not callable(impls.get(name)):
+        return {"error": "unknown_tool", "name": name, "available": sorted(impls)}
+    try:
+        return impls[name](item["args"] or {})
+    except Exception as e:  # noqa: BLE001 - 工具自己炸了也只回错误
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def _exec_calls(calls: List[Any], impls: Dict[str, Any], round_no: int,
+                p: Dict[str, Any]) -> Dict[str, Any]:
+    """**map-reduce 的 map 段**：同轮多条工具调用只读并发、写调用保序串行。
+
+    为什么不是简单 `for`：模型（1214 起）一次就回好几条 tool_call，串行执行等于
+    把模型侧的并行白扔掉。这里并发的是“执行”，回填给模型的 `tool` 消息仍按原始
+    下标顺序——所以开关打开只改墙钟时间，上下文与串行版逐字相同。
+
+    返回 `{"items": [...按原下标...], "parallel": 是否真的并发过}`。
+    """
+    plan = _parallel_plan(p)
+    items = [_split_call(c, i, round_no) for i, c in enumerate(calls)]
+    for it in items:
+        it["parallel"] = False
+    pool_idx: List[int] = []
+    if plan["workers"] > 1:
+        for i, it in enumerate(items):
+            if it["name"] in plan["write"]:
+                continue
+            if plan["readonly"] is not None:
+                if it["name"] in plan["readonly"]:
+                    pool_idx.append(i)
+                continue
+            if plan["only_readonly"] and \
+                    not it["name"].lower().startswith(_READONLY_PREFIXES):
+                continue
+            pool_idx.append(i)
+    if len(pool_idx) > 1:
+        with ThreadPoolExecutor(max_workers=min(plan["workers"], len(pool_idx))) as pool:
+            futs = {pool.submit(_invoke, items[i], impls): i for i in pool_idx}
+            for fut in as_completed(futs):
+                i = futs[fut]
+                try:
+                    items[i]["outcome"] = fut.result()
+                except Exception as e:  # noqa: BLE001 - 线程池自身报错也降级
+                    items[i]["outcome"] = {"error": f"{type(e).__name__}: {e}"}
+                items[i]["parallel"] = True
+        for it in items:
+            if "outcome" not in it:
+                it["outcome"] = _invoke(it, impls)
+    else:
+        for it in items:
+            it["outcome"] = _invoke(it, impls)
+    return {"items": items, "parallel": any(it["parallel"] for it in items)}
 
 
 def _fail(reason: str, backend: str = "",
