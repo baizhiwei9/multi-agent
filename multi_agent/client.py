@@ -242,21 +242,37 @@ class AgentRuntime:
                 "code": "handler_error",
                 "message": f"未注册动作 {capability}/{action}",
             }, duration_ms=0)
+            self._trace_call(capability, action, 0, False,
+                             f"未注册动作 {capability}/{action}")
             return
         try:
             value = fn(params, {"agent_id": self.agent_id, "task_id": task_id,
                                 "capability": capability, "action": action,
                                 "client": self.client})
-            self._post_result(task_id, True, result=value,
-                              duration_ms=int((time.time() - started) * 1000))
+            dur = int((time.time() - started) * 1000)
+            self._post_result(task_id, True, result=value, duration_ms=dur)
+            self._trace_call(capability, action, dur, True)
         except Exception as e:  # noqa: BLE001
             tb = traceback.format_exc(limit=3)
             self.last_error = f"{type(e).__name__}: {e}"
+            dur = int((time.time() - started) * 1000)
             self._post_result(task_id, False, error={
                 "code": "handler_error",
                 "message": f"{type(e).__name__}: {e}",
                 "detail": tb[-800:],
-            }, duration_ms=int((time.time() - started) * 1000))
+            }, duration_ms=dur)
+            self._trace_call(capability, action, dur, False, f"{type(e).__name__}: {e}")
+
+    def _trace_call(self, capability: str, action: str, duration_ms: int,
+                    ok: bool, error: str = "") -> None:
+        """把实际 Agent 动作交给框架可观测性；没有 trace 时是 no-op。"""
+        try:
+            from .observability.runtime_trace import record_agent_call
+            record_agent_call(agent_id=self.agent_id, capability=capability,
+                              action=action, duration_ms=duration_ms, ok=ok,
+                              error=error)
+        except Exception:  # noqa: BLE001 - 观测失败不影响任务结果
+            pass
 
     def _post_result(self, task_id: str, ok: bool, result: Any = None,
                      error: Optional[Dict[str, Any]] = None,

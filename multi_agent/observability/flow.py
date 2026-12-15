@@ -61,6 +61,13 @@ def _font_path() -> Path:
         if cand and Path(cand).exists():
             _FONT_CACHE = Path(cand)
             return _FONT_CACHE
+    # 用户目录下常见布局：~/fonts/、~/<project>/fonts/；只扫常见模式，不递归全盘。
+    for pattern in ("fonts/NotoSansSC-Regular.ttf", "*/fonts/NotoSansSC-Regular.ttf",
+                    "fonts/NotoSansCJK-Regular.ttc", "*/fonts/NotoSansCJK-Regular.ttc"):
+        for cand in sorted(Path.home().glob(pattern)):
+            if cand.is_file():
+                _FONT_CACHE = cand
+                return _FONT_CACHE
     raise FileNotFoundError(
         "找不到中文字体：export FLOW_FONT=/path/to/NotoSansSC-Regular.ttf，"
         "或安装 Noto Sans CJK / 文泉驿微米黑")
