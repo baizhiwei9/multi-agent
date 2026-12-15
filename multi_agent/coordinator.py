@@ -48,6 +48,20 @@ TERMINAL_TASK = ("succeeded", "failed", "canceled")   # 任务终态（扇出等
 DEFAULT_AUDIT_LEVEL = "rule"          # ★ 默认最省：纯规则审计，0 网络 0 token
 
 
+#: LLM 层的动作名（`integrations/llm.py` 的 `LLM_ACTIONS`）。
+#: 工具调用并行是 llm 层的参数，只有落到这些步骤上才有意义。
+LLM_STEP_ACTIONS = ("chat",)
+
+
+def _is_llm_step(step: Optional[Dict[str, Any]]) -> bool:
+    """这一步是不是 LLM 步骤（只有 LLM 步骤认 `parallel_tools` 这类参数）。"""
+    if not isinstance(step, dict):
+        return False
+    if str(step.get("capability") or "") == "llm":
+        return True
+    return str(step.get("action") or "") in LLM_STEP_ACTIONS
+
+
 def _audit_level(params: Optional[Dict[str, Any]]) -> str:
     """审计级别：运行参数 > 环境变量 AUDIT_LEVEL > rule。"""
     if params:
@@ -258,9 +272,12 @@ class Coordinator:
                     if (run["steps"].get(name) or {}).get("reflow_round"):
                         params = dict(params or {})
                         params["_reflow"] = dict(ctx.get("reflow") or {})
-                    # 项目级并行口径落到每一次 LLM 工具调用；步骤自己显式给了就不覆盖
+                    # 项目级并行口径落到每一次 LLM 工具调用；步骤自己显式给了就不覆盖。
+                    # 只给 LLM 步骤：这两个键是 llm 层的参数，塞给别的 handler 会变成
+                    # 非法关键字参数（如 DBManager.write(parallel_tools=1) 直接 TypeError，
+                    # store 一失败整条流水线就 failed）。
                     par = (spec.get("parallel") or {})
-                    if isinstance(params, dict):
+                    if isinstance(params, dict) and _is_llm_step(step):
                         params.setdefault("parallel_tools", par.get("tool_calls", 1))
                         params.setdefault("only_readonly", par.get("only_readonly", True))
                 except Exception as e:  # noqa: BLE001
