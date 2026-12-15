@@ -682,3 +682,7 @@ python -m pytest tests -q
 
 私有化部署默认不连任何外部服务（DataHub 新闻源默认关闭、不访问 GitHub、不调 LLM），
 清单见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 第 7 节。
+
+## 运行追踪
+
+调用图/模型调用/费用由框架 `observability/runtime_trace.py` 采集，程序退出时 `atexit` 落盘；分工见 [docs/RUNTIME_TRACE.md](docs/RUNTIME_TRACE.md)。

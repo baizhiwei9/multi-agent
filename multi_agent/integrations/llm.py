@@ -41,11 +41,36 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 LLM_ACTIONS = ("chat",)
+
+#: 模型调用的旁路记录器（cost / runtime_trace 用）。不影响主流程；sink 异常吞掉。
+_USAGE_SINKS: List[Callable[[Dict[str, Any]], None]] = []
+
+
+def add_usage_sink(fn: Callable[[Dict[str, Any]], None]) -> None:
+    if fn not in _USAGE_SINKS:
+        _USAGE_SINKS.append(fn)
+
+
+def remove_usage_sink(fn: Callable[[Dict[str, Any]], None]) -> None:
+    try:
+        _USAGE_SINKS.remove(fn)
+    except ValueError:
+        pass
+
+
+def emit_usage(event: Dict[str, Any]) -> None:
+    """把一次模型调用的 usage 发给所有旁路记录器；任何记录失败不影响调用。"""
+    for fn in list(_USAGE_SINKS):
+        try:
+            fn(event)
+        except Exception:
+            pass
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CONFIG_REL = os.path.join("config", "llm.json")
@@ -476,6 +501,7 @@ def chat(params: Optional[Dict[str, Any]] = None,
     if fn is None:
         return _fail(note or "未配置模型端点", backend, prompt_cut)
 
+    started = time.perf_counter()
     try:
         text = fn(full)
     except urllib.error.HTTPError as e:
@@ -498,6 +524,23 @@ def chat(params: Optional[Dict[str, Any]] = None,
             model_used = ""
     if model_used and isinstance(usage, dict):
         usage.setdefault("model", model_used)
+    try:
+        emit_usage({
+            "caller": str(p.get("caller") or getattr(caller, "__name__", "") or ""),
+            "profile": str(p.get("profile") or "chat"),
+            "backend": backend,
+            "model": model_used,
+            "usage": usage if isinstance(usage, dict) else {},
+            "ok": bool(kept.strip()),
+            "degraded": False,
+            "elapsed_s": round(time.perf_counter() - started, 3),
+            "prompt_chars": len(full),
+            "response_chars": len(kept),
+            "prompt_head": full[:300],
+            "response_head": kept[:300],
+        })
+    except Exception:  # noqa: BLE001 - 记账异常不能打断模型调用
+        pass
     return {
         "usage": usage,
         "cached_tokens": int(usage.get("cached_tokens") or 0),

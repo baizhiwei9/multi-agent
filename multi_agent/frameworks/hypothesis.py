@@ -25,10 +25,15 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 STATUS = ("pending", "supported", "refuted", "inconclusive")
-_ACTION_WORDS = ("跑", "算", "拉", "查", "测", "对比", "回测", "统计", "run", "python",
-                 "pytest", "grep", "git", "curl", "sql", "calibrate", "test")
+_ACTION_WORDS = ("跑", "算", "拉", "查", "测", "对比", "比较", "回测", "统计", "应用", "集成",
+                 "实现", "运行", "选择", "调整", "嵌入", "评估", "分析", "run", "python",
+                 "pytest", "grep", "git", "curl", "sql", "calibrate", "test",
+                 "backtest", "implement", "execute", "measure", "track", "evaluate",
+                 "compare", "compute", "calculate", "simulate", "validate", "verify",
+                 "check", "train", "fit", "generate", "output", "report")
 _FALSIFY_WORDS = ("<", ">", "≤", "≥", "=", "不", "未", "低", "高", "少", "错", "失败",
-                  "为空", "报错", "不一致")
+                  "为空", "报错", "不一致", "not", "fail", "lower", "higher", "below",
+                  "above", "worse", "miss", "empty", "error", "inconsistent", "no")
 
 
 class HypothesisError(ValueError):
@@ -71,9 +76,11 @@ def validate(h: Dict[str, Any]) -> List[str]:
     fals = str(h.get("falsify_if") or "").strip()
     if len(claim) < 6:
         issues.append("claim 太短：要写清「认为什么成立」，不是关键词")
-    if len(test) < 6 or not any(w in test for w in _ACTION_WORDS):
+    test_l = test.lower()
+    fals_l = fals.lower()
+    if len(test) < 6 or not any(w.lower() in test_l for w in _ACTION_WORDS):
         issues.append("test 不可执行：要写到能跑的动作（命令/接口/区间/统计量）")
-    if len(fals) < 6 or not any(w in fals for w in _FALSIFY_WORDS):
+    if len(fals) < 6 or not any(w.lower() in fals_l for w in _FALSIFY_WORDS):
         issues.append("falsify_if 缺失或不具体：写不出「什么结果算否证」的假设，事后怎么解释都对")
     if h.get("status") not in STATUS:
         issues.append(f"status 必须是 {STATUS} 之一")
