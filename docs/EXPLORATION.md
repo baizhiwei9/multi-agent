@@ -1,12 +1,16 @@
 # 探索（explore）：默认关闭、提示词可开、与角色无关
 
-一句话：**引擎在框架层，开关在任务参数里**。研究一只药、一段游戏玩法、一条策略的
-收益，用的都是同一套「选择 → 扩展 → 评估 → 剪枝 → 回溯」。角色只提供两个函数，
+一句话：**引擎在研究员应用里，框架只管规范与闸门**。研究一只药、一段游戏玩法、一条策略的
+收益，用的都是同一套「选择 → 扩展 → 评估 → 剪枝 → 回溯」。应用只提供两个函数，
 不需要为每个领域重写探索逻辑。
 
-代码：`multi_agent/frameworks/exploration.py`（引擎）、
-`multi_agent/plan_graph.py` 的 `search()`（计划空间），
+代码：`multi_agent/projects/researcher/exploration.py`（引擎）、
+`multi_agent/projects/researcher/plan_search.py`（计划空间），
 示例：`examples/exploration_search/run.py`（策略收益 / 药物研究两个域）。
+
+为什么不在框架层：debate 这类应用是多轮对话，不需要树；框架不该让所有应用背一棵
+不用的树。框架留 `contract`（目标契约）/ `hypothesis`（假设证伪）/ `closure`（收口）
+这些**规范与闸门**——任何应用都该守，但它们不替你做搜索。
 
 ---
 
@@ -75,7 +79,7 @@ def evaluate(spec) -> {"ok": bool, "score": float, "reasons": [...]}
 
 - `plan_graph.sample()`：出 N 份计划，**验后选一份**，一层，选完结束；
 - `plan_graph.refine()`：一份计划验不过，把错误清单回灌重出，最多 2 轮；
-- `plan_graph.search()`：把"合格且高分"的计划再派生变体，**分数回传、剪枝、加深**；
+- `plan_search.search()`（研究员应用）：把"合格且高分"的计划再派生变体，**分数回传、剪枝、加深**；
 - `coordinator` 的 `reflow`：执行期审计判不过，把步骤打回 pending 重做（管流程，不管搜索）；
 - `guard` / `adjudicate`：硬验证器，给探索当打分函数用。
 
