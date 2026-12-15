@@ -25,7 +25,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 STATUS = ("pending", "supported", "refuted", "inconclusive")
-_ACTION_WORDS = ("跑", "算", "拉", "查", "测", "对比", "回测", "统计", "run", "python",
+_ACTION_WORDS = ("跑", "算", "拉", "查", "测", "对比", "比较", "回测", "统计", "应用", "集成",
+                 "实现", "运行", "选择", "调整", "嵌入", "评估", "分析", "run", "python",
                  "pytest", "grep", "git", "curl", "sql", "calibrate", "test",
                  "backtest", "implement", "execute", "measure", "track", "evaluate",
                  "compare", "compute", "calculate", "simulate", "validate", "verify",
