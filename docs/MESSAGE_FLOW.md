@@ -3,6 +3,10 @@
 > 每次调用 Trade Agent 跑框架，自动生成：
 > `flow.jpg`（角色消息序列图）+ `flow_trace.json`（消息清单）+ `trade_report.md`（报告）。
 
+> **骨架以 `spec/flow.json` 为准**（角色 / 边 / 阶段 / 循环 / 硬顺序，flow-spec/1.0）。
+> 本文只解释“图怎么读、怎么生成”，不再单独定义角色与顺序；改动骨架请改 JSON，
+> 并用 `python -m multi_agent.observability.flow_spec --trace flow_trace.json` 校验漂移。
+
 ## 1. 怎么生成
 
 ```bash
