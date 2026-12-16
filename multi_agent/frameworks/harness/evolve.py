@@ -68,6 +68,7 @@ class EvolveReport:
     candidates: List[CandidateReport] = field(default_factory=list)
     asked: int = 0
     committed: int = 0
+    note: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {"task_key": self.task_key, "baseline_id": self.baseline_id,
@@ -75,7 +76,7 @@ class EvolveReport:
                 "reference_trace": (self.reference_trace.to_dict()
                                     if self.reference_trace else None),
                 "candidates": [c.to_dict() for c in self.candidates],
-                "asked": self.asked, "committed": self.committed}
+                "asked": self.asked, "committed": self.committed, "note": self.note}
 
     def summary(self) -> str:
         better = [c for c in self.candidates if c.decision and c.decision.is_candidate_better]
@@ -98,7 +99,11 @@ def run_evolve(*, task_key: str, baseline: HarnessProfile, task: Any, runner: Ru
                           baseline_fingerprint=baseline.fingerprint(), mode=mode)
 
     # 1) 参照执行：H₀ 下跑一遍，只拿行为轨迹
-    report.reference_trace = runner(baseline, task)
+    try:
+        report.reference_trace = runner(baseline, task)
+    except Exception as exc:  # runner 自身失败（任务不可运行）不中断外部流程
+        report.note = f"reference_runner_failed:{exc}"
+        return report
 
     for name, editor in editors.items():
         patch = editor(baseline, report.reference_trace) or {}
@@ -116,8 +121,13 @@ def run_evolve(*, task_key: str, baseline: HarnessProfile, task: Any, runner: Ru
         cand.profile_id = candidate.profile_id
 
         # 2) 探针：同一任务，基线与候选各跑一遍
-        probe = run_probe(task, baseline, candidate, runner,
-                          change=baseline.diff(candidate), task_key=task_key)
+        try:
+            probe = run_probe(task, baseline, candidate, runner,
+                              change=baseline.diff(candidate), task_key=task_key)
+        except Exception as exc:  # 候选 runner 失败也兜住，不拿部分轨迹硬判
+            cand.note = f"candidate_runner_failed:{exc}"
+            report.candidates.append(cand)
+            continue
         # 3) 裁决：只认指标，不看模型怎么说
         decision = compose(probe, policy)
         cand.probe, cand.decision = probe, decision

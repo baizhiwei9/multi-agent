@@ -101,12 +101,13 @@ def compose(probe: ProbeResult, policy: Optional[Dict[str, Any]] = None) -> Deci
             triggers.append(f"{name}:{base:.0f}->{cand:.0f}")
     if not triggers and pol.get("require_efficiency_trigger", True):
         return _retain("no_efficiency_gain")
-    if not triggers:
-        return _retain("no_efficiency_gain")
 
     reasons = ["quality_held:" + ",".join(
         f"{n}({metrics[n]['baseline']:.3f}->{metrics[n]['candidate']:.3f})"
         for n in QUALITY_METRICS)]
-    reasons.append("efficiency_gain:" + ",".join(triggers))
+    if triggers:
+        reasons.append("efficiency_gain:" + ",".join(triggers))
+    else:
+        reasons.append("efficiency_trigger_disabled")
     return Decision(action=CANDIDATE_BETTER, reasons=reasons, metrics=metrics,
                     evidence=evidence, policy=pol)

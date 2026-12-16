@@ -357,3 +357,45 @@ def test_empty_and_illegal_patches_are_recorded_not_fatal(tmp_path):
     assert notes["noop"] == "empty_patch"
     assert notes["illegal"].startswith("patch_rejected")
     assert base.to_dict() == _profile("base").to_dict()
+
+
+def test_require_efficiency_trigger_false_lets_quality_hold_pass():
+    probe = _probe_with(_trace("base", steps=40, reflow=9),
+                        _trace("base+inv", steps=37, reflow=8))
+    assert compose(probe).action == RETAIN
+    d = compose(probe, {"require_efficiency_trigger": False})
+    assert d.action == CANDIDATE_BETTER
+    assert "efficiency_trigger_disabled" in d.reasons
+
+
+def test_reference_runner_failure_recorded_not_fatal(tmp_path):
+    base = _profile("base")
+    def broken(profile, task):
+        raise RuntimeError("study 缺 candidates_csv")
+
+    report = run_evolve(task_key="t", baseline=base, task=None, runner=broken,
+                        editors={"invariant": lambda p, t: {"limits": {"max_steps": 28}}},
+                        mode="batch")
+    assert report.note.startswith("reference_runner_failed")
+    assert report.reference_trace is None
+    assert report.candidates == []
+
+
+def test_candidate_runner_failure_recorded_not_fatal(tmp_path):
+    base = _profile("base")
+    def flaky(profile, task):
+        if profile.profile_id == "base+broken":
+            raise RuntimeError("候选 profile 导致流水线崩")
+        return _trace(profile.profile_id, steps=40, reflow=9)
+
+    report = run_evolve(
+        task_key="t", baseline=base, task=None, runner=flaky,
+        editors={"ok": lambda p, t: {"limits": {"max_steps": 40}},
+                 "broken": lambda p, t: {"limits": {"max_steps": 20}}},
+        mode="batch",
+    )
+    notes = {c.editor: c.note for c in report.candidates}
+    assert notes["ok"] == "retained"
+    assert notes["broken"].startswith("candidate_runner_failed")
+    assert report.note == ""
+    assert base.to_dict() == _profile("base").to_dict()
