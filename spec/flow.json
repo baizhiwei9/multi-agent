@@ -1,0 +1,61 @@
+{
+  "version": "flow-spec/1.0",
+  "note": "消息流转骨架（角色 / 边 / 阶段 / 循环 / 硬顺序）。图由 multi_agent.observability.flow 从运行时 trace 渲染，本文件只定义骨架，并由 flow_spec.check_trace() 校验 trace 是否漂移；不要在文档里再抄一份角色清单。",
+  "actors": [
+    {"id": "trade", "label": "Trade Agent / Coordinator", "layer": "client"},
+    {"id": "hub", "label": "Hub", "layer": "service"},
+    {"id": "events", "label": "EventScout（事件官）", "layer": "worker"},
+    {"id": "news", "label": "News（新闻评估）", "layer": "worker"},
+    {"id": "sources", "label": "数据源", "layer": "external"},
+    {"id": "handoff", "label": "Handoff（送审 / 台账）", "layer": "service"},
+    {"id": "seat*", "label": "辩论席（动态 N 席）", "layer": "worker", "dynamic": true},
+    {"id": "supervisor", "label": "Supervisor（经理 / 终审）", "layer": "worker"},
+    {"id": "report", "label": "Reporter（报告）", "layer": "worker"}
+  ],
+  "edges": [
+    {"src": "trade", "dst": "hub", "label": "submit events/scan", "kind": "request", "stage": "scan"},
+    {"src": "hub", "dst": "events", "label": "派发 task", "kind": "request", "stage": "scan"},
+    {"src": "events", "dst": "sources", "label": "crawl(keyword, date)", "kind": "request", "stage": "scan"},
+    {"src": "sources", "dst": "events", "label": "原始新闻", "kind": "return", "stage": "scan"},
+    {"src": "events", "dst": "events", "label": "EventOfficer", "kind": "self", "stage": "scan"},
+    {"src": "events", "dst": "hub", "label": "scan result", "kind": "return", "stage": "scan"},
+    {"src": "hub", "dst": "trade", "label": "events result", "kind": "return", "stage": "scan"},
+
+    {"src": "trade", "dst": "hub", "label": "submit news/triage", "kind": "request", "stage": "triage"},
+    {"src": "hub", "dst": "news", "label": "重要性评估", "kind": "request", "stage": "triage"},
+    {"src": "news", "dst": "hub", "label": "重要新闻清单", "kind": "return", "stage": "triage"},
+    {"src": "hub", "dst": "trade", "label": "triage result", "kind": "return", "stage": "triage"},
+
+    {"src": "trade", "dst": "handoff", "label": "handoff/pack", "kind": "request", "stage": "handoff"},
+    {"src": "handoff", "dst": "trade", "label": "brief", "kind": "return", "stage": "handoff"},
+
+    {"src": "trade", "dst": "hub", "label": "submit debate/run", "kind": "request", "stage": "debate"},
+    {"src": "hub", "dst": "seat*", "label": "派发 panel", "kind": "request", "stage": "debate"},
+    {"src": "seat*", "dst": "seat*", "label": "派题", "kind": "request", "stage": "debate"},
+    {"src": "seat*", "dst": "seat*", "label": "发言", "kind": "return", "stage": "debate"},
+    {"src": "seat*", "dst": "supervisor", "label": "复核", "kind": "request", "stage": "debate"},
+    {"src": "supervisor", "dst": "seat*", "label": "裁决", "kind": "return", "stage": "debate"},
+    {"src": "seat*", "dst": "hub", "label": "panel result", "kind": "return", "stage": "debate"},
+    {"src": "hub", "dst": "trade", "label": "debate result", "kind": "return", "stage": "debate"},
+
+    {"src": "trade", "dst": "hub", "label": "提交经理汇总", "kind": "request", "stage": "supervisor"},
+    {"src": "hub", "dst": "supervisor", "label": "汇总（经理）", "kind": "request", "stage": "supervisor"},
+    {"src": "supervisor", "dst": "trade", "label": "经理汇总裁决", "kind": "return", "stage": "supervisor"},
+
+    {"src": "trade", "dst": "hub", "label": "submit report/build", "kind": "request", "stage": "report"},
+    {"src": "hub", "dst": "report", "label": "派发 report/build", "kind": "request", "stage": "report"},
+    {"src": "report", "dst": "trade", "label": "Markdown 报告", "kind": "return", "stage": "report"},
+    {"src": "trade", "dst": "trade", "label": "落盘 + 渲染", "kind": "self", "stage": "report"}
+  ],
+  "stages": ["scan", "triage", "handoff", "debate", "supervisor", "report"],
+  "loops": {
+    "debate": {
+      "actors": "seat*",
+      "rounds_default": 3,
+      "rounds_max_source": "config/limits.json#debate.max_rounds",
+      "judge_every_round": "可选：每轮复核（judge_every）"
+    }
+  },
+  "hard_order": ["debate", "supervisor", "report"],
+  "hard_order_note": "讨论 → 经理汇总 → 报告 是硬顺序，不允许并行或颠倒。"
+}

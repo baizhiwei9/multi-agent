@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.request
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # 与大模型 SDK 同名的一律视为"执行路径里混进了模型"
@@ -219,3 +220,51 @@ def format_table(rep: Dict[str, Any]) -> str:
     rows.append("执行路径加载的大模型 SDK："
                 + ("无" if llm.get("ok") else f"有 {llm.get('llm_modules_loaded')}"))
     return "\n".join(rows)
+
+
+# --------------------------------------------------------------------------
+# 计量口径（spec/cost.json）：口径只留一份真源，代码这边主动核对，防漂移
+# --------------------------------------------------------------------------
+
+def default_policy_path() -> Path:
+    """仓库根的 spec/cost.json。"""
+    return Path(__file__).resolve().parents[1] / "spec" / "cost.json"
+
+
+def load_policy(path: str | Path | None = None) -> Dict[str, Any]:
+    with open(Path(path) if path else default_policy_path(), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def policy_issues(policy: Dict[str, Any] | None = None) -> List[str]:
+    """口径表与实现的漂移检查：计数键必须与 Counters.data 完全一致。
+
+    少一个键 = 口径没写明实际在计的量；多一个键 = 口径里写了根本不存在的指标。
+    两种都会让“一次任务花多少”这个数字失去可比性，所以都算失败。
+    """
+    policy = policy or load_policy()
+    issues: List[str] = []
+    declared = [str(c.get("key")) for c in (policy.get("counters") or [])]
+    impl = list(Counters().data.keys())
+    missing = [k for k in impl if k not in declared]
+    extra = [k for k in declared if k not in impl]
+    if missing:
+        issues.append(f"口径未声明实际计数的键：{missing}")
+    if extra:
+        issues.append(f"口径声明了实现里不存在的键：{extra}")
+    if not policy.get("units"):
+        issues.append("口径缺 units（字节/帧的定义）")
+    if not policy.get("excludes"):
+        issues.append("口径缺 excludes（哪些不算，缺了容易夸大）")
+    if not policy.get("version"):
+        issues.append("口径缺 version")
+    return issues
+
+
+def describe_policy(policy: Dict[str, Any] | None = None) -> str:
+    """一句话口径说明，附在计量结果后面，避免“数字脱离口径”被引用。"""
+    policy = policy or load_policy()
+    return (f"口径 {policy.get('version')}：HTTP 按 {policy['units'].get('http')}，"
+            f"UDP 按 {policy['units'].get('udp')}；"
+            f"不含 {'、'.join(policy.get('excludes') or [])}；"
+            f"金额不在框架内折算（{ (policy.get('pricing') or {}).get('reason', '') }）")
