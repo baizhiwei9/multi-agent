@@ -1,0 +1,40 @@
+{
+  "version": "cost-policy/1.0",
+  "note": "计量口径的单一真源：哪些量被计数、按什么单位、哪些不计数、按什么维度归集。本仓只计帧与字节，不折算金额；金额由应用层按单价表另外算（单价随供应商变，不进框架）。",
+  "units": {
+    "http": "UTF-8 字节（请求体 + 响应体）",
+    "udp": "datagram 字节（含 PUNCH / D: 前缀）"
+  },
+  "counters": [
+    {"key": "http_calls", "desc": "HTTP 请求次数"},
+    {"key": "http_bytes_out", "desc": "HTTP 请求体字节"},
+    {"key": "http_bytes_in", "desc": "HTTP 响应体字节"},
+    {"key": "udp_frames_out", "desc": "UDP 发出帧数"},
+    {"key": "udp_bytes_out", "desc": "UDP 发出字节"},
+    {"key": "udp_frames_in", "desc": "UDP 收到帧数"},
+    {"key": "udp_bytes_in", "desc": "UDP 收到字节"}
+  ],
+  "includes": [
+    "任务期间的真实控制报文（打洞收尾的一两帧也计，不剔除）"
+  ],
+  "excludes": [
+    "TCP / TLS / IP / UDP 协议头（20+8 字节等）",
+    "HTTP 头（只算 body）",
+    "注册、hello、punch 交换（在 reset() 之前完成，已清零）"
+  ],
+  "attribution": {
+    "scene": ["http", "udp", "relay"],
+    "note": "本层只按场景归集；按角色/阶段/模型归集属于 token 账单，由应用层按章节拆"
+  },
+  "token": {
+    "rule": "帧与字节不折算 token；只有执行路径实际加载了模型 SDK 才产生 token",
+    "detect": "cost.llm_import_check() 扫已加载模块名单",
+    "forbidden_modules": ["openai", "anthropic", "dashscope", "zhipuai", "google.generativeai",
+                          "cohere", "replicate", "ollama", "transformers", "vllm", "litellm"]
+  },
+  "pricing": {
+    "in_framework": false,
+    "reason": "单价属商务信息（按供应商、按版本变），写进框架会让口径和价格一起漂",
+    "where": "应用层账单：读本文件的 counters/units，自行乘单价并注明单价版本"
+  }
+}
