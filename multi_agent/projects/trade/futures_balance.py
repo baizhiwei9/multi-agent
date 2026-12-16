@@ -45,7 +45,8 @@ BALANCE_PIPELINE: Dict[str, Any] = {
 
         {"name": "news", "capability": "B", "action": "scan_news",
          "params": {"hours": "${params.hours}",
-                    "commodity": "${params.commodity}"}, "timeout_s": 300,
+                    "commodity": "${params.commodity}",
+                    "items": "${params.news_items}"}, "timeout_s": 300,
          "depends_on": ["build"]},
 
         {"name": "store_news", "capability": "db", "action": "append",
@@ -117,10 +118,12 @@ DEBATE_PIPELINE: Dict[str, Any] = {
 
         # 两路采集：平衡表口径 + 突发事件口径（矿难/罢工/禁令…）
         {"name": "news_balance", "capability": "B", "action": "scan_news",
-         "params": {"hours": "${params.hours}", "commodity": "${params.commodity}"},
+         "params": {"hours": "${params.hours}", "commodity": "${params.commodity}",
+                    "items": "${params.news_items}"},
          "timeout_s": 300, "depends_on": ["build"]},
         {"name": "news_event", "capability": "B", "action": "scan_events",
-         "params": {"hours": "${params.hours}", "commodity": "${params.commodity}"},
+         "params": {"hours": "${params.hours}", "commodity": "${params.commodity}",
+                    "items": "${params.news_items}"},
          "timeout_s": 300, "depends_on": ["build"]},
 
         # 协调官初筛：有没有大事、初轮观点（零 token）

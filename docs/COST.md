@@ -81,3 +81,36 @@ relay        3   2892  中继转发（信封 + base64 放大）
 python3 scripts/measure_cost.py --json
 python3 -m pytest tests/test_cost.py -q
 ```
+
+## 6. 跨进程每日账本（模型费用）
+
+框架已有 `observability.cost.UsageLedger`（单次运行内按模型记账）和
+`observability.runtime_trace.RuntimeTrace`（单进程落 `runtime_cost.json`）。
+但它们不会跨进程累计“今天一共花了多少”。`observability/usage_store.py` 补这一层：
+
+```bash
+# llm/chat 自动追加，不需要业务方再写代码
+$MULTI_AGENT_USAGE_DIR/usage-YYYY-MM-DD.jsonl
+
+python -m multi_agent.observability.usage_store                 # 今天的 Markdown
+python -m multi_agent.observability.usage_store --date 2026-12-16 --json
+python -m multi_agent.observability.usage_store --hours 24
+```
+
+- 默认目录 `~/.cache/multi-agent/usage/`；用 `MULTI_AGENT_USAGE_DIR` 改。
+- 记录字段只有时间、模型、profile、caller、usage、ok/degraded、耗时；
+  **不落** `prompt_head` / `response_head`，避免把正文或密钥写进账本。
+- 无 usage 的调用只计次数、不计费用；未定价模型按 0 计并进 `missing`。
+- 外部检索服务不走框架 `llm/chat` 时，显式上报：
+
+```bash
+python -m multi_agent.observability.usage_store record \
+  --model deepseek-ai/DeepSeek-V4.1-Flash --caller news-search \
+  --prompt-tokens 1200 --completion-tokens 80
+```
+
+新闻/判别类 LLM 复核默认走 `detective_fast`（`config/llm.json` 注明 fast 档用于新闻 triage），
+不要再默认用 `chat` 档；成本与 `llm/chat` 同一个账本。
+
+注意：账本按**本机文件**累计，跨机器部署时各机各一份；要汇总多机费用，
+需要把 `MULTI_AGENT_USAGE_DIR` 指到共享存储，或后续把 usage 流经 DBManager 汇总。

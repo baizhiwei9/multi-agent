@@ -72,6 +72,19 @@ def emit_usage(event: Dict[str, Any]) -> None:
             fn(event)
         except Exception:
             pass
+
+
+def _persist_usage(event: Dict[str, Any]) -> None:
+    """默认旁路：把每次模型调用追加进按天账本（跨进程累计费用）。"""
+    try:
+        from ..observability.usage_store import record
+        record(event)
+    except Exception:
+        pass
+
+
+# 记账是旁路：写盘失败也不影响模型调用。测试可用 MULTI_AGENT_USAGE_DISABLE=1 关闭。
+add_usage_sink(_persist_usage)
 #: 只读工具的前缀名单：名字命中就走并发（调用方可用 `readonly_tools` / `write_tools` 覆盖）。
 #: 只收“看一眼”类动词，不收 check/diff/run 这类可能执行命令的。
 _READONLY_PREFIXES = ("read", "search", "get", "list", "query", "fetch", "lookup",

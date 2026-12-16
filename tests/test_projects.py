@@ -420,3 +420,21 @@ def test_futures_pipelines_pass_commodity_to_ab():
     b = {x["name"]: x for x in BALANCE_SHEET["steps"]}
     assert b["build"]["params"]["commodity"] == want
     assert b["news"]["params"]["commodity"] == want
+
+
+def test_futures_pipelines_pass_external_news_items():
+    """外部检索结果从运行参数透传给 B，不能只在 CLI 里可用。"""
+    from multi_agent.pipelines import BALANCE_SHEET
+    from multi_agent.projects.trade.futures_balance import BALANCE_PIPELINE, DEBATE_PIPELINE
+
+    want = "${params.news_items}"
+
+    s = {x["name"]: x for x in BALANCE_PIPELINE["steps"]}
+    assert s["news"]["params"]["items"] == want
+
+    d = {x["name"]: x for x in DEBATE_PIPELINE["steps"]}
+    for name in ("news_balance", "news_event"):
+        assert d[name]["params"]["items"] == want, f"{name} 没带外部新闻"
+
+    b = {x["name"]: x for x in BALANCE_SHEET["steps"]}
+    assert b["news"]["params"]["items"] == want

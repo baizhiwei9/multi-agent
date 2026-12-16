@@ -65,7 +65,8 @@ BALANCE_SHEET = {
 
         {"name": "news", "capability": "B", "action": "scan_news",
          "params": {"hours": "${params.hours}",
-                    "commodity": "${params.commodity}"}, "timeout_s": 300,
+                    "commodity": "${params.commodity}",
+                    "items": "${params.news_items}"}, "timeout_s": 300,
          "depends_on": ["build"]},
 
         {"name": "store_news", "capability": "db", "action": "append",
