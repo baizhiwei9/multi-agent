@@ -301,7 +301,8 @@ class KeywordSet:
             for g in self.groups]}
 
 
-def judge_via_llm(prompt_prefix: str = "") -> Callable[[Dict[str, Any]], bool]:
+def judge_via_llm(prompt_prefix: str = "",
+                  profile: str = "detective_fast") -> Callable[[Dict[str, Any]], bool]:
     """把 `llm/chat` 包成 `judge(hit)`：模型说"是"才算命中。
 
     只在 `mode="llm"` 的组上用；端点没配时 `chat` 返回 degraded，这里按"不否决"处理
@@ -313,7 +314,8 @@ def judge_via_llm(prompt_prefix: str = "") -> Callable[[Dict[str, Any]], bool]:
         prompt = (f"{prompt_prefix}\n"
                   f"这行日志/新闻是否真的属于「{hit.get('group')}」这一类、值得往上报警？\n"
                   f"只回答 YES 或 NO。\n\n{hit.get('line') or ''}")
-        res = chat({"prompt": prompt, "system": "只回答 YES 或 NO"})
+        res = chat({"prompt": prompt, "system": "只回答 YES 或 NO",
+                    "profile": profile})
         if res.get("degraded"):
             return True
         text = str(res.get("text") or "").strip().upper()
