@@ -56,20 +56,28 @@ BALANCE_PIPELINE: Dict[str, Any] = {
         {"name": "vet_news", "capability": "Q", "action": "verdict",
          "params": {"commodity": "${params.commodity}"},
          "depends_on": ["news"],
-         "when": {"step": "news", "path": "result.events", "op": "gt", "value": 0}},
+         "when": {"step": "news",
+                  "path": "result.by_commodity.${params.commodity}.major",
+                  "op": "gt", "value": 0}},
 
         {"name": "shock", "capability": "C", "action": "shock",
-         "params": {"commodity": "${params.commodity}"},
+         "params": {"commodity": "${params.commodity}",
+                    "events": "${steps.news.result.by_commodity.${params.commodity}.events}"},
          "depends_on": ["vet_news"], "timeout_s": 600},
 
         {"name": "review", "capability": "D", "action": "review",
-         "params": {"commodity": "${params.commodity}"},
+         "params": {"commodity": "${params.commodity}",
+                    "events": "${steps.news.result.by_commodity.${params.commodity}.events}",
+                    "shocks": "${steps.shock.result.shocks}"},
          "depends_on": ["shock"]},
 
         # 报告只依赖"数据已入库 + 新闻已入库"；审校被跳过（当日无新闻）时照样出报表，
         # 否则空事件日会连 report → audit → final 一起被连坐跳过，run 却标 succeeded。
         {"name": "report", "capability": "E", "action": "report",
-         "params": {"commodity": "${params.commodity}"},
+         "params": {"commodity": "${params.commodity}",
+                    "news": "${steps.news.result.by_commodity.${params.commodity}}",
+                    "shocks": "${steps.review.result.shocks}",
+                    "reviews": "${steps.review.result.reviews}"},
          "depends_on": ["store_balance", "store_news", "review"],
          "run_on_skipped": ["review"]},
 
