@@ -86,7 +86,7 @@ class Coordinator:
 
     # ---------- 对外 ----------
     def start(self, pipeline: Any, params: Optional[Dict[str, Any]] = None,
-              run_id: Optional[str] = None) -> Dict[str, Any]:
+              run_id: Optional[str] = None, *, _ephemeral: bool = False) -> Dict[str, Any]:
         spec = PIPELINES.get(pipeline) if isinstance(pipeline, str) else pipeline
         if not spec:
             raise ValueError(f"未知流水线：{pipeline}")
@@ -109,6 +109,10 @@ class Coordinator:
                             "plan_graph": dict(spec.get("plan_graph") or {})},
                "warnings": [{"step": "as_of", "reason": w} for w in _asof_findings],
                "audit": {"level": params["audit_level"], "verdict": None}}
+        if _ephemeral:
+            # 动态图不登记进全局 PIPELINES（否则每次 run_graph 都永久长一项）；
+            # spec 随 run 快照落库，resume/retry 从快照取，进程重启也能续跑。
+            run["pipeline_spec"] = copy.deepcopy(spec)
         # foreach 配错要在建 run 之前就拒绝（否则要等执行线程才发现，run 会卡在 running）
         for step in spec["steps"]:
             fo = step.get("foreach")
@@ -209,8 +213,8 @@ class Coordinator:
                                f"请传 capability=/action= 或在节点里写"],
                     "waves": res["waves"], "width": width}
 
-        # 图是一次性的，但名字必须登记：`resume`（局部重试）靠 pipeline 名回查 spec，
-        # 不登记就会在重试时报“流水线已不存在”。名字带短 hash，避免两次同一 goal 互相覆盖。
+        # 图是一次性的：不写进全局 `PIPELINES`（否则每次调用都永久多一条）。
+        # spec 由 start 随 run 快照保存，`resume`/`retry` 从快照取，重试不报“流水线已不存在”。
         name = (f"plan_graph:{(plan.get('goal') or 'untitled')[:32]}:"
                 f"{uuid.uuid4().hex[:6]}")
         spec = {
@@ -219,8 +223,7 @@ class Coordinator:
             "concurrency": max(1, min(width or 1, max_width)),
             "plan_graph": {"enabled": True, "max_depth": max_depth, "max_width": max_width},
         }
-        PIPELINES[name] = spec
-        snapshot = self.start(spec, params, run_id=run_id)
+        snapshot = self.start(spec, params, run_id=run_id, _ephemeral=True)
         return {"ok": True, "run_id": snapshot["run_id"], "snapshot": snapshot,
                 "gate": {"depth": depth, "width": width,
                          "max_depth": max_depth, "max_width": max_width,
@@ -987,7 +990,7 @@ class Coordinator:
             if state not in TERMINAL + ("paused",) and not (state == "running" and force):
                 raise ValueError(f"run {run_id} 还在 {state}，不能 resume"
                                  "（确认进程已退出后传 force=True）")
-            spec = PIPELINES.get(run.get("pipeline") or "")
+            spec = run.get("pipeline_spec") or PIPELINES.get(run.get("pipeline") or "")
             if not spec:
                 raise ValueError(f"流水线已不存在：{run.get('pipeline')}")
             run["resume_count"] = int(run.get("resume_count") or 0) + 1

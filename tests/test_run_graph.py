@@ -16,6 +16,7 @@ from multi_agent.client import AgentRuntime
 from multi_agent.coordinator import CoordinatorAgent
 from multi_agent.dbmanager import DBClient, DBManager
 from multi_agent.server import HubServer
+from multi_agent.pipelines import PIPELINES
 
 TOKEN = "plan-graph-token"
 CALLS = {"count": {}, "lock": threading.Lock()}
@@ -155,6 +156,29 @@ def test_failed_step_skips_downstream_and_retry_only_reruns_them(stack):
     # 已成功的 ok 不重做（调用次数不变），失败与下游会重排
     assert CALLS["count"]["q-ok"] == before["q-ok"]
     assert run2["steps"]["bad"]["state"] in ("failed", "succeeded")
+
+
+def test_run_graph_does_not_leak_pipelines_and_retry_survives(stack):
+    """动态图不登记进全局 PIPELINES；终态后 retry 仍能靠 run 快照里的 spec 续跑。"""
+    _, ca = stack
+    before = set(PIPELINES)
+    run_ids = []
+    for i in range(3):
+        out = ca.coord.run_graph(
+            _plan(_node(f"n{i}", cap="w"), goal=f"leak-{i}"),
+            {"as_of": "2026-12-17"})
+        assert out["ok"], out
+        run_ids.append(out["run_id"])
+        run = ca.coord.wait(out["run_id"], timeout=30)
+        assert run["state"] == "succeeded"
+        assert run["pipeline"].startswith("plan_graph:")
+    assert set(PIPELINES) == before, "run_graph 不应往 PIPELINES 里永久注册新流水线"
+    # 已成功终态的 run 用 retry 仍可解析 spec（已成功步骤不重跑）
+    before_calls = sum(CALLS["count"].values())
+    ca.coord.retry(run_ids[-1])
+    run2 = ca.coord.wait(run_ids[-1], timeout=30)
+    assert run2["state"] == "succeeded"
+    assert sum(CALLS["count"].values()) == before_calls
 
 
 def test_switch_off_rejects(stack):

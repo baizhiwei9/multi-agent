@@ -215,13 +215,14 @@ class FuturesBalanceProject(Project):
     audit_project = "balance_sheet"
     pipeline = BALANCE_PIPELINE
     extra_pipelines = (DEBATE_PIPELINE,)
+    requires_as_of = True
 
     def _commodity_debate(self) -> Dict[str, Any]:
         """商品多空辩论流水线（延迟导入：PIPELINES 在 integrations 侧，避免模块环）。"""
         from ...integrations.adversary import PIPELINES
         return PIPELINES["commodity_debate"]
     default_params = {"commodity": "copper", "hours": 24, "audit_level": "rule",
-                      "out_dir": None, "logger_backlog": None,
+                      "as_of": "", "out_dir": None, "logger_backlog": None,
                       "regrets": [], "resolved_regrets": [],
                       # 开关必须显式声明（spec/switches.json）
                       "wrap_up": {"enabled": False},

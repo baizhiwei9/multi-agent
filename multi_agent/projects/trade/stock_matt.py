@@ -100,6 +100,7 @@ class StockMattProject(Project):
                    "口径由 stock profile 审计")
     audit_project = "stock"
     pipeline = MATT_PIPELINE
+    requires_as_of = True
     default_params = {"as_of": "", "hours": 24, "strict": False, "audit_level": "rule",
                       # 股票专用风控官输入：风控评分技能的文字版与其结构化字段
                       "risk_text": "", "risk_score": {}, "datahub_path": "",

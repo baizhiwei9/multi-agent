@@ -144,6 +144,47 @@ def test_step_without_declaration_not_injected(stack):
     assert "as_of" not in SEEN[0], SEEN[0]
 
 
+def test_installed_production_pipelines_require_as_of(stack):
+    """生产/回测项目声明 requires_as_of 后，安装出的流水线缺 as_of 必须在建 run 前拒绝。"""
+    from multi_agent.projects import install_pipelines
+    from multi_agent.projects.base import Project, ProjectRegistry
+
+    install_pipelines()
+    for name in ("stock_matt", "futures_balance", "futures_balance_debate"):
+        assert PIPELINES[name].get("as_of") == "required", name
+        with pytest.raises(ValueError):
+            stack[1].coord.start(name, {})
+    # 要求 as_of 的探针项目走 install_pipelines 也能端到端跑通
+    reg = ProjectRegistry()
+
+    class ProbeReq(Project):
+        name = "probe-req"
+        requires_as_of = True
+        default_params = {"wrap_up": {"enabled": False},
+                          "plan_graph": {"enabled": False}}
+        roles = ()
+        pipeline = None
+
+    # Project.validate 要求角色非空；直接注册一个最小合法项目（复用 probe capability）
+    from multi_agent.projects.base import RoleSpec
+
+    class ProbeReq2(ProbeReq):
+        roles = (RoleSpec("probe", ["run"], "probe"),)
+        pipeline = {"name": "probe_req", "steps": [
+            {"name": "step", "capability": "probe", "action": "run",
+             "params": {"tag": "r"}, "as_of": True}]}
+
+    reg.register(ProbeReq2())
+    install_pipelines(reg)
+    assert PIPELINES["probe_req"].get("as_of") == "required"
+    with pytest.raises(ValueError):
+        stack[1].coord.start("probe_req", {})
+    run = stack[1].coord.start("probe_req", {"as_of": "20261127"})
+    snap = stack[1].coord.wait(run["run_id"], timeout=20)
+    assert snap["state"] == "succeeded", snap
+    assert snap["as_of"] == "2026-11-27"
+
+
 def test_future_as_of_clamped_with_warning(stack):
     _, ca = stack
     PIPELINES["asof_probe"] = _pipeline()
