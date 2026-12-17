@@ -19,6 +19,9 @@ from __future__ import annotations
 from .base import (REGISTRY, Project, ProjectRegistry, RoleProject, RoleSpec,
                    install_pipelines, register)
 from .example_min import MinimalReportProject
+from .creative_workbench import (CreativeWorkbenchProject, CREATIVE_PLAN_PIPELINE,
+                                  CREATIVE_AUTHOR_PIPELINE,
+                                  CREATIVE_DIRECTOR_PLAN_PIPELINE, CREATIVE_DIRECTOR_WORK_PIPELINE)
 from .flows import check_capabilities, register_flow, required_capabilities
 from .netdev import (BugCollectProject, BugTriageProject, BugfixDevProject,
                      BugfixReportProject, GAME_SERVER_PIPELINE, GameServerProject)
@@ -37,6 +40,7 @@ from ..frameworks.news.collectors import (DataHubNewsCollector, NewsCollector,
 BUILTIN = (
     # 业务聚合项目（demo 用）
     MinimalReportProject, FuturesBalanceProject, StockMattProject, GameServerProject,
+    CreativeWorkbenchProject,
     # 交易域单角色
     NewsCollectProject, NewsAssessProject, BalanceSheetProject, TransmitProject,
     # 互联网开发域单角色
@@ -75,4 +79,7 @@ __all__ = [
     "register_flow", "required_capabilities", "check_capabilities",
     # 最小示例
     "MinimalReportProject",
+    "CreativeWorkbenchProject", "CREATIVE_PLAN_PIPELINE",
+    "CREATIVE_AUTHOR_PIPELINE", "CREATIVE_DIRECTOR_PLAN_PIPELINE",
+    "CREATIVE_DIRECTOR_WORK_PIPELINE",
 ]

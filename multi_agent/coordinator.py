@@ -137,6 +137,72 @@ class Coordinator:
             runs = sorted(self._runs.values(), key=lambda r: r["created"], reverse=True)
         return copy.deepcopy(runs[:limit])
 
+    def import_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
+        """导入外部编排器（如 DSH Creative Workbench）已经完成的运行。
+
+        运行由外部真实执行，这里只登记调用图/步骤/用量，供 Hub 的流水线视图可见；
+        不重新调度任何 Hub Agent。步骤是 ``{name: {...}}``，``depends_on`` 保留真实调用边。
+        """
+        if not isinstance(run, dict):
+            raise ValueError("import_run 需要运行快照对象")
+        snapshot = copy.deepcopy(run)
+        run_id = str(snapshot.get("run_id") or ("r_" + uuid.uuid4().hex[:12]))
+        snapshot["run_id"] = run_id
+        snapshot.setdefault("pipeline", "creative_workbench")
+        snapshot.setdefault("state", "succeeded")
+        snapshot.setdefault("params", {})
+        snapshot.setdefault("channels", {})
+        snapshot.setdefault("warnings", [])
+        snapshot.setdefault("audit", {"level": "none", "verdict": None})
+        steps = snapshot.get("steps") or {}
+        if isinstance(steps, list):
+            steps = {str(step.get("name") or f"step-{i}"): step for i, step in enumerate(steps) if isinstance(step, dict)}
+        if not isinstance(steps, dict):
+            raise ValueError("运行快照的 steps 必须是对象或数组")
+        snapshot["steps"] = steps
+        now = time.time()
+        snapshot.setdefault("created", now)
+        snapshot.setdefault("updated", now)
+        with self._lock:
+            self._runs[run_id] = snapshot
+        self._persist(snapshot)
+
+        out_dir = (snapshot.get("params") or {}).get("out_dir")
+        if out_dir:
+            try:
+                from .observability.pipeline_map import refresh_manifest, render_run
+
+                context_steps = []
+                for name, step in steps.items():
+                    item = step if isinstance(step, dict) else {}
+                    context_steps.append({
+                        "name": name,
+                        "capability": item.get("capability"),
+                        "action": item.get("action"),
+                        "depends_on": list(item.get("depends_on") or []),
+                        "state": item.get("state") or "pending",
+                        "error": item.get("error"),
+                        "reason": item.get("reason"),
+                        "degraded": bool(item.get("degraded")),
+                    })
+                render_run({
+                    "run_id": run_id,
+                    "pipeline": snapshot.get("pipeline"),
+                    "state": snapshot.get("state"),
+                    "params": snapshot.get("params") or {},
+                    "steps": context_steps,
+                    "warnings": snapshot.get("warnings") or [],
+                }, os.path.join(str(out_dir), "pipeline_map.png"),
+                    title=f"调用框架图 · {snapshot.get('pipeline') or ''}")
+                refresh_manifest(str(out_dir))
+            except Exception as exc:  # noqa: BLE001 - 画图失败不能回滚登记
+                snapshot.setdefault("warnings", []).append(
+                    {"step": "pipeline_map", "reason": f"{type(exc).__name__}: {exc}"})
+                with self._lock:
+                    self._runs[run_id] = snapshot
+                self._persist(snapshot)
+        return self._snapshot(run_id)
+
     def wait(self, run_id: str, timeout: float = 300) -> Dict[str, Any]:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -313,6 +379,10 @@ class Coordinator:
         # 必须在 _finish 之前：否则客户端看到终态就去读 manifest，会读到旧哈希。
         if spec.get("render_map"):
             self._render_pipeline_map(run_id, by_name, spec)
+        if spec.get("render_runtime"):
+            self._render_runtime_trace(run_id, spec)
+        if spec.get("render_flow"):
+            self._render_pipeline_flow(run_id, spec)
         # 收口闸门：契约没过、或没长出知识，就不能报成功——只判 step succeeded 不够。
         contract = spec.get("contract")
         run_params = (self._runs.get(run_id) or {}).get("params") or {}
@@ -1125,6 +1195,76 @@ class Coordinator:
                 snap = copy.deepcopy(run)
             self._persist(snap)
 
+    def _render_runtime_trace(self, run_id: str, spec: Dict[str, Any]) -> None:
+        """用框架 RuntimeTrace 统一落盘角色/模型调用与费用。
+
+        角色可能是外部 DSH worker：它在 Hub task result 里带 `_hub_usage`。
+        这里不关心角色实现，只按框架的 UsageLedger 记账和出图。
+        """
+        try:
+            snap = self._snapshot(run_id)
+            out_dir = (snap.get("params") or {}).get("out_dir")
+            if not out_dir:
+                return
+            from .observability.runtime_trace import RuntimeTrace
+
+            trace = RuntimeTrace(str(out_dir), title=f"运行追踪 · {spec.get('name') or ''}",
+                                 profile=False, atexit_enabled=False).start()
+            for name, step in (snap.get("steps") or {}).items():
+                started, ended = step.get("started"), step.get("ended")
+                trace.record_agent_call(
+                    capability=step.get("capability") or "",
+                    action=step.get("action") or "",
+                    duration_ms=int((ended - started) * 1000) if started and ended else 0,
+                    ok=step.get("state") in ("succeeded", "degraded", "skipped"),
+                    error=((step.get("error") or {}).get("message") if isinstance(step.get("error"), dict) else ""),
+                )
+                result = step.get("result")
+                usage = result.get("_hub_usage") if isinstance(result, dict) else None
+                if isinstance(usage, dict):
+                    trace.record_model_call({
+                        "caller": usage.get("role") or step.get("capability") or name,
+                        "model": usage.get("model") or "",
+                        "provider": usage.get("provider") or "",
+                        "usage": usage.get("usage") or {},
+                        "role": usage.get("role") or step.get("capability") or name,
+                        "task_id": step.get("task_id"),
+                        "role_session_id": usage.get("sessionId"),
+                    })
+            trace.finish()
+        except Exception as exc:  # noqa: BLE001 - 观测失败不影响 run 终态
+            with self._lock:
+                run = self._runs[run_id]
+                run.setdefault("warnings", []).append(
+                    {"step": "runtime_trace", "reason": f"{type(exc).__name__}: {exc}"})
+                out = copy.deepcopy(run)
+            self._persist(out)
+
+    def _render_pipeline_flow(self, run_id: str, spec: Dict[str, Any]) -> None:
+        """把 Coordinator/Hub 的 task/result 写成框架统一消息流（JSON + Mermaid）。"""
+        try:
+            snap = self._snapshot(run_id)
+            out_dir = (snap.get("params") or {}).get("out_dir")
+            if not out_dir:
+                return
+            from .observability.flow import FlowTrace
+
+            flow = FlowTrace.from_pipeline_run(snap, spec)
+            flow.save_json(str(out_dir) + "/flow.json")
+            with open(str(out_dir) + "/flow.mmd", "w", encoding="utf-8") as f:
+                f.write(flow.render_mermaid())
+            try:
+                flow.render(str(out_dir) + "/flow.jpg")
+            except Exception:
+                pass  # 没有中文字体时仍保留 JSON/Mermaid
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                run = self._runs[run_id]
+                run.setdefault("warnings", []).append(
+                    {"step": "flow", "reason": f"{type(exc).__name__}: {exc}"})
+                out = copy.deepcopy(run)
+            self._persist(out)
+
     def _run_context(self, run_id: str, by_name: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         """给日志官一类步骤的只读运行快照（零 token、不含结果正文）。
 
@@ -1170,6 +1310,7 @@ class CoordinatorAgent:
         runtime.add_handler("coordinator", "runs", self._runs)
         runtime.add_handler("coordinator", "resume", self._resume)
         runtime.add_handler("coordinator", "notify", self._notify)
+        runtime.add_handler("coordinator", "import", self._import)
 
     def _start(self, params: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
         run = self.coord.start(params["pipeline"], params.get("params") or {})
@@ -1190,6 +1331,10 @@ class CoordinatorAgent:
                 "ts": time.time(), "source": ctx.get("agent_id"),
             })
         return {"ok": True}
+
+    def _import(self, params: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """导入外部编排器已经完成的 run；只登记，不重新派发。"""
+        return self.coord.import_run(params.get("run"))
 
     def _resume(self, params: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
         """断点续跑：给 run_id，已成功的步骤不重做。

@@ -569,6 +569,69 @@ class FlowTrace:
                                brief_truncated=bool(sup.get("truncated")))
 
     # ---------- 输出 ----------
+    @classmethod
+    def from_pipeline_run(cls, run: Dict[str, Any], spec: Dict[str, Any],
+                          title: str = "") -> "FlowTrace":
+        """通用 pipeline 消息流：Coordinator 派 task、角色回 result。
+
+        角色可以是框架内置 worker，也可以是外部 DSH 角色 subagent；这里只读
+        Hub/Coordinator 的步骤事实，因此所有 Project 共用同一套消息图。
+        """
+        steps_spec = {s.get("name"): s for s in (spec.get("steps") or [])}
+        run_steps = run.get("steps") or {}
+        actors = [("coordinator", "Coordinator\n(Hub)")]
+        for name, step_spec in steps_spec.items():
+            label = step_spec.get("capability") or name
+            actors.append((name, f"{label}\n({name})"))
+        msgs = []
+        n = 0
+        for name, step_spec in steps_spec.items():
+            step = run_steps.get(name) or {}
+            n += 1
+            msgs.append(Msg("coordinator", name, f"task {name}",
+                            f"{step_spec.get('capability') or name}/{step_spec.get('action') or ''}"
+                            + (" ← " + ", ".join(step_spec.get("depends_on") or []) if step_spec.get("depends_on") else ""),
+                            "request", seq=n))
+            n += 1
+            result = step.get("result")
+            usage = result.get("_hub_usage") if isinstance(result, dict) else None
+            detail = str(step.get("state") or "pending")
+            if isinstance(usage, dict) and isinstance(usage.get("usage"), dict):
+                detail += f"；{usage.get('usage', {}).get('totalTokens', 0)} token"
+            msgs.append(Msg(name, "coordinator", f"result {name}", detail, "return", seq=n))
+        cost = {}
+        try:
+            from ..observability.cost import UsageLedger
+
+            ledger = UsageLedger()
+            for name, step in run_steps.items():
+                result = step.get("result")
+                usage = result.get("_hub_usage") if isinstance(result, dict) else None
+                if isinstance(usage, dict) and isinstance(usage.get("usage"), dict):
+                    ledger.add(usage.get("role") or name, usage["usage"],
+                               model=str(usage.get("model") or ""))
+            cost = ledger.summary()
+        except Exception:
+            cost = {}
+        pipeline = spec.get("name") or run.get("pipeline") or "pipeline"
+        return cls(text := (title or f"消息流 · {pipeline}"),
+                   f"{pipeline} · {run.get('run_id') or ''}",
+                   actors, msgs, notes=[], meta={"pipeline": pipeline,
+                                                 "run_id": run.get("run_id")},
+                   cost=cost)
+
+    def render_mermaid(self) -> str:
+        """不依赖字体/Pillow 的消息序列图，便于在 Markdown/浏览器中渲染。"""
+        lines = ["sequenceDiagram", "    autonumber"]
+        for actor_id, label in self.actors:
+            short = str(label).replace("\n", " ").replace(":", "：")
+            lines.append(f"    participant {actor_id} as {short}")
+        for m in self.messages:
+            arrow = "-->>" if m.kind == "return" else "->>"
+            label = str(m.label).replace("\n", " ").replace(":", "：")
+            lines.append(f"    {m.src}{arrow}{m.dst}: {label}")
+        return "\n".join(lines) + "\n"
+
     def save_json(self, path: str | Path) -> None:
         data = {
             "title": self.title, "subtitle": self.subtitle,

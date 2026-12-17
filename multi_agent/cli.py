@@ -361,7 +361,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ca = CoordinatorAgent(a.hub, token=_token(a), db=db)
         rt = AgentRuntime(a.hub, a.id,
                           [{"name": "coordinator",
-                            "actions": ["start", "status", "runs", "resume", "notify"]}],
+                            "actions": ["start", "status", "runs", "resume", "notify", "import"]}],
                           token=_token(a), concurrency=2, poll_wait=5)
         ca.attach(rt)
         info = rt.start()

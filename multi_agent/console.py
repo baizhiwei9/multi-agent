@@ -94,6 +94,10 @@ CONSOLE_HTML = """<!doctype html>
              align-items: start; }
   .steprow .res { color: var(--muted); word-break: break-all; }
   .hidden { display: none !important; }
+  .callgraph { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; font-size: 12px; }
+  .cg-node { display: inline-flex; gap: 6px; align-items: baseline; padding: 2px 0; }
+  .cg-child { position: relative; padding-left: 16px; }
+  .cg-child::before { content: '↳'; position: absolute; left: 2px; color: var(--muted); }
 
   /* 表 */
   table { border-collapse: collapse; width: 100%; background: var(--card);
@@ -253,7 +257,7 @@ function clipParams(p) {
   Object.keys(p || {}).forEach(k => { if (k !== "audit_level") keep[k] = p[k]; });
   return short(keep, 90);
 }
-function isMeta(t) { return t.capability === "coordinator" && ["runs", "status"].includes(t.action); }
+function isMeta(t) { return t.capability === "coordinator" && ["runs", "status", "import"].includes(t.action); }
 
 /* ---------- 派任务 ---------- */
 function toggleDispatch() {
@@ -401,7 +405,22 @@ function renderRun(r) {
     </div>
     <div class="steps">${pills || '<span class="muted">无步骤</span>'}</div>
     <div class="stepdetail ${expandedRuns.has(r.run_id) ? "" : "hidden"}" id="runDetail_${esc(r.run_id)}">${rows}</div>
+    ${r.call_graph ? renderCallGraph(r.call_graph) : ''}
   </div>`;
+}
+function renderCallGraph(g) {
+  if (!g || !Array.isArray(g.nodes) || !g.nodes.length) return '';
+  const byParent = {};
+  g.nodes.forEach(n => { const k = n.parent || ''; (byParent[k] = byParent[k] || []).push(n); });
+  const node = n => `<span class="cg-node"><b>${esc(n.name || n.role || '')}</b>`
+    + `<span class="muted">${esc(n.role || '')}</span>`
+    + `<span class="muted">${Number(n.tokens || 0).toLocaleString()} tok</span>`
+    + (n.cost !== undefined && n.cost !== null ? `<span class="muted">¥${Number(n.cost).toFixed(4)}</span>` : '')
+    + `</span>`;
+  const walk = (n, depth) => node(n) + ((byParent[n.id] || []).map(c =>
+    `<div class="cg-child" style="margin-left:${depth ? 14 : 0}px">${walk(c, depth + 1)}</div>`).join(''));
+  const root = g.nodes.find(n => !n.parent) || g.nodes[0];
+  return `<div class="callgraph"><div class="muted">调用关系（真实子 Agent / token / 估算费用）</div>${walk(root, 0)}</div>`;
 }
 function toggleRun(runId) {
   const el = $("runDetail_" + runId);
