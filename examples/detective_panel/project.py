@@ -1492,7 +1492,7 @@ class DetectivePanelProject(Project):
     audit_project: Optional[str] = None
     default_params = {"topic": "（未给议题）",
                       # 开关必须显式声明（spec/switches.json）：多席评议容易跑满轮次
-                      "wrap_up": {"enabled": True},
+                      "wrap_up": {"enabled": False},
                       "plan_graph": {"enabled": False}}
 
     def __init__(self, reporter: Optional[Reporter] = None, instances: int = 1,

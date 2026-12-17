@@ -93,7 +93,8 @@ def test_install_pipelines_carries_switches():
 
     install_pipelines()
     spec = PIPELINES["min_report"]
-    assert spec["wrap_up"]["enabled"] is True
+    # 两个开关默认都是关，但必须随流水线登记（项目显式写的就是 false，不靠默认值隐性生效）
+    assert spec["wrap_up"]["enabled"] is False
     assert spec["plan_graph"]["enabled"] is False
 
 

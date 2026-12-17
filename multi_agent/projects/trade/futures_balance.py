@@ -216,7 +216,7 @@ class FuturesBalanceProject(Project):
                       "out_dir": None, "logger_backlog": None,
                       "regrets": [], "resolved_regrets": [],
                       # 开关必须显式声明（spec/switches.json）
-                      "wrap_up": {"enabled": True},
+                      "wrap_up": {"enabled": False},
                       "plan_graph": {"enabled": False}}
 
     roles = [

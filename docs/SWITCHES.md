@@ -47,16 +47,20 @@ class DebateStockProject(StockMattProject):
 - **skill / 提示词**：模型会把值当指令执行，且与代码默认值形成第二真相源。skill 只写"本项目开了什么、意味着什么"。
 - **只在 README 口头说明**：代码不读，改代码时不会同步。
 
-## 各项目现状（2026-12-17）
+## 各项目现状（2026-12-17）：默认一律关
 
-| 项目 | wrap_up | plan_graph | 理由 |
+| 项目 | wrap_up | plan_graph | 说明 |
 |---|---|---|---|
-| framework: min-report / game-server / futures-balance / stock-matt | 开 | 关 | 多步跑满轮次时先收口 |
-| ChainScope（产业链） | 开（`chain_summary` 定制） | 关 | 四路研究 + 汇总，汇总席最容易跑满 |
-| MeetingAnaly | 开 | 关 | 五源发现 + 正文核验 |
-| ResearchLab | 开（`research_eval` 定制，reserve 2） | **开**（depth 6 / width 4） | 探索型，研究天然按数据决定下一步 |
-| debate-stock | 开（bull/bear/judge 定制） | 关 | 多空顺序是语义要求，不允许改图 |
-| BalanceAI | 关 | 关 | 结构化计算，不跑长工具链 |
+| framework: min-report / game-server / futures-balance / stock-matt / creative-workbench | 关 | 关 | 需要时开 wrap_up（跑满轮次先收口） |
+| ChainScope（产业链） | 关 | 关 | 需要时开（`chain_summary` 的定制收尾已写好） |
+| MeetingAnaly | 关 | 关 | 需要时开 |
+| ResearchLab | 关 | 关 | 需要时开 wrap_up；plan_graph 等 `run_graph` 接线后再开 |
+| debate-stock | 关 | 关 | 需要时开 wrap_up；多空顺序是语义要求，不建议开图 |
+| BalanceAI | 关 | 关 | 结构化计算，两个都不需要 |
+
+开关的默认值是**关**，项目里也显式写 false（validate 强制写出来）。要启用时只改该项目
+`default_params` 里的 `enabled: false → true`；`reserve_rounds` / `by_role` 等口径已经写在
+声明里，不用重新设计。
 
 ## 未完成部分（别误读）
 
