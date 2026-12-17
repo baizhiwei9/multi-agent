@@ -620,3 +620,107 @@ def test_futures_balance_report_is_decoupled_from_review():
     steps = {s["name"]: s for s in BALANCE_PIPELINE["steps"]}
     assert steps["report"]["depends_on"] == ["store_balance", "store_news", "review"]
     assert steps["report"]["run_on_skipped"] == ["review"]
+
+
+def test_import_external_workbench_run():
+    """外部 Workbench 已完成 run 能进入 Hub 流水线视图，保留真实调用图与步骤。"""
+    from multi_agent.coordinator import Coordinator
+
+    coord = Coordinator("http://127.0.0.1:1", token="t")
+    run = {
+        "run_id": "cw_test",
+        "pipeline": "creative_workbench",
+        "state": "succeeded",
+        "params": {"total_tokens": 150, "total_cost": 0.015, "cost_currency": "CNY"},
+        "steps": {
+            "orchestrator": {"state": "succeeded", "capability": "creative-workbench",
+                             "action": "orchestrate", "depends_on": []},
+            "asset-keeper": {"state": "succeeded", "capability": "creative-asset-keeper",
+                             "action": "run", "depends_on": ["orchestrator"]},
+        },
+        "call_graph": {"nodes": [
+            {"id": "orchestrator", "name": "创作工作台编排器", "parent": ""},
+            {"id": "c1", "name": "素材", "parent": "orchestrator"},
+        ], "edges": [{"from": "orchestrator", "to": "c1"}]},
+    }
+    snap = coord.import_run(run)
+    assert snap["run_id"] == "cw_test"
+    assert snap["steps"]["asset-keeper"]["depends_on"] == ["orchestrator"]
+    assert snap["call_graph"]["nodes"][1]["parent"] == "orchestrator"
+    assert [r["run_id"] for r in coord.list_runs()] == ["cw_test"]
+
+
+def test_creative_workbench_project_is_framework_pipeline():
+    """Creative Workbench 必须是 Multi Agent Project：角色/pipeline 由框架注册。"""
+    from multi_agent.pipelines import PIPELINES
+    from multi_agent.projects import REGISTRY, install_pipelines
+
+    install_pipelines()
+    project = REGISTRY.get("creative-workbench")
+    assert project is not None
+    names = {r.name for r in project.roles}
+    assert {"creative-asset-keeper", "creative-outline", "creative-scene-scheduler",
+            "creative-author", "creative-continuity",
+            "director-asset-keeper", "director-screenwriter", "director-visual",
+            "director-editor", "director-reviewer"} <= names
+    for name in ("creative_workbench_plan", "creative_workbench_director_plan",
+                 "creative_workbench_author", "creative_workbench_director_work"):
+        spec = PIPELINES[name]
+        assert spec.get("render_map") is True
+        assert spec["steps"]
+    author = next(s for s in PIPELINES["creative_workbench_author"]["steps"] if s["name"] == "author")
+    assert author.get("foreach", {}).get("from") == "${params.scenes}"
+
+
+def test_creative_workbench_pipeline_produces_native_pipeline_map(tmp_path):
+    """框架 Coordinator 跑 Creative pipeline，并落原生 pipeline_map。"""
+    from multi_agent.projects import install_pipelines
+    from multi_agent.projects.creative_workbench import CreativeWorkbenchProject
+
+    install_pipelines()
+    project = CreativeWorkbenchProject()
+    srv = HubServer(host="127.0.0.1", port=0, db_path=":memory:", token=TOKEN)
+    srv.start_background()
+    rt = AgentRuntime(srv.url, "creative-worker", project.manifests(),
+                      token=TOKEN, concurrency=1, poll_wait=1)
+    for role in project.roles:
+        rt.add_handler(role.name, "run",
+                       (lambda name: (lambda p, c: {
+                           "ok": True, "role": name, "project": p.get("project"),
+                           "_hub_usage": {
+                               "role": name, "model": "deepseek-flash",
+                               "provider": "deepseek-official",
+                               "usage": {"inputTokens": 100, "outputTokens": 50,
+                                         "totalTokens": 150, "cacheReadTokens": 0, "calls": 1},
+                           },
+                       }))(role.name))
+    rt.start()
+    ca = CoordinatorAgent(srv.url, token=TOKEN)
+    co = AgentRuntime(srv.url, "coordinator",
+                      [{"name": "coordinator",
+                        "actions": ["start", "status", "runs", "resume", "notify", "import"]}],
+                      token=TOKEN, concurrency=2, poll_wait=1)
+    ca.attach(co)
+    co.start()
+    try:
+        run = ca.coord.start("creative_workbench_plan",
+                             {"project": str(tmp_path), "mode": "author",
+                              "out_dir": str(tmp_path)})
+        snap = ca.coord.wait(run["run_id"], timeout=30)
+        assert snap["state"] == "succeeded"
+        assert {k: v["state"] for k, v in snap["steps"].items()} == {
+            "assets": "succeeded", "outline": "succeeded", "scenes": "succeeded"}
+        assert (tmp_path / "pipeline_map.png").is_file()
+        assert (tmp_path / "pipeline_map.json").is_file()
+        assert (tmp_path / "runtime_trace.json").is_file()
+        assert (tmp_path / "runtime_model_calls.json").is_file()
+        assert (tmp_path / "runtime_report.md").is_file()
+        assert (tmp_path / "flow.json").is_file()
+        flow_mmd = (tmp_path / "flow.mmd").read_text(encoding="utf-8")
+        assert "sequenceDiagram" in flow_mmd
+        assert "Coordinator" in flow_mmd
+        assert "creative-asset-keeper" in flow_mmd
+    finally:
+        co.stop()
+        rt.stop()
+        srv.stop()
