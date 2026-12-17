@@ -1490,7 +1490,10 @@ class DetectivePanelProject(Project):
     title = "多席评议裁决"
     description = "框架内检索 → 分析师（数量由配置定）各与 Debate 对话 → 经理（Supervisor）汇总 → 报告"
     audit_project: Optional[str] = None
-    default_params = {"topic": "（未给议题）"}
+    default_params = {"topic": "（未给议题）",
+                      # 开关必须显式声明（spec/switches.json）：多席评议容易跑满轮次
+                      "wrap_up": {"enabled": False},
+                      "plan_graph": {"enabled": False}}
 
     def __init__(self, reporter: Optional[Reporter] = None, instances: int = 1,
                  search_via: str = "search", search_action: str = "search",
