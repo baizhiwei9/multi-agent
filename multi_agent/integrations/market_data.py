@@ -236,8 +236,14 @@ def equity_fundamental(code: str, *, window: str = "近8个季度（PIT 日频�
                asof=last, window=window)
 
 
-def equity_technical(code: str, *, window: str = "60个交易日", **_: Any) -> Dict[str, Any]:
-    """日线 → 均线关系 / 20 日动量 / 量能比；bar 数不够就缺那个指标，不外推。"""
+def equity_technical(code: str, *, window: str = "60个交易日",
+                     asof: Optional[str] = None, **_: Any) -> Dict[str, Any]:
+    """日线 → 均线关系 / 20 日动量 / 量能比；bar 数不够就缺那个指标，不外推。
+
+    `asof` 给了就**只用到截止日为止的 bar**：回测/历史复盘不该用到未来的日线。
+    （以前这个参数落在 `**_` 里被吞掉，传了等于没传——同一份 as_of 在
+    `equity_fundamental` 是生效的，在 technical 不生效，调用方无从发现。）
+    """
     rows = _hub_rows("stock_daily", code) if code else []
     if not rows:
         return _envelope("equity.technical",
@@ -245,6 +251,14 @@ def equity_technical(code: str, *, window: str = "60个交易日", **_: Any) -> 
                          window=window, note="日线取不到（表/标的缺失）")
     key = _unique_key(rows, code)
     rows = [r for r in rows if r[0] == key]
+    end = _day(asof)
+    if end:
+        rows = [r for r in rows if _day(r[1]) <= end]
+        if not rows:
+            return _envelope("equity.technical",
+                             source="data_hub hub_points:stock_daily（本地库无该标的）",
+                             window=window,
+                             note=f"截止日 {end} 之前没有日线（库内只有更晚的数据）")
     rows = _tail(rows, 240)
     closes = [_num(p.get("close")) for _, _, p in rows]
     vols = [_num(p.get("vol")) for _, _, p in rows]

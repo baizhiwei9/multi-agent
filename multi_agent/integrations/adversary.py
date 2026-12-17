@@ -205,21 +205,15 @@ def _judge_prompt(topic: str, transcript: List[Dict[str, Any]],
 
 
 def _parse_json(text: Any) -> Optional[Dict[str, Any]]:
-    """从模型回包里抠出第一个 JSON 对象（容忍 ```json 围栏与前后废话）。"""
-    import json
-    import re
-    raw = str(text or "").strip()
-    if not raw:
-        return None
-    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
-    m = re.search(r"\{.*\}", raw, flags=re.S)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+    """从模型回包里抠出第一个 JSON 对象。
+
+    解析规则统一到 `frameworks/schemas.parse_json`（容忍 ```json 围栏与前后废话、
+    按括号配平截取）——以前 adversary / audit / hub_entry 各写一份，同一句坏 JSON
+    在不同入口得到不同后果。
+    """
+    from ..frameworks.schemas import parse_json
+
+    return parse_json(text)
 
 
 def _norm_stance(value: Any) -> Optional[str]:
