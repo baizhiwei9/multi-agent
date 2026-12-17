@@ -193,6 +193,9 @@ class Project:
     default_params: Dict[str, Any] = {}
     # 额外流水线：同一项目提供多套流程（如"简版"与"多轮评议版"），install 时一并装入
     extra_pipelines: Sequence[Dict[str, Any]] = ()
+    # 是否强制截止日：入 run 前必须显式给 as_of（生产/回测链不能悄悄跑成"今天"）。
+    # install_pipelines 会据此给流水线注入 `"as_of": "required"`。
+    requires_as_of: bool = False
 
     # ---------------- 角色 / 协议 ----------------
     def parallel_config(self) -> Dict[str, Any]:
@@ -370,6 +373,7 @@ class Project:
             # 运维不必去猜“这个项目到底开没开”（spec/switches.json 是规约）。
             "wrap_up": self.wrap_up_config(),
             "plan_graph": self.plan_graph_config(),
+            "requires_as_of": bool(self.requires_as_of),
         }
 
     def validate(self) -> List[str]:
@@ -468,6 +472,8 @@ def install_pipelines(registry: Optional[ProjectRegistry] = None) -> List[str]:
         # 两个开关同parallel一样随流水线登记：coordinator 只读 spec，不必再回查项目。
         spec.setdefault("wrap_up", project.wrap_up_config())
         spec.setdefault("plan_graph", project.plan_graph_config())
+        if getattr(project, "requires_as_of", False):
+            spec.setdefault("as_of", "required")
         if project.audit_project:
             spec.setdefault("audit_project", project.audit_project)
         P.PIPELINES[spec["name"]] = spec
@@ -480,6 +486,8 @@ def install_pipelines(registry: Optional[ProjectRegistry] = None) -> List[str]:
             spec_extra.setdefault("parallel", project.parallel_config())
             spec_extra.setdefault("wrap_up", project.wrap_up_config())
             spec_extra.setdefault("plan_graph", project.plan_graph_config())
+            if getattr(project, "requires_as_of", False):
+                spec_extra.setdefault("as_of", "required")
             if project.audit_project:
                 spec_extra.setdefault("audit_project", project.audit_project)
             P.PIPELINES[spec_extra["name"]] = spec_extra
