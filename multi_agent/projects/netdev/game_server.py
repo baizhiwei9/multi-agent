@@ -311,6 +311,7 @@ class GameServerProject(Project):
         "resolved_regrets": [],
         # 开关必须显式声明（spec/switches.json）：开发/评审多步跑满时先收口
         "wrap_up": {"enabled": False},
+        "plan_graph": {"enabled": False},
     }
 
     roles = [

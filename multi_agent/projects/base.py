@@ -53,7 +53,12 @@ _PARALLEL_BOUNDS = {"waves": (1, 32), "tool_calls": (1, 8), "evaluate_workers": 
 #: - by_role：按角色定制收尾指令（键 = step.role 或 capability，值 = 一句话要求）
 WRAP_UP_DEFAULTS: Dict[str, Any] = {"enabled": False, "reserve_rounds": 1, "by_role": {}}
 
+#: 动态图执行（plan_graph）：允许把模型画的图交给 coordinator 跑。
+#: - enabled：**默认关**——动态图 = 执行路径不可预知，属于“项目显式开启”的典型
+#: - max_depth / max_width：图的深度与每波宽度硬上限（画宽图会把 inflight 打满）
+PLAN_GRAPH_DEFAULTS: Dict[str, Any] = {"enabled": False, "max_depth": 4, "max_width": 4}
 _WRAP_BOUNDS = (0, 3)
+_PLAN_BOUNDS = {"max_depth": (1, 16), "max_width": (1, 32)}
 
 
 def normalize_wrap_up(raw: Any = None) -> Dict[str, Any]:
@@ -90,6 +95,33 @@ def normalize_wrap_up(raw: Any = None) -> Dict[str, Any]:
             out[k] = {str(a): str(b) for a, b in v.items() if str(a).strip()}
             continue
         raise ValueError(f"wrap_up 不支持 {k!r}，可用：{sorted(WRAP_UP_DEFAULTS)}")
+    return out
+
+
+def normalize_plan_graph(raw: Any = None) -> Dict[str, Any]:
+    """项目声明的 plan_graph 与默认值合并后校验：不合法直接抛。"""
+    out = dict(PLAN_GRAPH_DEFAULTS)
+    if raw is None:
+        return out
+    if isinstance(raw, bool):
+        out["enabled"] = raw
+        return out
+    if not isinstance(raw, dict):
+        raise ValueError(f"plan_graph 必须是对象或 bool，当前 {type(raw).__name__}")
+    for k, v in raw.items():
+        if k == "enabled":
+            out[k] = bool(v)
+            continue
+        if k not in _PLAN_BOUNDS:
+            raise ValueError(f"plan_graph 不支持 {k!r}，可用：{sorted(PLAN_GRAPH_DEFAULTS)}")
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"plan_graph.{k} 必须是整数，当前 {v!r}") from None
+        lo, hi = _PLAN_BOUNDS[k]
+        if not lo <= n <= hi:
+            raise ValueError(f"plan_graph.{k} 超出 [{lo}, {hi}]：{n}")
+        out[k] = n
     return out
 
 
@@ -170,6 +202,10 @@ class Project:
     def wrap_up_config(self) -> Dict[str, Any]:
         """本项目声明的收尾注入口径；没写 `wrap_up` 就是关（默认关）。"""
         return normalize_wrap_up((self.default_params or {}).get("wrap_up"))
+
+    def plan_graph_config(self) -> Dict[str, Any]:
+        """本项目声明的动态图口径；没写 `plan_graph` 就是关（默认关）。"""
+        return normalize_plan_graph((self.default_params or {}).get("plan_graph"))
 
     def role_specs(self) -> List[RoleSpec]:
         return [r if isinstance(r, RoleSpec) else RoleSpec(**r) for r in self.roles]
@@ -333,6 +369,7 @@ class Project:
             # 开关的生效值：describe / 注册输出 / 运行快照都用这一份，
             # 运维不必去猜“这个项目到底开没开”（spec/switches.json 是规约）。
             "wrap_up": self.wrap_up_config(),
+            "plan_graph": self.plan_graph_config(),
         }
 
     def validate(self) -> List[str]:
@@ -366,10 +403,10 @@ class Project:
                         f"用了未声明的 capability：{cap}")
 
         # 开关必须**显式声明**：不写也是关（安全默认），但“继承时不知道开还是关”
-        # 正是要治的病。有流水线的项目必须在 default_params 里写明 wrap_up
+        # 正是要治的病。有流水线的项目必须在 default_params 里写明 wrap_up / plan_graph
         # （口径见 spec/switches.json）；不写就是声明漏了，不靠默认值静默。
         if specs:
-            for key in ("wrap_up",):
+            for key in ("wrap_up", "plan_graph"):
                 if key not in (self.default_params or {}):
                     problems.append(
                         f"default_params 缺 {key}：有流水线的项目必须显式声明"
@@ -428,8 +465,9 @@ def install_pipelines(registry: Optional[ProjectRegistry] = None) -> List[str]:
         spec.setdefault("project", project.name)
         # 项目级并行口径随流水线一起登记：没声明就是全串行（waves/tool_calls 均为 1）
         spec.setdefault("parallel", project.parallel_config())
-        # 开关同 parallel 一样随流水线登记：coordinator 只读 spec，不必再回查项目。
+        # 两个开关同parallel一样随流水线登记：coordinator 只读 spec，不必再回查项目。
         spec.setdefault("wrap_up", project.wrap_up_config())
+        spec.setdefault("plan_graph", project.plan_graph_config())
         if project.audit_project:
             spec.setdefault("audit_project", project.audit_project)
         P.PIPELINES[spec["name"]] = spec
@@ -441,6 +479,7 @@ def install_pipelines(registry: Optional[ProjectRegistry] = None) -> List[str]:
             spec_extra.setdefault("project", project.name)
             spec_extra.setdefault("parallel", project.parallel_config())
             spec_extra.setdefault("wrap_up", project.wrap_up_config())
+            spec_extra.setdefault("plan_graph", project.plan_graph_config())
             if project.audit_project:
                 spec_extra.setdefault("audit_project", project.audit_project)
             P.PIPELINES[spec_extra["name"]] = spec_extra

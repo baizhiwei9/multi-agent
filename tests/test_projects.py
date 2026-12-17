@@ -74,7 +74,7 @@ def test_project_without_handlers_is_registrable_but_degraded():
         pipeline = {"name": "bare", "steps": [
             {"name": "do", "capability": "R", "action": "do", "params": {}}]}
         # 开关必须显式声明（spec/switches.json）；这里代表真实项目的声明义务
-        default_params = {"wrap_up": {"enabled": False}}
+        default_params = {"wrap_up": {"enabled": False}, "plan_graph": {"enabled": False}}
 
     reg = ProjectRegistry()
     reg.register(Bare())

@@ -105,7 +105,8 @@ class Coordinator:
                "state": "running", "steps": {}, "channels": {},
                "created": now, "updated": now, "as_of": _as_of,
                # 开关的生效值进快照：事后查“这次为什么没收口”，不必去猜当时开了什么。
-               "switches": {"wrap_up": dict(spec.get("wrap_up") or {})},
+               "switches": {"wrap_up": dict(spec.get("wrap_up") or {}),
+                            "plan_graph": dict(spec.get("plan_graph") or {})},
                "warnings": [{"step": "as_of", "reason": w} for w in _asof_findings],
                "audit": {"level": params["audit_level"], "verdict": None}}
         # foreach 配错要在建 run 之前就拒绝（否则要等执行线程才发现，run 会卡在 running）
