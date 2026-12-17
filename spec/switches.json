@@ -1,10 +1,10 @@
 {
-  "version": "switches-spec/1.0",
-  "note": "项目开关的单一真源。默认值、边界、继承链、声明义务都在这里；代码只读这一份口径，文档不另抄一份开关清单。有流水线的项目**必须**在 default_params 里显式写 wrap_up 与 plan_graph（哪怕取值等于默认关），validate() 会把漏写报成问题。",
+  "version": "switches-spec/2.0",
+  "note": "项目开关的单一真源。当前只有一个开关 wrap_up：plan_graph 因执行入口（coordinator.run_graph）从未接线，已从开关层整体移除——留一个“开了也不生效”的开关，只会在继承链上制造误读，这正是上一版的问题。要恢复它，先把执行入口接完，再作为独立 PR 加回（见 reserved）。有流水线的项目必须在 default_params 里显式写 wrap_up（哪怕取值等于默认关），validate() 会把漏写报成问题。",
   "inheritance": {
-    "chain": ["框架默认（本文件 defaults / base.py 的 *_DEFAULTS）", "项目声明（Project.default_params）", "调用方覆盖（coordinator.start params）"],
+    "chain": ["框架默认（本文件 defaults / base.py 的 WRAP_UP_DEFAULTS）", "项目声明（Project.default_params）", "调用方覆盖（coordinator.start params）"],
     "declare_at": "项目类 Project.default_params；继承时子类用 {**Parent.default_params, \"wrap_up\": {...}} 覆盖，不要另抄一份全量。",
-    "read_by": ["Project.wrap_up_config() / Project.plan_graph_config()", "install_pipelines 随流水线登记进 spec", "Project.describe() 与 coordinator 的 run 快照 switches"],
+    "read_by": ["Project.wrap_up_config()", "install_pipelines 随流水线登记进 spec", "Project.describe() 与 coordinator 的 run 快照 switches"],
     "never": ["skill / 提示词里写开关值（会变成第二真相源）", "只在 README 里口头说明（代码不读）"]
   },
   "switches": {
@@ -12,22 +12,20 @@
       "default": {"enabled": false, "reserve_rounds": 1, "by_role": {}},
       "bounds": {"reserve_rounds": [0, 3]},
       "meaning": "工具轮次快用完时，框架不再给工具（tools 置空），把收尾指令追加进 system，逼模型把已有证据转成结论。不接时现状是超限截断：trace 一大串、没有结论。",
-      "efffect": "llm.chat 返回里带 wrap_up=<触发的轮次，0=未触发>；tools_offered 反映实际给出的工具。",
+      "effect": "llm.chat 返回里带 wrap_up=<触发的轮次，0=未触发>；tools_offered 反映实际给出的工具。",
       "errors": "非对象/非 bool、reserve_rounds 非整数或超界、by_role 非对象、未知键 → ValueError（不静默降级）。",
-      "by_role": "键按 step.role → 步骤名 → capability 依次匹配，值是一句话要求；未命中用框架默认收尾指令。"
-    },
-    "plan_graph": {
-      "default": {"enabled": false, "max_depth": 4, "max_width": 4},
-      "bounds": {"max_depth": [1, 16], "max_width": [1, 32]},
-      "meaning": "允许把模型画的图（plan_graph 的输出）交给 coordinator 执行。动态图 = 执行路径不可预知，所以默认关、只给探索型项目开。",
-      "status": "开关与声明已接线；执行入口（coordinator.run_graph）尚未接线，开启后当前也不会跑动态图——见 docs/SWITCHES.md 的“未完成部分”。",
-      "errors": "非对象/非 bool、max_depth/max_width 非整数或超界、未知键 → ValueError。"
+      "by_role": "键按 step.role → 步骤名 → capability 依次匹配，值是一句话要求；未命中用框架默认收尾指令。",
+      "limits": "只对走框架 LLM 步骤（llm.chat）的项目生效；由 host agent（如 debate_stock 的 8 席 prompt 包）自己跑的链路收不到这个开关，给它写声明等于空转。"
     }
   },
   "policy": {
-    "defaults_are_off": "两个开关框架默认都是关：不声明不改任何行为（与 parallel 的“不声明就是全串行”同口径）。",
-    "declare_is_mandatory": "有流水线（pipeline / extra_pipelines）的项目必须显式声明，漏写由 Project.validate() 报问题；角色项目（RoleProject，pipeline=None）不要求。",
+    "defaults_are_off": "开关框架默认关：不声明不改任何行为（与 parallel 的“不声明就是全串行”同口径）。",
+    "declare_is_mandatory": "有流水线（pipeline / extra_pipelines）的项目必须显式声明 wrap_up，漏写由 Project.validate() 报问题；角色项目（RoleProject，pipeline=None）不要求。",
     "why_mandatory": "默认关是对的默认值，但“继承时不知道这个项目到底开没开”是另一类错误。显式声明让继承链上每一层都能看见开关。",
-    "who_decides": "项目负责人决定取舍：跑长工具链、结论在最后的项目开 wrap_up；探索型项目才考虑 plan_graph。"
+    "who_decides": "项目负责人决定取舍：跑长工具链、结论在最后的项目开 wrap_up。",
+    "enable_only_when_effective": "只在链路真会收到该开关时才开；对 host 自跑的项目（debate_stock、BalanceAI 等）保持关。"
+  },
+  "reserved": {
+    "plan_graph": "已从开关层移除（无执行器）。恢复条件：coordinator.run_graph 落地、max_depth/max_width 做硬闸、复用死锁检测与 inflight 上限，三者齐了再作为独立 PR 加回，并单独出规约。"
   }
 }

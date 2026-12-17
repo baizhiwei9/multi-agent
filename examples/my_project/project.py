@@ -95,8 +95,7 @@ class CommodityMonitorProject(Project):
     pipeline = MONITOR_PIPELINE
     default_params = {"commodities": ["copper"],
                       # 开关必须显式声明（spec/switches.json）：示例项目开着收尾便于看效果
-                      "wrap_up": {"enabled": False},
-                      "plan_graph": {"enabled": False}}
+                      "wrap_up": {"enabled": False}}
 
     roles = [
         RoleSpec("collector", ["scan"],

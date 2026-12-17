@@ -1,4 +1,4 @@
-"""项目开关：wrap_up / plan_graph。
+"""项目开关：wrap_up（plan_graph 已从开关层移除，见 spec/switches.json）。
 
 三件事要核：
 1. 归一化：非法值直接抛，bool 是简写；
@@ -13,8 +13,7 @@ from multi_agent.dbmanager import DBClient, DBManager
 from multi_agent.integrations import llm
 from multi_agent.pipelines import PIPELINES
 from multi_agent.projects import REGISTRY, Project, RoleSpec
-from multi_agent.projects.base import (PLAN_GRAPH_DEFAULTS, WRAP_UP_DEFAULTS,
-                                       normalize_plan_graph, normalize_wrap_up)
+from multi_agent.projects.base import WRAP_UP_DEFAULTS, normalize_wrap_up
 from multi_agent.server import HubServer
 
 TOKEN = "switch-token"
@@ -24,14 +23,11 @@ SEEN = []
 # ---------------------------------------------------------------- 归一化
 def test_defaults_are_off():
     assert WRAP_UP_DEFAULTS["enabled"] is False
-    assert PLAN_GRAPH_DEFAULTS["enabled"] is False
     assert normalize_wrap_up(None) == WRAP_UP_DEFAULTS
-    assert normalize_plan_graph(None) == PLAN_GRAPH_DEFAULTS
 
 
 def test_bool_shorthand():
     assert normalize_wrap_up(True)["enabled"] is True
-    assert normalize_plan_graph(True)["enabled"] is True
 
 
 def test_by_role_and_bounds():
@@ -41,8 +37,6 @@ def test_by_role_and_bounds():
     for bad in ({"reserve_rounds": 9}, {"unknown": 1}, {"by_role": []}):
         with pytest.raises(ValueError):
             normalize_wrap_up(bad)
-    with pytest.raises(ValueError):
-        normalize_plan_graph({"max_width": 99})
 
 
 # ---------------------------------------------------------------- 项目声明
@@ -52,16 +46,16 @@ def test_project_inherits_and_overrides():
         pipeline = {"name": "switch_parent", "steps": [
             {"name": "a", "capability": "x", "action": "run"}]}
         roles = (RoleSpec("x", ["run"], "示例"),)
-        default_params = {"wrap_up": {"enabled": True}, "plan_graph": {"enabled": False}}
+        default_params = {"wrap_up": {"enabled": True}}
 
     class Child(Parent):
         name = "switch-child"
         default_params = {**Parent.default_params,
-                          "plan_graph": {"enabled": True, "max_depth": 6}}
+                          "wrap_up": {"enabled": False, "reserve_rounds": 2}}
 
     assert Parent().wrap_up_config()["enabled"] is True
-    assert Child().plan_graph_config() == {"enabled": True, "max_depth": 6, "max_width": 4}
-    assert Child().describe()["wrap_up"]["enabled"] is True
+    assert Child().wrap_up_config() == {"enabled": False, "reserve_rounds": 2, "by_role": {}}
+    assert Child().describe()["wrap_up"] == {"enabled": False, "reserve_rounds": 2, "by_role": {}}
 
 
 def test_validate_requires_explicit_declaration():
@@ -73,7 +67,6 @@ def test_validate_requires_explicit_declaration():
 
     problems = Missing().validate()
     assert any("default_params 缺 wrap_up" in p for p in problems), problems
-    assert any("default_params 缺 plan_graph" in p for p in problems), problems
 
 
 def test_all_registered_pipeline_projects_declare_switches():
@@ -82,9 +75,8 @@ def test_all_registered_pipeline_projects_declare_switches():
     for project in REGISTRY.all():
         if not (project.pipeline or project.extra_pipelines):
             continue
-        for key in ("wrap_up", "plan_graph"):
-            if key not in (project.default_params or {}):
-                bad.append(f"{project.name} 缺 {key}")
+        if "wrap_up" not in (project.default_params or {}):
+            bad.append(f"{project.name} 缺 wrap_up")
     assert not bad, bad
 
 
@@ -93,9 +85,8 @@ def test_install_pipelines_carries_switches():
 
     install_pipelines()
     spec = PIPELINES["min_report"]
-    # 两个开关默认都是关，但必须随流水线登记（项目显式写的就是 false，不靠默认值隐性生效）
+    # 默认关，但必须随流水线登记（项目显式写的就是 false，不靠默认值隐性生效）
     assert spec["wrap_up"]["enabled"] is False
-    assert spec["plan_graph"]["enabled"] is False
 
 
 # ---------------------------------------------------------------- llm 生效
@@ -179,7 +170,6 @@ def test_coordinator_injects_wrap_up_and_snapshots_switches(stack):
     PIPELINES["switch_probe"] = {
         "name": "switch_probe",
         "wrap_up": {"enabled": True, "reserve_rounds": 1, "by_role": {"judge": "给裁决"}},
-        "plan_graph": {"enabled": False},
         "steps": [{"name": "ask", "capability": "llm", "action": "chat",
                    "role": "judge", "params": {"prompt": "x"}}],
     }

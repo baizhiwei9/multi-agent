@@ -104,8 +104,7 @@ class StockMattProject(Project):
                       # 股票专用风控官输入：风控评分技能的文字版与其结构化字段
                       "risk_text": "", "risk_score": {}, "datahub_path": "",
                       # 开关必须显式声明（spec/switches.json）：M1/M2/M3 跑满工具轮次时先收口
-                      "wrap_up": {"enabled": False},
-                      "plan_graph": {"enabled": False}}
+                      "wrap_up": {"enabled": False}}
 
     roles = [
         RoleSpec("M1", ["info_collect"], "消息面：抓取 → 正则过滤 → 事件抽取"),
