@@ -130,6 +130,9 @@ class CreativeWorkbenchProject(Project):
     ]
     pipeline = CREATIVE_PLAN_PIPELINE
     extra_pipelines = (CREATIVE_AUTHOR_PIPELINE, CREATIVE_DIRECTOR_PLAN_PIPELINE, CREATIVE_DIRECTOR_WORK_PIPELINE)
-    default_params = {"mode": "author"}
+    default_params = {"mode": "author",
+                      # 开关必须显式声明（spec/switches.json）：角色链路长、每席都要跑工具
+                      "wrap_up": {"enabled": True},
+                      "plan_graph": {"enabled": False}}
     def handlers(self):
         return {}

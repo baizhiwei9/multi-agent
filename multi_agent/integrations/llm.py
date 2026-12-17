@@ -614,6 +614,14 @@ def _tool_resolve(p: Dict[str, Any],
     return _call, "http", ""
 
 
+#: 收尾注入的默认指令（项目可用 `wrap_up.by_role` 或 `wrap_up.instruction` 覆盖）。
+#: 目标是让模型把已有证据转成结论，而不是在轮次用尽时被截断、留一堆 trace 没结论。
+WRAP_UP_INSTRUCTION = (
+    "（框架指令）工具调用额度即将用尽。不要再调用任何工具，直接基于上面已经拿到的"
+    "信息给出最终结论：结论 + 依据（引用已取到的数据/字段）+ 不确定处写明缺口。"
+)
+
+
 def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
                      tools: List[Dict[str, Any]], impls: Dict[str, Any],
                      tool_caller: Optional[Callable[..., Dict[str, Any]]],
@@ -623,6 +631,15 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
         max_rounds = max(0, int(p.get("max_tool_rounds") or 4))
     except (TypeError, ValueError):
         max_rounds = 4
+    wrap = p.get("wrap_up") or {}
+    wrap_enabled = bool(wrap.get("enabled"))
+    try:
+        reserve = int(wrap.get("reserve_rounds", 1) or 0)
+    except (TypeError, ValueError):
+        reserve = 1
+    wrap_instruction = str(wrap.get("instruction") or WRAP_UP_INSTRUCTION)
+    wrap_at = 0            # 第几轮触发的收尾（0 = 未触发）
+    wrap_injected = False
     fn, backend, note = _tool_resolve(p, tool_caller)
     if fn is None:
         return _fail(note or "工具模式未配置端点", backend, prompt_cut)
@@ -636,8 +653,22 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
     calls_total = 0          # 工具调用总数（含串行执行的）
 
     for round_no in range(max_rounds + 1):
+        offer = tools
+        # 收尾注入：剩余轮次 <= reserve 时**不再给工具**，并把指令写进 system（
+        # 追加到已有 system 后而不是插一条新 system，避免部分端点拒收中途 system）。
+        if wrap_enabled and round_no < max_rounds and (max_rounds - round_no) <= reserve:
+            offer = []
+            if not wrap_injected:
+                if messages and messages[0].get("role") == "system":
+                    messages[0] = {"role": "system",
+                                   "content": str(messages[0].get("content") or "")
+                                              + "\n\n" + wrap_instruction}
+                else:
+                    messages.insert(0, {"role": "system", "content": wrap_instruction})
+                wrap_injected = True
+                wrap_at = round_no
         try:
-            resp = fn(messages, tools) or {}
+            resp = fn(messages, offer) or {}
         except urllib.error.HTTPError as e:
             return _fail(f"HTTP {e.code}：{_short(e.read())}", backend, prompt_cut, trace)
         except urllib.error.URLError as e:
@@ -658,8 +689,9 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
                     "degraded": False, "reason": "",
                     "tool_parallel": parallel_used, "tool_calls": calls_total,
                     "tool_rounds": round_no, "tool_trace": trace,
+                    "wrap_up": wrap_at,
                     "tools_offered": [str((t.get("function") or {}).get("name"))
-                                      for t in tools]}
+                                      for t in offer]}
 
         if round_no >= max_rounds:
             kept = content[:max_out]
@@ -669,8 +701,9 @@ def _chat_with_tools(p: Dict[str, Any], prompt: str, system: str,
                     "output_truncated": False, "degraded": True,
                     "reason": f"超过工具轮次上限 {max_rounds}，停止调用",
                     "tool_rounds": round_no, "tool_trace": trace,
+                    "wrap_up": wrap_at,
                     "tools_offered": [str((t.get("function") or {}).get("name"))
-                                      for t in tools]}
+                                      for t in offer]}
 
         messages.append({"role": "assistant", "content": content, "tool_calls": calls})
         batch = _exec_calls(calls, impls, round_no, p)

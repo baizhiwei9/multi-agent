@@ -93,7 +93,10 @@ class CommodityMonitorProject(Project):
     description = "采集官 → 风控官 → 送审 → 审核官 → 报告官；审核与送审用框架内置实现"
     audit_project: Optional[str] = None      # 只用 review_brief，不挂 balance_sheet 口径
     pipeline = MONITOR_PIPELINE
-    default_params = {"commodities": ["copper"]}
+    default_params = {"commodities": ["copper"],
+                      # 开关必须显式声明（spec/switches.json）：示例项目开着收尾便于看效果
+                      "wrap_up": {"enabled": True},
+                      "plan_graph": {"enabled": False}}
 
     roles = [
         RoleSpec("collector", ["scan"],

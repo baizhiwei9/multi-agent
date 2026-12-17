@@ -104,6 +104,9 @@ class Coordinator:
         run = {"run_id": run_id, "pipeline": spec["name"], "params": params,
                "state": "running", "steps": {}, "channels": {},
                "created": now, "updated": now, "as_of": _as_of,
+               # 开关的生效值进快照：事后查“这次为什么没收口”，不必去猜当时开了什么。
+               "switches": {"wrap_up": dict(spec.get("wrap_up") or {}),
+                            "plan_graph": dict(spec.get("plan_graph") or {})},
                "warnings": [{"step": "as_of", "reason": w} for w in _asof_findings],
                "audit": {"level": params["audit_level"], "verdict": None}}
         # foreach 配错要在建 run 之前就拒绝（否则要等执行线程才发现，run 会卡在 running）
@@ -362,6 +365,20 @@ class Coordinator:
                     if isinstance(params, dict) and _is_llm_step(step):
                         params.setdefault("parallel_tools", par.get("tool_calls", 1))
                         params.setdefault("only_readonly", par.get("only_readonly", True))
+                        # 收尾注入（WRAP_UP）：项目级开关随 spec 登记，这里只下发给 LLM 步骤。
+                        # by_role 按 step.role → 步骤名 → capability 依次匹配，项目可按角色定制。
+                        wrap = spec.get("wrap_up") or {}
+                        if wrap.get("enabled"):
+                            by_role = wrap.get("by_role") or {}
+                            instr = (by_role.get(str(step.get("role") or ""))
+                                     or by_role.get(str(step.get("name") or ""))
+                                     or by_role.get(str(step.get("capability") or ""))
+                                     or "")
+                            params.setdefault("wrap_up", {
+                                "enabled": True,
+                                "reserve_rounds": wrap.get("reserve_rounds", 1),
+                                "instruction": instr,
+                            })
                 except Exception as e:  # noqa: BLE001
                     task = {"state": "failed",
                             "error": {"code": "submit_error", "message": str(e)}}

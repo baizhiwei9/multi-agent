@@ -214,7 +214,10 @@ class FuturesBalanceProject(Project):
         return PIPELINES["commodity_debate"]
     default_params = {"commodity": "copper", "hours": 24, "audit_level": "rule",
                       "out_dir": None, "logger_backlog": None,
-                      "regrets": [], "resolved_regrets": []}
+                      "regrets": [], "resolved_regrets": [],
+                      # 开关必须显式声明（spec/switches.json）
+                      "wrap_up": {"enabled": True},
+                      "plan_graph": {"enabled": False}}
 
     roles = [
         RoleSpec("A", ["build_sheet", "fetch_official", "inventory"],
