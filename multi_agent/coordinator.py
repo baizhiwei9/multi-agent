@@ -133,6 +133,7 @@ class Coordinator:
     # ---------- 计划图执行（plan_graph）：验图 → 硬闸 → 转 pipeline → 复用 _execute ----------
     def run_graph(self, plan: Dict[str, Any], params: Optional[Dict[str, Any]] = None,
                   *, capability: Optional[str] = None, action: Optional[str] = None,
+                  switch: Optional[Dict[str, Any]] = None,
                   max_depth: int = 4, max_width: int = 4,
                   run_id: Optional[str] = None) -> Dict[str, Any]:
         """把模型画的图交给 coordinator 跑——**复用静态流水线同一套执行器**。
@@ -142,16 +143,25 @@ class Coordinator:
         等于两套语义，迟早不一致。
 
         四道闸按顺序，任一条不过就停在该关并说明原因：
+          0. **开关**（`switch`，来自 `Project.plan_graph_config()`）：传了且 `enabled` 为
+             false 直接拒（`stage=switch`）——默认关就是不跑，不能靠“没人传所以跑了”；
+             enabled 时用它声明的 `max_depth`/`max_width` 覆盖入参；
           1. **验图**（`plan_graph.validate`）：结构/验收可判定/可证伪/可复现；
           2. **硬闸**：深度（波数）> `max_depth`、宽度（单波最大步骤数）> `max_width`
              直接拒——模型画宽图会把 inflight 打满，这是"打开但失控"的入口；
           3. **执行器**：节点没写 `capability`/`action` 时用入参补，两者都缺就拒（不猜）；
           4. **并发**：`concurrency` 取 `min(宽度, max_width)`，不许画多宽就跑多宽。
 
-        返回 `{ok, run_id, snapshot, gate}`；`ok=False` 时 `stage` 是 validate/gate/executor。
+        返回 `{ok, run_id, snapshot, gate}`；`ok=False` 时 `stage` 是 switch/validate/gate/executor。
         """
         from . import plan_graph as PG
 
+        if switch is not None:                 # 开关：默认关，只有显式开才跑
+            if not switch.get("enabled"):
+                return {"ok": False, "stage": "switch",
+                        "errors": ["plan_graph 开关未开（enabled=false），不执行动态图"]}
+            max_depth = int(switch.get("max_depth") or max_depth)
+            max_width = int(switch.get("max_width") or max_width)
         res = PG.validate(plan if isinstance(plan, dict) else {})
         if not res.get("ok"):
             return {"ok": False, "stage": "validate", "errors": res.get("errors") or [],

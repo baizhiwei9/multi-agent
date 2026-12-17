@@ -155,3 +155,20 @@ def test_failed_step_skips_downstream_and_retry_only_reruns_them(stack):
     # 已成功的 ok 不重做（调用次数不变），失败与下游会重排
     assert CALLS["count"]["q-ok"] == before["q-ok"]
     assert run2["steps"]["bad"]["state"] in ("failed", "succeeded")
+
+
+def test_switch_off_rejects(stack):
+    """项目开关默认关：不传 switch 才是调用方已决定；传了 false 就必须拒。"""
+    _, ca = stack
+    out = ca.coord.run_graph(_plan(_node("a", cap="w")), switch={"enabled": False})
+    assert out["ok"] is False and out["stage"] == "switch"
+    assert "enabled=false" in out["errors"][0]
+
+
+def test_switch_declared_caps_override(stack):
+    """开关里声明的 max_depth/max_width 覆盖入参——项目口径说了算，不被调用方悄悄放宽。"""
+    _, ca = stack
+    plan = _plan(_node("a", cap="w"), _node("b", cap="w"))     # 宽度 2
+    out = ca.coord.run_graph(plan, switch={"enabled": True, "max_depth": 4, "max_width": 1})
+    assert out["ok"] is False and out["stage"] == "gate"
+    assert "宽度 2 超过上限 1" in out["errors"][0]
