@@ -130,6 +130,97 @@ class Coordinator:
                          name=f"run-{run_id}", daemon=True).start()
         return self._snapshot(run_id)
 
+    # ---------- 计划图执行（plan_graph）：验图 → 硬闸 → 转 pipeline → 复用 _execute ----------
+    def run_graph(self, plan: Dict[str, Any], params: Optional[Dict[str, Any]] = None,
+                  *, capability: Optional[str] = None, action: Optional[str] = None,
+                  max_depth: int = 4, max_width: int = 4,
+                  run_id: Optional[str] = None) -> Dict[str, Any]:
+        """把模型画的图交给 coordinator 跑——**复用静态流水线同一套执行器**。
+
+        为什么是复用而不是另写执行器：图转成 steps 之后，波次调度、inflight 上限、
+        死锁检测、guard/reflow、foreach、断点续跑都已经在 `_execute` 里了；再写一套
+        等于两套语义，迟早不一致。
+
+        四道闸按顺序，任一条不过就停在该关并说明原因：
+          1. **验图**（`plan_graph.validate`）：结构/验收可判定/可证伪/可复现；
+          2. **硬闸**：深度（波数）> `max_depth`、宽度（单波最大步骤数）> `max_width`
+             直接拒——模型画宽图会把 inflight 打满，这是"打开但失控"的入口；
+          3. **执行器**：节点没写 `capability`/`action` 时用入参补，两者都缺就拒（不猜）；
+          4. **并发**：`concurrency` 取 `min(宽度, max_width)`，不许画多宽就跑多宽。
+
+        返回 `{ok, run_id, snapshot, gate}`；`ok=False` 时 `stage` 是 validate/gate/executor。
+        """
+        from . import plan_graph as PG
+
+        res = PG.validate(plan if isinstance(plan, dict) else {})
+        if not res.get("ok"):
+            return {"ok": False, "stage": "validate", "errors": res.get("errors") or [],
+                    "waves": res.get("waves"), "width": res.get("parallel_width")}
+
+        depth = len(res["waves"])
+        width = int(res.get("parallel_width") or 0)
+        if depth > max_depth:
+            return {"ok": False, "stage": "gate",
+                    "errors": [f"图深度 {depth} 超过上限 {max_depth}"],
+                    "waves": res["waves"], "width": width}
+        if width > max_width:
+            return {"ok": False, "stage": "gate",
+                    "errors": [f"图宽度 {width} 超过上限 {max_width}"],
+                    "waves": res["waves"], "width": width}
+
+        conv = PG.to_pipeline(plan, verified=res)
+        if not conv.get("ok"):
+            return {"ok": False, "stage": "validate", "errors": conv.get("errors") or []}
+
+        nodes = {n.get("id"): n for n in (plan.get("nodes") or []) if isinstance(n, dict)}
+        steps: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        for s in conv["steps"]:
+            node = nodes.get(s["name"]) or {}
+            cap = node.get("capability") or capability
+            act = node.get("action") or action
+            if not cap or not act:
+                missing.append(str(s["name"]))
+                continue
+            steps.append({
+                "name": s["name"],
+                "capability": cap,
+                "action": act,
+                "depends_on": list(s.get("depends_on") or []),
+                "params": {"question": s.get("question"), "produces": s.get("produces"),
+                           "accept": s.get("accept"), "refute": s.get("refute")},
+            })
+        if missing:
+            return {"ok": False, "stage": "executor",
+                    "errors": [f"节点缺可执行声明（capability/action）：{missing}，"
+                               f"请传 capability=/action= 或在节点里写"],
+                    "waves": res["waves"], "width": width}
+
+        # 图是一次性的，但名字必须登记：`resume`（局部重试）靠 pipeline 名回查 spec，
+        # 不登记就会在重试时报“流水线已不存在”。名字带短 hash，避免两次同一 goal 互相覆盖。
+        name = (f"plan_graph:{(plan.get('goal') or 'untitled')[:32]}:"
+                f"{uuid.uuid4().hex[:6]}")
+        spec = {
+            "name": name,
+            "steps": steps,
+            "concurrency": max(1, min(width or 1, max_width)),
+            "plan_graph": {"enabled": True, "max_depth": max_depth, "max_width": max_width},
+        }
+        PIPELINES[name] = spec
+        snapshot = self.start(spec, params, run_id=run_id)
+        return {"ok": True, "run_id": snapshot["run_id"], "snapshot": snapshot,
+                "gate": {"depth": depth, "width": width,
+                         "max_depth": max_depth, "max_width": max_width,
+                         "concurrency": spec["concurrency"]}}
+
+    def retry(self, run_id: str) -> Dict[str, Any]:
+        """失败后**只重跑失败步骤及其下游**（断点续跑）。
+
+        复用 `resume`：已成功的步骤不重做，被上游失败/死锁连坐跳过的步骤会重排——
+        这正好就是"失败+下游"的范围，不必再算一遍依赖闭包。
+        """
+        return self.resume(run_id)
+
     def status(self, run_id: str) -> Dict[str, Any]:
         with self._lock:
             if run_id in self._runs:
