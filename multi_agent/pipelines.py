@@ -16,11 +16,15 @@
 - foreach: 动态扇出，`{"from": "${params.commodities}", "as": "item", "max": 20}`
   —— 列表每项注入同名变量，展开成 N 个并行任务，全部结束后按序收结果
   （对应 LangGraph 的 Send）。
+- as_of: `True` 表示把 run 级截止日注入该步 `params["as_of"]`（步骤自己显式给了
+  就不覆盖）。**只有声明的步骤才注入**：不认这个键的 handler 会变成非法关键字
+  参数。流水线级另可写 `"as_of": "required"` —— 建 run 时缺截止日直接拒绝。
+  目的见 `frameworks/asof.py`：回测/历史复盘不许看见未来。
 
 参数模板
 --------
 `${params.x}` 取运行参数；`${steps.build.result.foo}` 取上游结果；
-`${channels.news}` 取合并后的通道值；
+`${channels.news}` 取合并后的通道值；`${as_of}` 取 run 级截止日（未给则为空串）；
 整个字符串就是一个模板时，返回原始类型（数字/对象），不是字符串。
 
 断点续跑

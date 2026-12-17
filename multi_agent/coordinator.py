@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional
 
 from .client import HubClient
 from .dbmanager import DBClient
+from .frameworks import asof as _asof
 from .frameworks import closure
 from .guard import GUARD, normalize as _guard_normalize
 from .pipelines import PIPELINES
@@ -93,10 +94,17 @@ class Coordinator:
         # ★ 审计级别在这里定下来，传给 auditor 步骤（默认 rule = 不联网不烧 token）
         params = dict(params or {})
         params["audit_level"] = _audit_level(params)
+        # as_of 在**建 run 时**就定下来：格式错不能留到运行期（那时已经跑了一半）；
+        # 流水线声明 `"as_of": "required"` 时缺了直接拒绝；晚于今天按今天钳制并留痕。
+        _as_of, _asof_findings = _asof.bind(
+            params, require=(spec.get("as_of") == "required"))
+        if _as_of:
+            params["as_of"] = _as_of
         now = time.time()
         run = {"run_id": run_id, "pipeline": spec["name"], "params": params,
                "state": "running", "steps": {}, "channels": {},
-               "created": now, "updated": now,
+               "created": now, "updated": now, "as_of": _as_of,
+               "warnings": [{"step": "as_of", "reason": w} for w in _asof_findings],
                "audit": {"level": params["audit_level"], "verdict": None}}
         # foreach 配错要在建 run 之前就拒绝（否则要等执行线程才发现，run 会卡在 running）
         for step in spec["steps"]:
@@ -157,6 +165,8 @@ class Coordinator:
             # （create 命中幂等键直接返回旧回执），等于"没重跑"。
             attempt = int(run.get("resume_count") or 0)
             ctx = {"params": dict(run["params"]),
+                   # 顶层 as_of：参数模板里可以直接写 `${as_of}`
+                   "as_of": (run["params"] or {}).get("as_of"),
                    "steps": {n: {"state": s.get("state"), "result": s.get("result")}
                              for n, s in run["steps"].items()
                              if s.get("state") in ("succeeded", "skipped")},
@@ -276,6 +286,12 @@ class Coordinator:
                     # 只给 LLM 步骤：这两个键是 llm 层的参数，塞给别的 handler 会变成
                     # 非法关键字参数（如 DBManager.write(parallel_tools=1) 直接 TypeError，
                     # store 一失败整条流水线就 failed）。
+                    # as_of 注入：只有步骤显式声明 `as_of: true` 才塞。全量塞会把
+                    # 不认这个键的 handler 变成非法关键字参数（同 parallel_tools 的坑），
+                    # 所以按步骤声明来；步骤自己给了就用步骤的，不覆盖。
+                    if step.get("as_of") is True and ctx.get("as_of"):
+                        params = dict(params or {})
+                        params.setdefault("as_of", ctx["as_of"])
                     par = (spec.get("parallel") or {})
                     if isinstance(params, dict) and _is_llm_step(step):
                         params.setdefault("parallel_tools", par.get("tool_calls", 1))
@@ -1151,6 +1167,7 @@ class Coordinator:
             })
         return {"run_id": run_id, "pipeline": run.get("pipeline"),
                 "state": run.get("state"),
+                "as_of": (run.get("params") or {}).get("as_of"),
                 "params": {k: v for k, v in (run.get("params") or {}).items()
                            if not str(k).startswith("_")},
                 "steps": steps,
