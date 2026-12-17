@@ -13,7 +13,7 @@ from .base import Project, RoleSpec
 CREATIVE_PLAN_PIPELINE: Dict[str, Any] = {
     "name": "creative_workbench_plan",
     "project": "creative-workbench",
-    "description": "创作工作台规划：设定/人物 → 卷章大纲 → 场景调度/情节表",
+    "description": "创作工作台规划：设定/人物 → 卷章大纲 → 场景调度/情节表 → 需求忠实度审校",
     "render_map": True,
     "render_runtime": True,
     "render_flow": True,
@@ -32,6 +32,11 @@ CREATIVE_PLAN_PIPELINE: Dict[str, Any] = {
             "name": "scenes", "capability": "creative-scene-scheduler", "action": "run",
             "params": {"project": "${params.project}", "mode": "${params.mode}"},
             "depends_on": ["outline"], "timeout_s": 1800,
+        },
+        {
+            "name": "plan_review", "capability": "creative-continuity", "action": "run",
+            "params": {"project": "${params.project}", "mode": "${params.mode}", "phase": "plan"},
+            "depends_on": ["scenes"], "timeout_s": 1800,
         },
     ],
 }
@@ -52,7 +57,7 @@ CREATIVE_AUTHOR_PIPELINE: Dict[str, Any] = {
         },
         {
             "name": "continuity", "capability": "creative-continuity", "action": "run",
-            "params": {"project": "${params.project}", "mode": "author"},
+            "params": {"project": "${params.project}", "mode": "author", "phase": "prose"},
             "depends_on": ["author"], "timeout_s": 3600,
         },
     ],
@@ -121,7 +126,7 @@ class CreativeWorkbenchProject(Project):
         RoleSpec("creative-outline", ["run"], "卷章大纲"),
         RoleSpec("creative-scene-scheduler", ["run"], "场景调度/情节表"),
         RoleSpec("creative-author", ["run"], "作者正文"),
-        RoleSpec("creative-continuity", ["run"], "连贯审校"),
+        RoleSpec("creative-continuity", ["run"], "连贯与需求忠实度审校（brief_fidelity）"),
         RoleSpec("director-asset-keeper", ["run"], "导演素材/定妆"),
         RoleSpec("director-screenwriter", ["run"], "分镜表"),
         RoleSpec("director-visual", ["run"], "视觉生成"),

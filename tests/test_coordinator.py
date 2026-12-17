@@ -670,6 +670,15 @@ def test_creative_workbench_project_is_framework_pipeline():
         assert spec["steps"]
     author = next(s for s in PIPELINES["creative_workbench_author"]["steps"] if s["name"] == "author")
     assert author.get("foreach", {}).get("from") == "${params.scenes}"
+    plan_steps = PIPELINES["creative_workbench_plan"]["steps"]
+    plan_review = next(s for s in plan_steps if s["name"] == "plan_review")
+    assert plan_review["capability"] == "creative-continuity"
+    assert plan_review["depends_on"] == ["scenes"]
+    assert plan_review["params"]["phase"] == "plan"
+    author_review = next(s for s in PIPELINES["creative_workbench_author"]["steps"] if s["name"] == "continuity")
+    assert author_review["params"]["phase"] == "prose"
+    director_review = next(s for s in PIPELINES["creative_workbench_director_plan"]["steps"] if s["name"] == "continuity")
+    assert director_review["params"]["phase"] == "story"
 
 
 def test_creative_workbench_pipeline_produces_native_pipeline_map(tmp_path):
@@ -709,7 +718,7 @@ def test_creative_workbench_pipeline_produces_native_pipeline_map(tmp_path):
         snap = ca.coord.wait(run["run_id"], timeout=30)
         assert snap["state"] == "succeeded"
         assert {k: v["state"] for k, v in snap["steps"].items()} == {
-            "assets": "succeeded", "outline": "succeeded", "scenes": "succeeded"}
+            "assets": "succeeded", "outline": "succeeded", "scenes": "succeeded", "plan_review": "succeeded"}
         assert (tmp_path / "pipeline_map.png").is_file()
         assert (tmp_path / "pipeline_map.json").is_file()
         assert (tmp_path / "runtime_trace.json").is_file()
