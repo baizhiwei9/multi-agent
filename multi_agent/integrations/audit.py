@@ -764,6 +764,16 @@ def _build_llm_prompt(report_md: str, balance: Optional[Dict[str, Any]]) -> str:
 
 
 def _extract_json(text: str) -> Optional[Any]:
+    """抠 JSON：对象走统一解析（`frameworks/schemas.parse_json`），数组保留本文旧口径。
+
+    审计回包以对象为主；数组分支保留是因为过去有调用方拿它取 issues 列表，
+    行为不变，但对象那一档不再各写一份（围栏/废话/括号配平统一）。
+    """
+    from ..frameworks.schemas import parse_json
+
+    obj = parse_json(text)
+    if obj is not None:
+        return obj
     text = text.strip()
     for candidate in (text,
                       text[text.find("{"):text.rfind("}") + 1] if "{" in text else "",
