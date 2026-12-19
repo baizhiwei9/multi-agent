@@ -1013,9 +1013,23 @@ class Coordinator:
             #: 续跑会重跑未完成步骤并产生新 task_id；把旧 task_id 记进 superseded，
             #: closeout 读事件时排除，避免「历史尝试 + 续跑尝试」重复计费。
             steps = run.get("steps") or {}
-            old_ids = [str((st or {}).get("task_id")) for n, st in steps.items()
-                       if (st or {}).get("state") not in ("succeeded", "skipped")
-                       and (st or {}).get("task_id")]
+            old_ids = []
+            for n, st in steps.items():
+                st = st or {}
+                if st.get("state") in ("succeeded", "skipped"):
+                    continue
+                tid = st.get("task_id")
+                if tid:
+                    old_ids.append(str(tid))
+                #: foreach 分片的 task_id 只写在 steps[n]["items"]（steps[n]["task_id"]
+                #: 从不写入）；失败/超时/续跑的分片不领取旧事件，旧分片 task_id 也要
+                #: 记进 superseded，否则 resume 后 closeout 会把历史尝试重复计费。
+                for it in (st.get("items") or []):
+                    if not isinstance(it, dict) or it.get("state") in ("succeeded", "skipped"):
+                        continue
+                    it_id = it.get("task_id")
+                    if it_id:
+                        old_ids.append(str(it_id))
             run["superseded"] = sorted(set(run.get("superseded") or []) | set(old_ids))
             run["state"] = "running"
             run["updated"] = time.time()
