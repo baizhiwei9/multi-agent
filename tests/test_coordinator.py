@@ -275,6 +275,9 @@ def test_resume_foreach_uses_fresh_idempotency_keys(stack):
         assert snap2["resume_count"] == 1
         second_ids = {d["task_id"] for d in snap2["steps"]["each"]["items"]}
         assert first_ids and second_ids.isdisjoint(first_ids)
+        #: superseded 必须收进 foreach 分片的旧 task_id（只在 items 里，不在 steps[n]["task_id"]），
+        #: 否则 closeout 会重复累计历史尝试费用（#171 合并后跟进的 P1）。
+        assert set(again.get("superseded") or []) == first_ids
         assert [r["item"] for r in snap2["steps"]["each"]["result"]] == ["a", "b"]
     finally:
         PIPELINES.pop(spec["name"], None)
