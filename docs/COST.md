@@ -114,3 +114,37 @@ python -m multi_agent.observability.usage_store record \
 
 注意：账本按**本机文件**累计，跨机器部署时各机各一份；要汇总多机费用，
 需要把 `MULTI_AGENT_USAGE_DIR` 指到共享存储，或后续把 usage 流经 DBManager 汇总。
+
+## 7. 按项目归属（DSH 会话 / 开发单独一类）
+
+DSH 托管的 Agent 调用不经过框架 `usage_store`，但同样花钱。归属口径由父类统一：
+`Project` 声明两个类属性，`Project.usage_summary(since, until)` 直接返回本项目自己的
+DSH 会话用量（见 `observability/project_usage.py`）。
+
+```python
+from multi_agent.projects.base import Project
+
+
+class MyProject(Project):
+    name = "my-project"
+    usage_presets = ("my-preset",)       # DSH agent preset
+    usage_markers = ("MyProject",)       # DSH 定时任务标题/提示词里的项目标记
+    roles = [...]                        # 其余声明照旧
+```
+
+- 项目自己的会话 = 上述 preset 会话 + 标题/提示词命中 marker 的定时任务**实际投递到的**
+  会话（`target` / `deliveryHistory.targetSessionId`）。
+- 定时任务的 `involvedSessionIds` 是创建任务时的聊天会话，归「开发/其他」，不归项目。
+- 不属于任何项目的会话（开发、QQ、standard、其他 preset）统一进 `dev` 桶，不计入任何项目。
+- 一次扫描看全站项目拆分（不传 `--all-projects` 时只列声明了归属口径或有用量的）：
+
+```bash
+python -m multi_agent.observability.project_usage --date 2026-12-18
+python -m multi_agent.observability.project_usage --date 2026-12-18 --json
+python -m multi_agent.observability.project_usage --sessions /data/dsh/sessions --tz Asia/Shanghai
+```
+
+- 读 `$DSH_HOME/sessions`（或 `DSH_SESSIONS_DIR`）下的 session 日志，只取 provider-reported
+  usage 的 token 数与模型，不读消息正文；解析脚本 `observability/dsh_usage.mjs` 需要 node。
+- 父类只统计 DSH 会话；框架 `llm/chat` 的跨进程账本仍是 `usage_store`（见第 6 节），
+  应用层如需相加可分别取数。
