@@ -729,6 +729,10 @@ class Coordinator:
         if g:
             key += f":g{g}"      # guard 重跑本步同理：不换键就拿回上一轮的不足量回执
         try:
+            if (self._runs.get(run_id) or {}).get("params", {}).get("out_dir") and isinstance(params, dict):
+                params = dict(params)
+                params.setdefault("_harness", {
+                    "run_id": run_id, "parent_call_id": name, "from_role": "coordinator"})
             return self.client.submit(
                 step["capability"], step["action"], params,
                 timeout_s=float(step.get("timeout_s") or 300),
@@ -1076,6 +1080,11 @@ class Coordinator:
             sub_ctx[as_name] = item
             sub_ctx["index"] = idx
             params = _resolve(step.get("params") or {}, sub_ctx)
+            if (self._runs.get(run_id) or {}).get("params", {}).get("out_dir") and isinstance(params, dict):
+                params = dict(params)
+                params.setdefault("_harness", {
+                    "run_id": run_id, "parent_call_id": name,
+                    "from_role": "coordinator", "item_index": idx})
             try:
                 task = self.client.submit(
                     step["capability"], step["action"], params,
@@ -1291,6 +1300,46 @@ class Coordinator:
             run["updated"] = time.time()
             snap = copy.deepcopy(run)
         self._persist(snap)
+        self._closeout(run_id)
+
+    def _closeout(self, run_id: str) -> None:
+        """收尾图/账：有 out_dir 才做；失败只记 warning，不改 run 终态。"""
+        run = self._snapshot(run_id)
+        out_dir = (run.get("params") or {}).get("out_dir")
+        if not out_dir:
+            return
+        try:
+            from .harness import write_closeout
+            from .harness.ingest import ledger_from_events, ledger_from_steps, policy_from_spec
+
+            spec = PIPELINES.get(run.get("pipeline")) or {}
+            events: List[Dict[str, Any]] = []
+            if self.db:
+                try:
+                    got = self.db.tail("harness:%s" % run_id, limit=1000)
+                    events = [it.get("payload") or {} for it in (got.get("items") or [])]
+                except Exception:  # noqa: BLE001 - 没有事件流就退回步骤快照
+                    events = []
+            led = (ledger_from_events(events) if events
+                   else ledger_from_steps(run.get("steps") or {}, spec))
+            res = write_closeout(led, out_dir,
+                                 subject=run.get("pipeline") or run_id,
+                                 run_id=run_id, policy=policy_from_spec(spec))
+            with self._lock:
+                self._runs[run_id]["closeout"] = {
+                    "json": res.get("json"), "md": res.get("md"),
+                    "graph": res.get("graph"), "chart": res.get("chart"),
+                    "summary": res.get("summary"), "limits": res.get("limits"),
+                    "warnings": res.get("warnings") or [],
+                }
+                snap = copy.deepcopy(self._runs[run_id])
+            self._persist(snap)
+        except Exception as exc:  # noqa: BLE001 - 收尾失败不能改 run 结论
+            with self._lock:
+                self._runs[run_id].setdefault("warnings", []).append(
+                    {"step": "closeout", "reason": f"{type(exc).__name__}: {exc}"})
+                snap = copy.deepcopy(self._runs[run_id])
+            self._persist(snap)
 
     def _persist(self, run: Dict[str, Any]) -> None:
         if not self.db:

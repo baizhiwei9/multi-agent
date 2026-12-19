@@ -234,7 +234,8 @@ class AgentRuntime:
         task_id = msg.get("task_id", "")
         capability = msg.get("capability", "")
         action = msg.get("action", "")
-        params = msg.get("params") or {}
+        params = dict(msg.get("params") or {})
+        harness_meta = params.pop("_harness", None)
         started = time.time()
         fn = self._handlers.get((capability, action))
         if fn is None:
@@ -245,6 +246,14 @@ class AgentRuntime:
             self._trace_call(capability, action, 0, False,
                              f"未注册动作 {capability}/{action}")
             return
+        h = None
+        if harness_meta and not (capability == "db" and action in ("append", "write")):
+            try:
+                from .harness.runtime import start as _h_start, emit as _h_emit
+                h = _h_start(harness_meta, capability, action, task_id)
+                _h_emit(self.client, h)
+            except Exception:  # noqa: BLE001 - 观测不能影响业务
+                h = None
         try:
             value = fn(params, {"agent_id": self.agent_id, "task_id": task_id,
                                 "capability": capability, "action": action,
@@ -252,6 +261,12 @@ class AgentRuntime:
             dur = int((time.time() - started) * 1000)
             self._post_result(task_id, True, result=value, duration_ms=dur)
             self._trace_call(capability, action, dur, True)
+            if h:
+                try:
+                    from .harness.runtime import finish as _h_finish, emit as _h_emit
+                    _h_emit(self.client, _h_finish(h, True, value))
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception as e:  # noqa: BLE001
             tb = traceback.format_exc(limit=3)
             self.last_error = f"{type(e).__name__}: {e}"
@@ -262,6 +277,13 @@ class AgentRuntime:
                 "detail": tb[-800:],
             }, duration_ms=dur)
             self._trace_call(capability, action, dur, False, f"{type(e).__name__}: {e}")
+            if h:
+                try:
+                    from .harness.runtime import finish as _h_finish, emit as _h_emit
+                    _h_emit(self.client, _h_finish(h, False, error={
+                        "code": "handler_error", "message": f"{type(e).__name__}: {e}"}))
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _trace_call(self, capability: str, action: str, duration_ms: int,
                     ok: bool, error: str = "") -> None:
