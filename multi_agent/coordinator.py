@@ -1010,6 +1010,13 @@ class Coordinator:
             if not spec:
                 raise ValueError(f"流水线已不存在：{run.get('pipeline')}")
             run["resume_count"] = int(run.get("resume_count") or 0) + 1
+            #: 续跑会重跑未完成步骤并产生新 task_id；把旧 task_id 记进 superseded，
+            #: closeout 读事件时排除，避免「历史尝试 + 续跑尝试」重复计费。
+            steps = run.get("steps") or {}
+            old_ids = [str((st or {}).get("task_id")) for n, st in steps.items()
+                       if (st or {}).get("state") not in ("succeeded", "skipped")
+                       and (st or {}).get("task_id")]
+            run["superseded"] = sorted(set(run.get("superseded") or []) | set(old_ids))
             run["state"] = "running"
             run["updated"] = time.time()
             snap = copy.deepcopy(run)
@@ -1335,6 +1342,10 @@ class Coordinator:
                     events = [it.get("payload") or {} for it in (got.get("items") or [])]
                 except Exception:  # noqa: BLE001 - 没有事件流就退回步骤快照
                     events = []
+            superseded = {str(x) for x in (run.get("superseded") or [])}
+            if superseded:
+                events = [e for e in events
+                          if str(e.get("call_id") or "") not in superseded]
             led = (ledger_from_events(events) if events
                    else ledger_from_steps(run.get("steps") or {}, spec))
             res = write_closeout(led, out_dir,
