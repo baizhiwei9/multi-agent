@@ -719,6 +719,16 @@ class Coordinator:
             return all((steps.get(n) or {}).get("state") in self._SETTLED
                        for n in names)
 
+    def _parent_task_id(self, run_id: str, step: Dict[str, Any]) -> Optional[str]:
+        """父调用的 call_id 必须是 Hub task_id（harness 用 call_id 索引建图），
+        不是步骤名；取第一个已完成依赖的 task_id，根步骤返回 None。"""
+        steps = (self._runs.get(run_id) or {}).get("steps", {})
+        for dep in step.get("depends_on") or []:
+            tid = (steps.get(dep) or {}).get("task_id")
+            if tid:
+                return str(tid)
+        return None
+
     def _submit(self, step: Dict[str, Any], params: Dict[str, Any], run_id: str,
                 name: str, suffix: str, *, wait: bool) -> Dict[str, Any]:
         key = f"{run_id}:{name}{suffix}"
@@ -732,7 +742,9 @@ class Coordinator:
             if (self._runs.get(run_id) or {}).get("params", {}).get("out_dir") and isinstance(params, dict):
                 params = dict(params)
                 params.setdefault("_harness", {
-                    "run_id": run_id, "parent_call_id": name, "from_role": "coordinator"})
+                    "run_id": run_id,
+                    "parent_call_id": self._parent_task_id(run_id, step) or name,
+                    "from_role": "coordinator"})
             return self.client.submit(
                 step["capability"], step["action"], params,
                 timeout_s=float(step.get("timeout_s") or 300),
@@ -998,6 +1010,13 @@ class Coordinator:
             if not spec:
                 raise ValueError(f"流水线已不存在：{run.get('pipeline')}")
             run["resume_count"] = int(run.get("resume_count") or 0) + 1
+            #: 续跑会重跑未完成步骤并产生新 task_id；把旧 task_id 记进 superseded，
+            #: closeout 读事件时排除，避免「历史尝试 + 续跑尝试」重复计费。
+            steps = run.get("steps") or {}
+            old_ids = [str((st or {}).get("task_id")) for n, st in steps.items()
+                       if (st or {}).get("state") not in ("succeeded", "skipped")
+                       and (st or {}).get("task_id")]
+            run["superseded"] = sorted(set(run.get("superseded") or []) | set(old_ids))
             run["state"] = "running"
             run["updated"] = time.time()
             snap = copy.deepcopy(run)
@@ -1083,7 +1102,8 @@ class Coordinator:
             if (self._runs.get(run_id) or {}).get("params", {}).get("out_dir") and isinstance(params, dict):
                 params = dict(params)
                 params.setdefault("_harness", {
-                    "run_id": run_id, "parent_call_id": name,
+                    "run_id": run_id,
+                    "parent_call_id": self._parent_task_id(run_id, step) or name,
                     "from_role": "coordinator", "item_index": idx})
             try:
                 task = self.client.submit(
@@ -1312,7 +1332,9 @@ class Coordinator:
             from .harness import write_closeout
             from .harness.ingest import ledger_from_events, ledger_from_steps, policy_from_spec
 
-            spec = PIPELINES.get(run.get("pipeline")) or {}
+            # 动态图（run_graph）的 run 刻意不进 PIPELINES：执行器用的是
+            # run["pipeline_spec"]，收尾也必须同源，否则 policy 退回 max_calls=1
+            spec = run.get("pipeline_spec") or PIPELINES.get(run.get("pipeline") or "") or {}
             events: List[Dict[str, Any]] = []
             if self.db:
                 try:
@@ -1320,6 +1342,10 @@ class Coordinator:
                     events = [it.get("payload") or {} for it in (got.get("items") or [])]
                 except Exception:  # noqa: BLE001 - 没有事件流就退回步骤快照
                     events = []
+            superseded = {str(x) for x in (run.get("superseded") or [])}
+            if superseded:
+                events = [e for e in events
+                          if str(e.get("call_id") or "") not in superseded]
             led = (ledger_from_events(events) if events
                    else ledger_from_steps(run.get("steps") or {}, spec))
             res = write_closeout(led, out_dir,

@@ -259,24 +259,20 @@ class AgentRuntime:
                                 "capability": capability, "action": action,
                                 "client": self.client})
             dur = int((time.time() - started) * 1000)
-            self._post_result(task_id, True, result=value, duration_ms=dur)
-            self._trace_call(capability, action, dur, True)
             if h:
+                # 先写 return 事件、再回执：Coordinator 看到任务终态就立刻 closeout，
+                # 反过来读会把最后一步落成 status=running / cost=0。
                 try:
                     from .harness.runtime import finish as _h_finish, emit as _h_emit
                     _h_emit(self.client, _h_finish(h, True, value))
                 except Exception:  # noqa: BLE001
                     pass
+            self._post_result(task_id, True, result=value, duration_ms=dur)
+            self._trace_call(capability, action, dur, True)
         except Exception as e:  # noqa: BLE001
             tb = traceback.format_exc(limit=3)
             self.last_error = f"{type(e).__name__}: {e}"
             dur = int((time.time() - started) * 1000)
-            self._post_result(task_id, False, error={
-                "code": "handler_error",
-                "message": f"{type(e).__name__}: {e}",
-                "detail": tb[-800:],
-            }, duration_ms=dur)
-            self._trace_call(capability, action, dur, False, f"{type(e).__name__}: {e}")
             if h:
                 try:
                     from .harness.runtime import finish as _h_finish, emit as _h_emit
@@ -284,6 +280,12 @@ class AgentRuntime:
                         "code": "handler_error", "message": f"{type(e).__name__}: {e}"}))
                 except Exception:  # noqa: BLE001
                     pass
+            self._post_result(task_id, False, error={
+                "code": "handler_error",
+                "message": f"{type(e).__name__}: {e}",
+                "detail": tb[-800:],
+            }, duration_ms=dur)
+            self._trace_call(capability, action, dur, False, f"{type(e).__name__}: {e}")
 
     def _trace_call(self, capability: str, action: str, duration_ms: int,
                     ok: bool, error: str = "") -> None:

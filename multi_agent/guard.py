@@ -300,16 +300,24 @@ def _check_required_keys(result: Any, spec: Dict[str, Any]) -> Optional[Dict]:
     if not isinstance(target, dict):
         return _fail("missing", f"路径 {path or '(root)'} 不是对象，无法检查必备字段",
                      path=path)
-    required = [str(k) for k in (spec.get("required") or []) if str(k)]
+    raw_required = spec.get("required") or []
+    if isinstance(raw_required, str):
+        # "company_shares" 会被逐字符拆开，报错也变成单字符列表；直接给出可读错误
+        return _fail("missing", "required 必须是数组，不能传字符串", path=path)
+    required = [str(k) for k in raw_required if str(k)]
     if not required:
         return None
     if spec.get("each"):
         nodes = {k: v for k, v in target.items()
-                 if k not in ("as_of", "source", "_synthetic", "_note") and isinstance(v, dict)}
-        if not nodes:
+                 if k not in ("as_of", "source", "_synthetic", "_note")}
+        # 非 dict 节点（null / "未获取"）不能静默跳过：写个字符串就能逃过 key 检查
+        non_dict = [k for k, v in nodes.items() if not isinstance(v, dict)]
+        nodes = {k: v for k, v in nodes.items() if isinstance(v, dict)}
+        if not nodes and not non_dict:
             return _fail("missing", "映射里没有节点对象，无法检查必备字段", path=path)
-        bad = [{"node": k, "missing": [f for f in required if f not in v]}
-               for k, v in nodes.items() if any(f not in v for f in required)]
+        bad = [{"node": k, "missing": list(required)} for k in non_dict]
+        bad += [{"node": k, "missing": [f for f in required if f not in v]}
+                for k, v in nodes.items() if any(f not in v for f in required)]
         if bad:
             return _fail("incomplete",
                          f"有 {len(bad)} 个节点缺必备字段（{', '.join(required)}）",
@@ -323,13 +331,22 @@ def _check_required_keys(result: Any, spec: Dict[str, Any]) -> Optional[Dict]:
 
 
 def _check_value(result: Any, spec: Dict[str, Any]) -> Optional[Dict]:
-    path = str(spec.get("path") or "")
+    path = str(spec.get("path") or "").strip()
+    if not path:
+        return _fail("missing", "value 校验必须给 path", path="")
     actual = lookup(result, path)
     if actual is None:
         return _fail("missing", f"路径 {path} 没有值", path=path)
-    if "equals" in spec and actual != spec.get("equals"):
-        return _fail("drift", f"{path} 不等于 {spec.get('equals')!r}（实际 {actual!r}）",
-                     path=path, expected=spec.get("equals"), actual=actual)
+    if "equals" in spec:
+        expected = spec.get("equals")
+        # bool 用类型严格比较：1 == True 会让 {"ok": 1} 冒充 ok=true
+        if isinstance(expected, bool):
+            ok = isinstance(actual, bool) and actual is expected
+        else:
+            ok = actual == expected
+        if not ok:
+            return _fail("drift", f"{path} 不等于 {expected!r}（实际 {actual!r}）",
+                         path=path, expected=expected, actual=actual)
     return None
 
 

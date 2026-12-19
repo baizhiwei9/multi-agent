@@ -33,6 +33,16 @@ def _status(ok: bool, result: Any) -> str:
 def _usage(result: Any) -> tuple[int, float]:
     if not isinstance(result, dict):
         return 0, 0.0
+    #: 仓库既有约定是 result["_hub_usage"]（coordinator.py:1409、observability/flow.py）。
+    #: 只认 usage/tokens 会让 closeout 的 total_cost 恒为 0，而 runtime_cost.png 有数。
+    hu = result.get("_hub_usage")
+    if isinstance(hu, dict):
+        u = hu.get("usage") or {}
+        tokens = int(hu.get("tokens") or u.get("total_tokens") or
+                     (int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)))
+        cost = float(hu.get("cost") or hu.get("cost_cny") or u.get("cost") or
+                     u.get("cost_cny") or 0.0)
+        return tokens, cost
     u = result.get("usage") or {}
     tokens = int(result.get("tokens") or u.get("total_tokens") or
                  (int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)))
