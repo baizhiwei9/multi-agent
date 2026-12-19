@@ -289,6 +289,50 @@ def _check_required(items: List[Any], spec: Dict[str, Any]) -> Optional[Dict]:
     return None
 
 
+def _check_required_keys(result: Any, spec: Dict[str, Any]) -> Optional[Dict]:
+    """检查对象（或对象映射里的每个节点）是否**显式给出这些 key**。
+
+    只查 key 是否存在，不查值；「未获取」/null 也算已回应。这样既不会拿
+    「模型不知道」逼它编数，也不会让字段静默消失。
+    """
+    path = str(spec.get("path") or "").strip()
+    target = lookup(result, path) if path else result
+    if not isinstance(target, dict):
+        return _fail("missing", f"路径 {path or '(root)'} 不是对象，无法检查必备字段",
+                     path=path)
+    required = [str(k) for k in (spec.get("required") or []) if str(k)]
+    if not required:
+        return None
+    if spec.get("each"):
+        nodes = {k: v for k, v in target.items()
+                 if k not in ("as_of", "source", "_synthetic", "_note") and isinstance(v, dict)}
+        if not nodes:
+            return _fail("missing", "映射里没有节点对象，无法检查必备字段", path=path)
+        bad = [{"node": k, "missing": [f for f in required if f not in v]}
+               for k, v in nodes.items() if any(f not in v for f in required)]
+        if bad:
+            return _fail("incomplete",
+                         f"有 {len(bad)} 个节点缺必备字段（{', '.join(required)}）",
+                         path=path, required=required, samples=bad[:20])
+        return None
+    lack = [f for f in required if f not in target]
+    if lack:
+        return _fail("incomplete", f"对象缺必备字段（{', '.join(lack)}）",
+                     path=path, required=required, missing=lack)
+    return None
+
+
+def _check_value(result: Any, spec: Dict[str, Any]) -> Optional[Dict]:
+    path = str(spec.get("path") or "")
+    actual = lookup(result, path)
+    if actual is None:
+        return _fail("missing", f"路径 {path} 没有值", path=path)
+    if "equals" in spec and actual != spec.get("equals"):
+        return _fail("drift", f"{path} 不等于 {spec.get('equals')!r}（实际 {actual!r}）",
+                     path=path, expected=spec.get("equals"), actual=actual)
+    return None
+
+
 def _check_sources(items: List[Any], spec: Dict[str, Any]) -> Optional[Dict]:
     sources = [str(f) for f in (spec.get("sources") or []) if str(f)]
     if not sources:
@@ -416,6 +460,10 @@ def evaluate(result: Any, spec: Any = None) -> Dict[str, Any]:
                 findings.extend(x for x in (bad,) if x)
                 if items is not None:
                     findings.extend(x for x in (_check_required(items, sub),) if x)
+            elif kind == "required_keys":
+                findings.extend(x for x in (_check_required_keys(result, sub),) if x)
+            elif kind == "value":
+                findings.extend(x for x in (_check_value(result, sub),) if x)
             elif kind == "sources":
                 items, bad = _check_shape(result, sub)
                 findings.extend(x for x in (bad,) if x)
