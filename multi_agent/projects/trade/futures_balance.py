@@ -216,6 +216,8 @@ class FuturesBalanceProject(Project):
     pipeline = BALANCE_PIPELINE
     extra_pipelines = (DEBATE_PIPELINE,)
     requires_as_of = True
+    usage_presets = ("balance-ai",)
+    usage_markers = ("BalanceAI",)
 
     def _commodity_debate(self) -> Dict[str, Any]:
         """商品多空辩论流水线（延迟导入：PIPELINES 在 integrations 侧，避免模块环）。"""

@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 Handler = Callable[[Dict[str, Any], Dict[str, Any]], Any]
@@ -196,6 +197,10 @@ class Project:
     # 是否强制截止日：入 run 前必须显式给 as_of（生产/回测链不能悄悄跑成"今天"）。
     # install_pipelines 会据此给流水线注入 `"as_of": "required"`。
     requires_as_of: bool = False
+    #: 模型用量归属：本项目的 DSH agent preset（一个项目可多个）
+    usage_presets: Sequence[str] = ()
+    #: 模型用量归属：DSH 定时任务标题/提示词里的项目标记
+    usage_markers: Sequence[str] = ()
 
     # ---------------- 角色 / 协议 ----------------
     def parallel_config(self) -> Dict[str, Any]:
@@ -327,6 +332,17 @@ class Project:
         """报告器；返回 `Reporter` 实例或 None。"""
         return None
 
+    # ---------------- 模型用量 ----------------
+    def usage_summary(self, since: datetime, until: datetime, *,
+                      sessions=None, node=None) -> Dict[str, Any]:
+        """本项目自己的 DSH 会话模型用量（不含开发/其他会话）。
+
+        子类声明 ``usage_presets`` / ``usage_markers``；未声明的项目返回 0。
+        这是父类统一口径，应用层不应各自解析 DSH 会话日志。
+        """
+        from ..observability.project_usage import project_usage
+        return project_usage(self, since, until, sessions=sessions, node=node)
+
     # ---------------- 自检 ----------------
     def _plan_audit_profile(self) -> str:
         """实际生效的草图裁决口径：没声明或名字没注册都落 default，并如实暴露。"""
@@ -374,6 +390,8 @@ class Project:
             "wrap_up": self.wrap_up_config(),
             "plan_graph": self.plan_graph_config(),
             "requires_as_of": bool(self.requires_as_of),
+            "usage_presets": list(self.usage_presets),
+            "usage_markers": list(self.usage_markers),
         }
 
     def validate(self) -> List[str]:
