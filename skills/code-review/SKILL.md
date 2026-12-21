@@ -34,6 +34,34 @@ tags: review, release, gate, code, changeset
      不得当作通过；
    - 每条 finding 按 `where` / `existing_code` 落到新增行再修。
 
+## 绑定 Claude Code subagent（可选）
+
+要把 `reviewer` / `tester` 接到 Claude Code 的 subagent 上：
+
+```bash
+# 生成 .claude/agents/code-reviewer.md + code-tester.md
+python -m multi_agent.integrations.claude_subagents install \
+  --preset code-review --out .claude/agents
+```
+
+一个 lead 角色可把一组任务扇出到多个能力/子代理：
+
+```python
+from multi_agent.integrations import claude_subagents as cs
+roles = [{"name": "reviewer", "actions": ["plan", "review_group", "merge", "review"]},
+         {"name": "tester", "actions": ["run"]}]
+bridge = cs.SubagentBridge(roles, definitions=cs.code_review_definitions(),
+                           lead={"name": "code-lead", "capabilities": ["reviewer", "tester"]})
+out = bridge.handlers()["code-lead"]["delegate"]({"tasks": [
+    {"capability": "reviewer", "action": "review_group", "params": {...}},
+    {"capability": "tester", "action": "run", "params": {"repo_root": "/repo"}},
+]}, {})
+```
+
+子代理 prompt 会调用确定性入口
+`python -m multi_agent.integrations.claude_subagents exec --capability reviewer ...`，
+不得手写 findings/verdict。用法与权限默认值见 `docs/CLAUDE_SUBAGENTS.md`。
+
 ## 硬边界
 
 - 只读评审：不改代码、不改配置、不联网。

@@ -126,7 +126,9 @@ rt.add_handler("dev", "implement", my_dev.implement)
 
 要接一个会写代码的编码 Agent（Claude Code / Cursor / 自研），最省事的做法是用
 `multi-agent mcp-agent --command ... --prefix dev`，把它暴露的工具挂成 `dev` 能力；
-框架只负责派单与验收，不关心它是规则还是模型。
+框架只负责派单与验收，不关心它是规则还是模型。若要用 Claude Code 的
+subagent（`.claude/agents` / `claude -p --agent`），见 `docs/CLAUDE_SUBAGENTS.md`
+（`claude_subagents.SubagentBridge`：一个 lead 角色可把任务扇出到不同能力的子代理）。
 
 ## 4. 三条边界（实现方也必须守）
 

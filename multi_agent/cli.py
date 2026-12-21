@@ -197,6 +197,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--prefix", default="mcp", help="注册到 Hub 的 capability 名")
     p.add_argument("--token", default=None)
 
+    p = sub.add_parser("claude-agents",
+                       help="生成 Claude Code subagent 定义（.claude/agents/*.md）")
+    p.add_argument("--preset", default=None, choices=["code-review"])
+    p.add_argument("--project", default=None)
+    p.add_argument("--capability", action="append", default=None)
+    p.add_argument("--out", default=".claude/agents")
+    p.add_argument("--tools", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--print", dest="print_only", action="store_true")
+    p.add_argument("--json", action="store_true")
+
     p = sub.add_parser("call", help="用指定传输调一次方法（http:// 走 /rpc，tcp:// 走 TCP）")
     p.add_argument("--target", required=True, help="http://host:8787 或 tcp://host:8790")
     p.add_argument("--method", required=True, help="hub.agents / hub.submit / db.write ...")
@@ -535,6 +547,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             if resp is not None:
                 print(json.dumps(resp, ensure_ascii=False), flush=True)
         return 0
+
+    if a.cmd == "claude-agents":
+        from .integrations import claude_subagents as cs
+        argv = ["install"]
+        if a.preset:
+            argv += ["--preset", a.preset]
+        if a.project:
+            argv += ["--project", a.project]
+        for cap in a.capability or []:
+            argv += ["--capability", cap]
+        argv += ["--out", a.out]
+        if a.tools:
+            argv += ["--tools", a.tools]
+        if a.model:
+            argv += ["--model", a.model]
+        if a.overwrite:
+            argv.append("--overwrite")
+        if a.print_only:
+            argv.append("--print")
+        if a.json:
+            argv.append("--json")
+        return cs._main(argv)
 
     if a.cmd == "mcp-agent":
         mcp_agent = MCPAgent(a.hub, a.id, a.command, token=_token(a), prefix=a.prefix)

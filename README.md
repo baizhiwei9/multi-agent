@@ -641,7 +641,7 @@ multi_agent/
   dbmanager.py  DBManager + DBClient
   coordinator.py DAG 编排 + CoordinatorAgent
   pipelines.py  内置流水线（balance_sheet / stock_daily / demo）
-  cli.py        serve/agent/db/coordinator/pipeline/mcp-server/mcp-agent/demo
+  cli.py        serve/agent/db/coordinator/pipeline/mcp-server/mcp-agent/claude-agents/demo
   rpc.py        JSON-RPC 2.0 方法分发
   mcp.py        MCP server / client / agent（stdio + HTTP）
   tcp.py        TCP 传输（newline JSON-RPC + auth 握手）
@@ -653,12 +653,14 @@ multi_agent/
   integrations/ 审计官（audit / audit_profiles）、BalanceAI、股票、风控官（risk / risk_mock）、
                 管理员/监理（supervisor：送审 + 台账）、评议器（debate：两方 / 多方 + 裁判）、
                 结算账本（settlement）、runner、
-                游戏服务端审计/闸门/交付（game_server_audit / game_server_risk / game_server_delivery）
+                游戏服务端审计/闸门/交付（game_server_audit / game_server_risk / game_server_delivery）、
+                Claude Code subagent 适配（claude_subagents，见 docs/CLAUDE_SUBAGENTS.md）
   projects/     项目扩展层：base / news / reporter + futures_balance / stock_matt /
                 example_min / game_server
 config/
   limits.json   限额：引用条数 / 审计字数 / 评议轮数 / 辩论人数与发言数 + 角色兜底（见 docs/LIMITS.md）
 examples/       my_project/（最基础示例：照抄接业务）/ game_server/（游戏服务端链路）
+                claude_subagents/（lead 扇出到多个 Claude Code subagent）
                 messaging/（消息总线 demo）/ 以及 balanceai_agent.py、stock_agent.py、
                 coordinator.py、tcp_roles_demo.py 等单文件 demo
 tests/          492 项离线测试
