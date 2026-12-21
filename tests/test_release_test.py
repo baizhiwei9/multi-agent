@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from multi_agent.integrations import release_test as rt
 
 
 def _repo(tmp_path, n=3):
+    tmp_path = Path(tmp_path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
     for i in range(n):
         (tmp_path / f"test_{i}.py").write_text(
             "def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
@@ -93,3 +96,106 @@ def test_project_rules_broken_fails_loud(tmp_path):
     assert plan["ok"] is False and rt.RULES_FILE in plan["error"]
     # 写坏规则不允许静默退回默认
     assert rt.policy({"repo_root": str(repo)})["ok"] is False
+
+
+def test_find_tests_ignores_only_repo_relative_skip_dirs(tmp_path):
+    repo = tmp_path / "build" / "repo"
+    repo.mkdir(parents=True)
+    (repo / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    assert rt.find_tests(repo) == ["test_ok.py"]
+    (repo / "build").mkdir()
+    (repo / "build" / "test_hidden.py").write_text(
+        "def test_hidden():\n    assert True\n", encoding="utf-8")
+    assert rt.find_tests(repo) == ["test_ok.py"]
+
+
+def test_broken_rule_fields_fail_loud(tmp_path):
+    repo = _repo(tmp_path, n=1)
+    for bad in (
+        {"patterns": "test_*.py"},
+        {"extra_args": "-x"},
+        {"stages": []},
+        {"stages": {"release": {"shard": 2}}},
+        {"stages": {"release": {"shards": 9}}},
+    ):
+        _rules(repo, bad)
+        out = rt.plan({"repo_root": str(repo)})
+        assert out["ok"] is False and rt.RULES_FILE in out["error"], bad
+
+
+def test_run_shard_rejects_path_escape(tmp_path):
+    repo = _repo(tmp_path, n=1)
+    outside = tmp_path / "outside_test.py"
+    outside.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    for bad in ("../outside_test.py", str(outside)):
+        out = rt.run_shard({"repo_root": str(repo), "files": [bad]})
+        assert out["ok"] is False and out["error"] == "path_outside_repo"
+
+
+def test_report_rejects_missing_shards_and_malformed_receipts(tmp_path):
+    repo = _repo(tmp_path, n=1)
+    good = rt.run_shard({"repo_root": str(repo), "files": ["test_0.py"], "shard_id": "s1"})
+    out = rt.report({"repo_root": str(repo), "shards": [good], "expected_shards": 2,
+                     "out_dir": str(tmp_path / "r1"), "stage": "release"})
+    assert out["ok"] is False and out["verdict"] == "fail"
+    assert out["missing_shards"] == 1 and out["errors"] >= 1
+
+    bad = rt.report({"repo_root": str(repo), "shards": [{"oops": 1}], "expected_shards": 1,
+                     "out_dir": str(tmp_path / "r2"), "stage": "release"})
+    assert bad["ok"] is False and bad["verdict"] == "fail"
+    assert bad["invalid_shards"] == 1
+
+
+def test_report_escapes_html_and_all_skipped_is_empty(tmp_path):
+    repo = _repo(tmp_path, n=1)
+    bad_shard = {
+        "ok": False, "shard": "<script>x</script>", "files": ["test_0.py"],
+        "passed": 0, "failed": 1, "errors": 0, "skipped": 0, "duration_s": 0.1,
+        "failures": [{"kind": "ERROR", "test": "<img src=x onerror=1>",
+                      "reason": "<b>bad</b>"}],
+    }
+    out = rt.report({"repo_root": str(repo), "shards": [bad_shard], "expected_shards": 1,
+                     "out_dir": str(tmp_path / "esc"), "stage": "release"})
+    html = (tmp_path / "esc" / "release_test_report.html").read_text(encoding="utf-8")
+    assert "<script>" not in html and "<img" not in html
+    assert "&lt;script&gt;" in html and "&lt;img" in html
+    assert out["verdict"] == "fail"
+
+    skipped = {
+        "ok": True, "shard": "s1", "files": ["test_0.py"],
+        "passed": 0, "failed": 0, "errors": 0, "skipped": 3, "duration_s": 0.1,
+        "failures": [],
+    }
+    pre = rt.report({"repo_root": str(repo), "shards": [skipped], "expected_shards": 1,
+                     "out_dir": str(tmp_path / "pre"), "stage": "pre_push"})
+    rel = rt.report({"repo_root": str(repo), "shards": [skipped], "expected_shards": 1,
+                     "out_dir": str(tmp_path / "rel"), "stage": "release"})
+    assert pre["verdict"] == "empty" and pre["ok"] is True
+    assert rel["verdict"] == "empty" and rel["ok"] is False
+
+
+def test_cli_exit_codes_and_reports(tmp_path, capsys):
+    repo = _repo(tmp_path / "repo", n=2)
+    out_dir = tmp_path / "out"
+    rc = rt._main(["--repo", str(repo), "--stage", "release",
+                   "--out", str(out_dir), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == "pass" and payload["passed"] == 2
+    assert (out_dir / "release_test_report.md").exists()
+    assert (out_dir / "release_test_report.html").exists()
+    assert (out_dir / "release_test_summary.json").exists()
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert rt._main(["--repo", str(empty), "--stage", "release",
+                     "--out", str(tmp_path / "empty-rel")]) == 1
+    capsys.readouterr()
+    assert rt._main(["--repo", str(empty), "--stage", "pre_push",
+                     "--out", str(tmp_path / "empty-pre")]) == 0
+    capsys.readouterr()
+
+    broken = _repo(tmp_path / "broken", n=1)
+    (broken / rt.RULES_FILE).write_text("{bad", encoding="utf-8")
+    assert rt._main(["--repo", str(broken), "--stage", "release"]) == 2
+    capsys.readouterr()

@@ -1,9 +1,9 @@
-"""发布前测试（capability=`tester`，action=`release`）—— 全项目跑一遍，出一份测试报告。
+"""发布前测试（capability=`tester`，action=`plan|run_shard|report|policy`）—— 全项目跑一遍，出一份测试报告。
 
 和"每次提交都测"的分工
 ----------------------
     提交时   ：只跑评审（reviewer/review，0 token、秒级），不跑全量测试
-    发布前   ：tester/release —— 全项目测试 + 分片并行 + 汇总报告（md/html）
+    发布前   ：tester/release_test —— 全项目测试 + 分片并行 + 汇总报告（md/html）
 
 三段式（与 reviewer 同构，拓扑由数据决定）
     plan    扫出测试文件 → 切片（每片若干文件）
@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import html as _html
 import json
 import re
 import subprocess
@@ -34,6 +35,7 @@ _DURATION = re.compile(r"in ([\d.]+)s")
 _FAIL_LINE = re.compile(r"^(FAILED|ERROR)\s+(\S+)(?:\s+-\s+(.*))?$")
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", "dist", "build", ".tox"}
+MAX_SHARDS = 8
 
 #: 触发阶段：同一套能力，不同时机用不同预算与判定口径。
 #: 阶段只决定"片数/超时/是否允许空仓"，能力本身不变——所以应用和 DAG 都复用这张表。
@@ -50,6 +52,20 @@ DEFAULT_STAGE = "release"
 #: 每个子项目自己的发布规则（放仓库里、随代码走）：`<repo>/release.gate.json`。
 #: 框架只给通用默认；测试口径/片数/阶段/额外参数由项目自己声明，互不借用。
 RULES_FILE = "release.gate.json"
+_STAGE_KEYS = {"shards", "timeout_s", "strict", "note"}
+
+
+def _str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _positive_num(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value > 0)
 
 
 def load_rules(root: Optional[Path]) -> Dict[str, Any]:
@@ -77,17 +93,48 @@ def load_rules(root: Optional[Path]) -> Dict[str, Any]:
     if not isinstance(data, dict):
         base["error"] = f"{RULES_FILE} 必须是对象"
         return base
-    pats = data.get("patterns")
-    if isinstance(pats, list) and all(isinstance(x, str) for x in pats):
-        base["patterns"] = pats
-    extra = data.get("extra_args")
-    if isinstance(extra, list) and all(isinstance(x, str) for x in extra):
-        base["extra_args"] = extra
-    stages = data.get("stages")
-    if isinstance(stages, dict):
-        for name, ov in stages.items():
-            if isinstance(ov, dict):
-                base["stages"][str(name).lower()] = ov
+    errors: List[str] = []
+    if "patterns" in data:
+        if not _str_list(data["patterns"]):
+            errors.append("patterns 必须是字符串列表")
+        else:
+            base["patterns"] = list(data["patterns"])
+    if "extra_args" in data:
+        if not _str_list(data["extra_args"]):
+            errors.append("extra_args 必须是字符串列表")
+        else:
+            base["extra_args"] = list(data["extra_args"])
+    if "stages" in data:
+        stages = data["stages"]
+        if not isinstance(stages, dict):
+            errors.append("stages 必须是对象")
+        else:
+            for raw_name, ov in stages.items():
+                name = str(raw_name).strip().lower()
+                if not name:
+                    errors.append("stages 的阶段名不能为空")
+                    continue
+                if not isinstance(ov, dict):
+                    errors.append(f"stages.{name} 必须是对象")
+                    continue
+                unknown = sorted(set(ov) - _STAGE_KEYS)
+                if unknown:
+                    errors.append(f"stages.{name} 含未知字段：{', '.join(unknown)}")
+                    continue
+                if "shards" in ov and not (
+                        _positive_int(ov["shards"]) and ov["shards"] <= MAX_SHARDS):
+                    errors.append(f"stages.{name}.shards 必须是 1..{MAX_SHARDS} 的整数")
+                if "timeout_s" in ov and not _positive_num(ov["timeout_s"]):
+                    errors.append(f"stages.{name}.timeout_s 必须是正数")
+                if "strict" in ov and not isinstance(ov["strict"], bool):
+                    errors.append(f"stages.{name}.strict 必须是布尔值")
+                if "note" in ov and not isinstance(ov["note"], str):
+                    errors.append(f"stages.{name}.note 必须是字符串")
+                if not errors:
+                    base["stages"][name] = dict(ov)
+    if errors:
+        base["error"] = f"invalid {RULES_FILE}: " + "; ".join(errors)
+        base["stages"] = {}
     base["raw"] = data
     return base
 
@@ -108,10 +155,11 @@ def find_tests(root: Path, patterns: Sequence[str] = ("test_*.py", "*_test.py"))
     """找测试文件（相对路径）；跳过依赖目录与测试数据目录。"""
     out: List[str] = []
     for p in root.rglob("*.py"):
-        if any(part in SKIP_DIRS for part in p.parts):
+        rel = p.relative_to(root)
+        if any(part in SKIP_DIRS for part in rel.parts):
             continue
-        if any(p.match(pat) for pat in patterns):
-            out.append(str(p.relative_to(root)))
+        if any(p.match(pat) or rel.match(pat) for pat in patterns):
+            out.append(str(rel))
     return sorted(out)
 
 
@@ -145,13 +193,29 @@ def plan(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[s
     if not root.is_dir():
         return {"ok": False, "action": "plan", "shards": [], "error": "no_repo_root",
                 "stage": policy["name"], "policy": policy}
-    tests = find_tests(root, params.get("patterns") or rules.get("patterns")
-                       or ("test_*.py", "*_test.py"))
+    raw_patterns = params.get("patterns")
+    if raw_patterns is not None and not _str_list(raw_patterns):
+        return {"ok": False, "action": "plan", "shards": [], "error": "bad_patterns"}
+    patterns = raw_patterns or rules.get("patterns") or ("test_*.py", "*_test.py")
+    tests = find_tests(root, patterns)
     if not tests:
         return {"ok": True, "action": "plan", "shards": [], "tests": 0,
                 "stage": policy["name"], "policy": policy,
+                "rules": {"source": rules.get("source"),
+                          "extra_args": rules.get("extra_args") or []},
+                "topology": {"shards": 0, "merge": "separate_step", "max_parallel": 0},
                 "notes": ["没有找到测试文件"]}
-    n = max(1, min(int(params.get("shards") or policy.get("shards") or 4), len(tests)))
+    raw_shards = params.get("shards")
+    if raw_shards in (None, ""):
+        target = _count_int(policy.get("shards") or 4)
+    elif _positive_int(raw_shards):
+        target = int(raw_shards)
+    else:
+        return {"ok": False, "action": "plan", "shards": [], "error": "bad_shards"}
+    if target > MAX_SHARDS:
+        return {"ok": False, "action": "plan", "shards": [],
+                "error": f"too_many_shards:{target}>{MAX_SHARDS}"}
+    n = max(1, min(target, len(tests)))
     # 均分到 n 片（不能只按 ceil 切：8 个文件切 6 片会只剩 4 片）
     base, rem = divmod(len(tests), n)
     shards, start = [], 0
@@ -176,22 +240,67 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     files = params.get("files") or []
     if not root.is_dir() or not files:
         return {"ok": False, "error": "no_repo_root_or_files", "files": files}
-    cmd = [sys.executable, "-m", "pytest", *files, "-q", "--no-header", "-p", "no:cacheprovider"]
-    cmd += list(params.get("extra_args") or [])
+    if not isinstance(files, (list, tuple)) or not all(
+            isinstance(x, str) and x.strip() for x in files):
+        return {"ok": False, "error": "bad_files", "files": files}
+    root_res = root.resolve()
+    clean_files: List[str] = []
+    for item in files:
+        rel = Path(item)
+        if rel.is_absolute():
+            return {"ok": False, "error": "path_outside_repo", "files": list(files)}
+        target = (root_res / rel).resolve()
+        if target != root_res and root_res not in target.parents:
+            return {"ok": False, "error": "path_outside_repo", "files": list(files)}
+        clean_files.append(str(rel))
+    extra_args = params.get("extra_args") or []
+    if not isinstance(extra_args, (list, tuple)) or not all(
+            isinstance(x, str) for x in extra_args):
+        return {"ok": False, "error": "bad_extra_args", "files": clean_files}
+    try:
+        timeout = float(params.get("timeout_s") or 900)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "bad_timeout", "files": clean_files}
+    if timeout <= 0:
+        return {"ok": False, "error": "bad_timeout", "files": clean_files}
+    cmd = [sys.executable, "-m", "pytest", *clean_files, "-q", "--no-header",
+           "-p", "no:cacheprovider", *[str(x) for x in extra_args]]
     t0 = time.time()
     try:
-        proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True,
-                              timeout=float(params.get("timeout_s") or 900))
+        proc = subprocess.run(cmd, cwd=str(root_res), capture_output=True, text=True,
+                              timeout=timeout)
         out = (proc.stdout or "") + (proc.stderr or "")
         code = proc.returncode
     except subprocess.TimeoutExpired:
-        return {"ok": False, "shard": params.get("shard_id"), "files": files,
-                "error": f"timeout {params.get('timeout_s')}s", "duration_s": round(time.time() - t0, 2),
+        return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
+                "error": f"timeout {timeout:g}s", "duration_s": round(time.time() - t0, 2),
+                "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
+    except OSError as exc:
+        return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
+                "error": f"exec_failed: {exc}", "duration_s": round(time.time() - t0, 2),
                 "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
     stats = _parse(out)
-    return {"ok": code == 0, "shard": params.get("shard_id"), "files": files,
+    return {"ok": code == 0, "shard": params.get("shard_id"), "files": clean_files,
             "code": code, "cmd": cmd, "tail": out[-3000:], **stats,
             "duration_s": round(stats["duration_s"] or (time.time() - t0), 2)}
+
+
+def _count_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _count_num(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
@@ -204,23 +313,53 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     policy = resolve_stage(params.get("stage"), rules)
     if policy.get("unknown"):
         return {"ok": False, "action": "report", "error": f"unknown_stage:{policy['name']}"}
-    shards = params.get("shards") or []
+
+    raw_shards = params.get("shards")
+    if raw_shards is None:
+        raw_shards = []
+    invalid_shards = 0
+    if not isinstance(raw_shards, list):
+        invalid_shards += 1
+        raw_shards = []
     rows = []
-    for s in shards:
+    for s in raw_shards:
         r = s.get("result") if isinstance(s, dict) and "result" in s else s
-        if isinstance(r, dict) and r.get("files"):
+        if isinstance(r, dict) and isinstance(r.get("files"), list) and r.get("files"):
             rows.append(r)
-    passed = sum(r.get("passed", 0) for r in rows)
-    failed = sum(r.get("failed", 0) for r in rows)
-    errors = sum(r.get("errors", 0) for r in rows)
-    skipped = sum(r.get("skipped", 0) for r in rows)
-    duration = round(sum(r.get("duration_s", 0) for r in rows), 2)
-    failures = [f for r in rows for f in (r.get("failures") or [])]
-    if not rows:                      # 没跑任何一片：上线阶段等于"没验证"，不能算过
+        else:
+            invalid_shards += 1
+
+    expected_raw = params.get("expected_shards")
+    expected: Optional[int] = None
+    if expected_raw not in (None, ""):
+        if isinstance(expected_raw, bool):
+            invalid_shards += 1
+        else:
+            try:
+                expected = int(expected_raw)
+                if expected < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                invalid_shards += 1
+    missing_shards = max(0, expected - len(rows)) if expected is not None else 0
+    if expected is not None and len(rows) > expected:
+        invalid_shards += len(rows) - expected
+
+    passed = sum(_count_int(r.get("passed")) for r in rows)
+    failed = sum(_count_int(r.get("failed")) for r in rows)
+    errors = sum(_count_int(r.get("errors")) for r in rows) + invalid_shards + missing_shards
+    skipped = sum(_count_int(r.get("skipped")) for r in rows)
+    duration = round(sum(_count_num(r.get("duration_s")) for r in rows), 2)
+    failures = [f for r in rows for f in (r.get("failures") or []) if isinstance(f, dict)]
+
+    all_rows_ok = bool(rows) and all(bool(r.get("ok")) for r in rows)
+    no_verified_tests = failed == 0 and errors == 0 and passed == 0 and (
+        not rows or all_rows_ok)
+    if no_verified_tests and (not rows or expected in (None, len(rows))):
         ok = not policy.get("strict")
         verdict = "empty"
     else:
-        ok = failed == 0 and errors == 0 and all(r.get("ok") for r in rows)
+        ok = failed == 0 and errors == 0 and all_rows_ok
         verdict = "pass" if ok else "fail"
 
     out_dir = Path(params.get("out_dir") or ".")
@@ -237,35 +376,51 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
           "## 分片明细", "", "| 分片 | 文件 | passed | failed | errors | 耗时 | 结论 |",
           "|---|---|---|---|---|---|---|"]
     for r in rows:
-        md.append(f"| {r.get('shard')} | {len(r.get('files') or [])} | {r.get('passed',0)} | "
-                  f"{r.get('failed',0)} | {r.get('errors',0)} | {r.get('duration_s',0)}s | "
+        md.append(f"| {str(r.get('shard') or '').replace('|', '\\|')} | "
+                  f"{len(r.get('files') or [])} | {_count_int(r.get('passed'))} | "
+                  f"{_count_int(r.get('failed'))} | {_count_int(r.get('errors'))} | "
+                  f"{_count_num(r.get('duration_s'))}s | "
                   f"{'ok' if r.get('ok') else 'fail'} |")
+    if invalid_shards or missing_shards:
+        md += ["", f"> 分片不完整：异常 {invalid_shards} 个，缺失 {missing_shards} 个。"]
     if failures:
         md += ["", "## 失败用例", ""]
         for f in failures[:50]:
-            md.append(f"- `{f['test']}`（{f['kind']}）{f['reason']}")
+            test = str(f.get("test") or "").replace("|", "\\|")
+            reason = str(f.get("reason") or "").replace("|", "\\|").replace("\n", " ")
+            md.append(f"- `{test}`（{f.get('kind')}）{reason}")
     md_text = "\n".join(md) + "\n"
 
+    def esc(value: Any) -> str:
+        return _html.escape(str(value if value is not None else ""), quote=True)
+
     html_rows = "".join(
-        f"<tr><td>{r.get('shard')}</td><td>{len(r.get('files') or [])}</td>"
-        f"<td>{r.get('passed',0)}</td><td>{r.get('failed',0)}</td><td>{r.get('errors',0)}</td>"
-        f"<td>{r.get('duration_s',0)}s</td>"
-        f"<td class=\"{'ok' if r.get('ok') else 'bad'}\">{'ok' if r.get('ok') else 'fail'}</td></tr>"
+        f"<tr><td>{esc(r.get('shard'))}</td><td>{len(r.get('files') or [])}</td>"
+        f"<td>{_count_int(r.get('passed'))}</td><td>{_count_int(r.get('failed'))}</td>"
+        f"<td>{_count_int(r.get('errors'))}</td>"
+        f"<td>{_count_num(r.get('duration_s'))}s</td>"
+        f"<td class=\"{'ok' if r.get('ok') else 'bad'}\">"
+        f"{'ok' if r.get('ok') else 'fail'}</td></tr>"
         for r in rows)
+    fail_html = ""
+    if failures:
+        fail_html = ("<h2>失败用例</h2><ul>" + "".join(
+            f"<li><code>{esc(f.get('test'))}</code>（{esc(f.get('kind'))}）"
+            f"{esc(f.get('reason'))}</li>" for f in failures[:50]) + "</ul>")
     html = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
-<title>{title}</title>
+<title>{esc(title)}</title>
 <style>body{{font:14px/1.6 -apple-system,Segoe UI,sans-serif;margin:32px;color:#222}}
 h1{{font-size:20px}} table{{border-collapse:collapse;margin-top:12px}}
 td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c00;font-weight:600}}
 .summary{{margin:8px 0 16px}} code{{background:#f4f4f4;padding:1px 4px;border-radius:3px}}</style>
-<h1>{title}</h1>
+<h1>{esc(title)}</h1>
 <div class="summary">结论：<b class="{'ok' if ok else 'bad'}">{'通过' if ok else '未通过'}</b>　
 用例 {passed} passed / {failed} failed / {errors} errors / {skipped} skipped　
 分片 {len(rows)}，耗时合计 {duration}s</div>
-<div>仓库：<code>{repo}</code></div>
+<div>仓库：<code>{esc(repo)}</code></div>
 <table><thead><tr><th>分片</th><th>文件</th><th>passed</th><th>failed</th><th>errors</th>
 <th>耗时</th><th>结论</th></tr></thead><tbody>{html_rows}</tbody></table>
-{'<h2>失败用例</h2><ul>' + ''.join(f"<li><code>{f['test']}</code>（{f['kind']}）{f['reason']}</li>" for f in failures[:50]) + '</ul>' if failures else ''}
+{fail_html}
 </html>"""
 
     md_path = out_dir / "release_test_report.md"
@@ -276,10 +431,12 @@ td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c
     summary = {"ok": ok, "verdict": verdict, "stage": policy["name"],
                "passed": passed, "failed": failed,
                "errors": errors, "skipped": skipped, "duration_s": duration,
-               "shards": len(rows), "failures": failures,
+               "shards": len(rows), "expected_shards": expected,
+               "invalid_shards": invalid_shards, "missing_shards": missing_shards,
+               "failures": failures,
                "report_md": str(md_path), "report_html": str(html_path)}
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"ok": True, "action": "report", **summary, "summary_json": str(summary_path),
+    return {"action": "report", **summary, "summary_json": str(summary_path),
             "markdown": md_text[:1500]}
 
 
@@ -318,3 +475,71 @@ def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]
     if action == "policy":
         return policy(params, ctx)
     raise ValueError(f"tester/release 不支持的动作：{action}")
+
+
+def _main(argv: Optional[Sequence[str]] = None) -> int:
+    """CI/命令行入口：退出码 0 通过，1 未通过，2 参数/规则/依赖错误。"""
+    import argparse
+
+    ap = argparse.ArgumentParser(
+        prog="python -m multi_agent.integrations.release_test",
+        description="发布前测试闸门：plan -> run_shard -> report")
+    ap.add_argument("--repo", default=".", help="待测仓库根目录")
+    ap.add_argument("--stage", default=DEFAULT_STAGE,
+                    help="触发阶段：pre_push / release / nightly（或项目自定义阶段）")
+    ap.add_argument("--shards", type=int, default=None, help="覆盖阶段默认分片数")
+    ap.add_argument("--out", default=".", help="报告输出目录")
+    ap.add_argument("--json", action="store_true", help="输出完整 JSON 汇总")
+    args = ap.parse_args(list(argv) if argv is not None else None)
+
+    plan_out = plan({"repo_root": args.repo, "stage": args.stage, "shards": args.shards})
+    if not plan_out.get("ok"):
+        err = {"ok": False, "error": plan_out.get("error") or "plan_failed"}
+        if args.json:
+            print(json.dumps(err, ensure_ascii=False, indent=2))
+        else:
+            print(f"release_test: {err['error']}", file=sys.stderr)
+        return 2
+
+    extra_args = ((plan_out.get("rules") or {}).get("extra_args") or [])
+    timeout_s = ((plan_out.get("policy") or {}).get("timeout_s") or 900)
+    shard_results = []
+    for shard in plan_out.get("shards") or []:
+        shard_results.append(run_shard({
+            "repo_root": args.repo,
+            "files": shard.get("files") or [],
+            "shard_id": shard.get("id"),
+            "timeout_s": timeout_s,
+            "extra_args": extra_args,
+        }))
+
+    expected = (plan_out.get("topology") or {}).get("shards", len(plan_out.get("shards") or []))
+    out = report({
+        "repo": args.repo,
+        "repo_root": args.repo,
+        "shards": shard_results,
+        "tests_found": plan_out.get("tests", 0),
+        "expected_shards": expected,
+        "stage": args.stage,
+        "out_dir": args.out,
+        "title": "发布前测试报告",
+    })
+    if out.get("error"):
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"release_test: {out['error']}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"release_test: {out.get('verdict')} ({out.get('passed', 0)} passed / "
+              f"{out.get('failed', 0)} failed / {out.get('errors', 0)} errors)")
+        print(f"md:   {out.get('report_md')}")
+        print(f"html: {out.get('report_html')}")
+        print(f"json: {out.get('summary_json')}")
+    return 0 if out.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

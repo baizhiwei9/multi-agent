@@ -55,13 +55,18 @@ def _prepare_worktree() -> Path:
     work_repo = WORK / "repo"
     shutil.copytree(FIXTURE / "repo", work_repo,
                     ignore=shutil.ignore_patterns(".git", "__pycache__"))
-    # 给工作副本一个基线提交：评审员用 workspace 模式审 dev 的未提交改动
-    for cmd in (["git", "init", "-q"],
-                ["git", "-c", "user.email=demo@local", "-c", "user.name=demo",
-                 "add", "-A"],
-                ["git", "-c", "user.email=demo@local", "-c", "user.name=demo",
-                 "commit", "-qm", "baseline"]):
-        subprocess.run(cmd, cwd=str(work_repo), capture_output=True, text=True)
+    # 评审员按变更集工作：给工作副本建一个基线提交，dev 的修改才是可见 diff。
+    # 没有 git 时保留原样（评审会明确报 not_a_git_repo，不会静默当成"无变更"）。
+    if shutil.which("git"):
+        for args in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "demo@example.invalid"],
+            ["git", "config", "user.name", "game-server-demo"],
+            ["git", "add", "-A"],
+            ["git", "commit", "-q", "-m", "baseline"],
+        ):
+            subprocess.run(args, cwd=str(work_repo), capture_output=True,
+                           text=True, timeout=60, check=False)
     return work_repo
 
 

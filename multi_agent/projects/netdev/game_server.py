@@ -84,19 +84,29 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
         #      默认 0 token；组与组之间无共享状态，所以能像 OCR 那样"一组一个子任务"。
         {"name": "review_plan", "capability": "reviewer", "action": "plan",
          "params": {"repo_root": "${params.repo_root}",
-                    "mode": "${params.review_mode}"},
+                    "mode": "${params.review_mode}",
+                    "base": "${params.review_base}",
+                    "head": "${params.review_head}",
+                    "since": "${params.review_since}",
+                    "include_workspace": "${params.review_include_workspace}"},
          "depends_on": ["pack"], "timeout_s": 120},
 
         {"name": "review", "capability": "reviewer", "action": "review_group",
          "foreach": {"from": "${steps.review_plan.result.groups}", "as": "group", "max": 20},
          "params": {"repo_root": "${params.repo_root}",
-                    "mode": "${params.review_mode}",
+                    "mode": "${group.mode}",
+                    "base": "${group.base}",
+                    "head": "${group.head}",
+                    "since": "${group.since}",
+                    "include_workspace": "${group.include_workspace}",
+                    "snapshot_hash": "${group.snapshot_hash}",
                     "files": "${group.files}",
                     "group_id": "${group.id}"},
          "depends_on": ["review_plan"], "timeout_s": 300},
 
         {"name": "review_merge", "capability": "reviewer", "action": "merge",
          "params": {"groups": "${steps.review.result}",
+                    "plan": "${steps.review_plan.result}",
                     "mode": "${params.review_mode}"},
          "depends_on": ["review"], "timeout_s": 120},
 
@@ -121,13 +131,15 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
          "params": {"repo_root": "${params.repo_root}",
                     "files": "${shard.files}",
                     "shard_id": "${shard.id}",
-                    "timeout_s": 900},
-         "depends_on": ["release_plan"], "timeout_s": 900},
+                    "extra_args": "${steps.release_plan.result.rules.extra_args}",
+                    "timeout_s": "${steps.release_plan.result.policy.timeout_s}"},
+         "depends_on": ["release_plan"], "timeout_s": 1860},
 
         {"name": "release_report", "capability": "tester", "action": "report",
          "params": {"repo": "${params.repo_root}", "repo_root": "${params.repo_root}",
                     "shards": "${steps.release_test.result}",
                     "tests_found": "${steps.release_plan.result.tests}",
+                    "expected_shards": "${steps.release_plan.result.topology.shards}",
                     "stage": "${params.release_stage}",
                     "out_dir": "${params.out_dir}",
                     "title": "发布前测试报告"},
@@ -345,6 +357,10 @@ class GameServerProject(Project):
         # 评审员：审 dev 的未提交改动（worktree 里 review_mode=workspace）；
         # review_session 给路径才落 JSONL 事件流
         "review_mode": "workspace",
+        "review_base": "",
+        "review_head": "HEAD",
+        "review_since": "",
+        "review_include_workspace": False,
         "review_session": None,
         "max_workstreams": MAX_WORKSTREAMS,
         "capacity": {"expected_ccu": 4200, "ccu_limit": 5000,
@@ -380,8 +396,9 @@ class GameServerProject(Project):
         RoleSpec("reviewer", ["plan", "review_group", "merge", "review"],
                  "评审员：plan 列组 → review_group 并行审组（foreach 扇出）→ merge 合并；"
                  "只审本次变更集，默认 0 token"),
-        RoleSpec("tester", ["plan", "run_shard", "report", "policy"],
-                 "测试员：按触发阶段(plan)切片 → 并行跑片 → 汇总出报告；全项目测试，0 token"),
+        RoleSpec("tester", ["run", "plan", "run_shard", "report", "policy"],
+                 "测试员：项目测试(run) + 按触发阶段(plan)切片 → 并行跑片 → 汇总出报告；"
+                 "全项目测试，0 token"),
         RoleSpec("server_risk", ["gate", "capacity", "replay"],
                  "风控官：容量/确定性回放/回滚/灰度/经济闸门（框架实现）"),
         RoleSpec("report", ["build"],
@@ -507,6 +524,7 @@ class GameServerProject(Project):
         from ...integrations.logger import register as register_logger
         from ...integrations.code_review import register as register_review
         from ...integrations.release_test import register as register_release_test
+        from ...integrations.repo_tests import register as register_repo_tests
 
         register_supervisor(runtime, client=client)   # pack / ledger 零 token
         register_logger(runtime)                      # logger/record|status|resolve（0 token）
@@ -515,6 +533,7 @@ class GameServerProject(Project):
         register_spec(runtime)                        # producer/spec_check（前置门）
         register_test_plan(runtime)                   # auditor/test_plan（用例 + 可选模型）
         register_review(runtime)                      # reviewer/review（变更集代码评审）
+        register_repo_tests(runtime)                  # tester/run（仓库测试）
         register_release_test(runtime)                # tester/plan|run_shard|report（发布前测试）
 
 

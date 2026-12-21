@@ -228,20 +228,26 @@ def gate(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[s
     if not rel:
         _check(checks, "release_test", "warn",
                "没有发布前测试回执（上线前应跑一遍全量测试）")
-    elif rel_verdict == "empty" or (rel.get("ok") is False and not rel.get("failed")
-                                   and not rel.get("errors") and not rel.get("failures")):
+    elif rel.get("error"):
+        _check(checks, "release_test", "block" if strict else "warn",
+               f"发布前测试执行失败：{rel.get('error')}")
+    elif rel_verdict == "empty":
         _check(checks, "release_test", "warn",
                "审计仓库里没有可跑的测试，测试闸门未能验证任何东西")
-    elif rel.get("ok") is False or rel_verdict == "fail":
-        _check(checks, "release_test", "block" if strict else "warn",
-               f"发布前测试未通过（{rel.get('failed', 0)} failed / {rel.get('errors', 0)} errors）",
-               failures=[f.get("test") for f in (rel.get("failures") or [])][:10])
-    else:
+    elif rel.get("ok") is True and rel_verdict == "pass":
         _check(checks, "release_test", "ok",
                f"发布前测试通过（{rel.get('passed', 0)} passed / "
                f"{rel.get('skipped', 0)} skipped，{rel.get('shards', 0)} 片，"
                f"阶段 {rel.get('stage', 'release')}）",
                report=rel.get("report_md"))
+    elif rel.get("ok") is False or rel_verdict == "fail":
+        _check(checks, "release_test", "block" if strict else "warn",
+               f"发布前测试未通过（{rel.get('failed', 0)} failed / {rel.get('errors', 0)} errors）",
+               failures=[f.get("test") for f in (rel.get("failures") or [])][:10])
+    else:
+        # 缺少 ok/verdict 或字段不完整：不能把未知回执当成通过
+        _check(checks, "release_test", "block" if strict else "warn",
+               "发布前测试回执不完整，无法确认通过")
 
     # 2) 容量
     capacity = capacity_check(params.get("capacity") or {}, checks)

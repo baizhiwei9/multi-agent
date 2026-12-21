@@ -29,11 +29,6 @@
       ]
     },
     {
-      "path": "server/*.py",
-      "merge_builtin": true,
-      "rule": "Python 接口实现：只报本次新增行，历史遗留不要重复报。"
-    },
-    {
       "path": "config/*.json",
       "merge_builtin": true,
       "rule": "配置表：概率/上限/引用必须自洽（配置语义由审计官核对，这里只查结构与格式）。"

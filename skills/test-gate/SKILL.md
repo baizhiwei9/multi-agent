@@ -19,13 +19,18 @@ tags: test, release, gate, pytest, parallel
 ## 跑法
 
 ```bash
-export MULTI_AGENT_PATH=/path/to/multi-agent
-python -m ReleaseGate.run --repo /path/to/repo --stage release   # 应用（ak-agents-utility）
+# 独立运行：plan 切片 → 逐片跑 pytest → 汇总三份报告
+python -m multi_agent.integrations.release_test \
+  --repo /path/to/repo --stage release --out /path/to/report
+
+# 机器可读
+python -m multi_agent.integrations.release_test \
+  --repo /path/to/repo --stage pre_push --out /path/to/report --json
 ```
 
 ## 判定与产出
 
-- 退码：`0` 通过 / `1` 未通过 / `2` 参数或依赖错——CI 只认这个数。
+- 退出码：`0` 通过 / `1` 未通过 / `2` 参数、规则或依赖错——CI 只认这个数。
 - 报告：`release_test_report.md`（人读）、`.html`（自包含）、`_summary.json`（给 gate 用）。
 - 空仓在 release 阶段不算通过（verdict=empty）；gate 收到 fail 直接 block，empty/缺失只 warn。
 
