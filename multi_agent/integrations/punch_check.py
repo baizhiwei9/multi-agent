@@ -242,25 +242,27 @@ def _load_endpoint(text: str) -> Any:
 
 def _print_probe(out: Dict[str, Any], json_mode: bool) -> None:
     if json_mode:
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        sys.stdout.write(json.dumps(out, ensure_ascii=False, indent=2) + "\n")
         return
-    print(f"[{str(out.get('verdict')).upper()}] {out.get('endpoint')} "
-          f"mapped={out.get('mapped')} nat={out.get('nat_type')} "
-          f"symmetric_hint={out.get('symmetric_hint')}")
-    print(f"  {out.get('reason')}")
+    sys.stdout.write(
+        f"[{str(out.get('verdict')).upper()}] {out.get('endpoint')} "
+        f"mapped={out.get('mapped')} nat={out.get('nat_type')} "
+        f"symmetric_hint={out.get('symmetric_hint')}\n")
+    sys.stdout.write(f"  {out.get('reason')}\n")
     if out.get("ticket"):
-        print(f"  ticket: {out['ticket']}")
+        sys.stdout.write(f"  ticket: {out['ticket']}\n")
 
 
 def _print_assess(out: Dict[str, Any], json_mode: bool) -> None:
     if json_mode:
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        sys.stdout.write(json.dumps(out, ensure_ascii=False, indent=2) + "\n")
         return
-    print(f"[{str(out.get('verdict')).upper()}] can_punch={out.get('can_punch')}")
+    sys.stdout.write(
+        f"[{str(out.get('verdict')).upper()}] can_punch={out.get('can_punch')}\n")
     for reason in out.get("reasons") or []:
-        print(f"  - {reason}")
-    print(f"  建议：{out.get('recommendation')}")
-    print(f"  真实验证：{out.get('live_verification')}")
+        sys.stdout.write(f"  - {reason}\n")
+    sys.stdout.write(f"  建议：{out.get('recommendation')}\n")
+    sys.stdout.write(f"  真实验证：{out.get('live_verification')}\n")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -286,7 +288,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         out = assess({"a": _load_endpoint(args.a), "b": _load_endpoint(args.b)})
     except (OSError, ValueError) as exc:
-        print(f"端点读取失败：{exc}", file=sys.stderr)
+        sys.stderr.write(f"端点读取失败：{exc}\n")
         return 2
     _print_assess(out, args.json)
     if not out.get("ok"):
