@@ -3,8 +3,9 @@
 一句话：**代码负责算和摆证据，模型只负责翻译成人话，存不存由人拍板。**
 三者职责不重叠，本规范把这条边界写成可判定的规则。
 
-代码：`multi_agent/frameworks/harness/`
-（`profile.py` / `probe.py` / `compose.py` / `experience.py` / `evolve.py`）
+代码：演进循环（`probe.py` / `compose.py` / `experience.py` / `evolve.py`）已迁至
+`ak-harness` 仓库的 `ak_harness/evolution/`；本仓 `multi_agent/frameworks/harness/`
+只保留 `profile.py`（`HarnessProfile` / `ProfileError` / `FIELDS`），且不反向依赖 `ak_harness`。
 
 来源：Google Research Harness²（arXiv:2610.14224）的「参照执行 → 双编辑器提案 →
 探针行为 diff → 组合器裁决 → 经验入池」。我们只搬机制，不搬「Agent 在线改代码」——
@@ -91,7 +92,7 @@
 ## 6. 怎么用
 
 ```python
-from multi_agent.frameworks.harness import (
+from ak_harness.evolution import (
     ExperiencePool, HarnessProfile, run_evolve,
 )
 
