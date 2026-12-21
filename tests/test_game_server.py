@@ -43,10 +43,13 @@ def test_profile_registered_and_project_consistent():
     p = GameServerProject()
     assert p.validate() == []
     steps = [s["name"] for s in p.pipeline["steps"]]
-    assert steps == ["intake", "spec_gate", "plan", "dev", "test_plan",
-                     "pack", "audit", "gate", "ledger", "log", "report", "store"]
+    # 评审是三段式：plan 列组 → foreach 扇出（review）→ merge 合并；审计并入 merge 结论
+    assert steps == ["intake", "spec_gate", "plan", "dev", "test_plan", "pack",
+                     "review_plan", "review", "review_merge",
+                     "audit", "gate", "ledger", "log", "report", "store"]
     caps = {r["capability"] for r in p.describe()["roles"]}
-    assert {"producer", "dev", "supervisor", "auditor", "server_risk", "report"} <= caps
+    assert {"producer", "dev", "supervisor", "auditor", "reviewer",
+            "server_risk", "report"} <= caps
 
 
 def test_builtin_roles_are_not_stubbed():
