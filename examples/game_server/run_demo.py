@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -54,6 +55,18 @@ def _prepare_worktree() -> Path:
     work_repo = WORK / "repo"
     shutil.copytree(FIXTURE / "repo", work_repo,
                     ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    # 评审员按变更集工作：给工作副本建一个基线提交，dev 的修改才是可见 diff。
+    # 没有 git 时保留原样（评审会明确报 not_a_git_repo，不会静默当成"无变更"）。
+    if shutil.which("git"):
+        for args in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "demo@example.invalid"],
+            ["git", "config", "user.name", "game-server-demo"],
+            ["git", "add", "-A"],
+            ["git", "commit", "-q", "-m", "baseline"],
+        ):
+            subprocess.run(args, cwd=str(work_repo), capture_output=True,
+                           text=True, timeout=60, check=False)
     return work_repo
 
 
@@ -107,7 +120,8 @@ def run(quiet: bool = False, ticket: Optional[str] = None,
         runtime.append(rt_db)
 
         # 业务 + 框架角色一个进程（dev 并发 3 以吃下扇出）
-        caps = ["producer", "dev", "report", "supervisor", "auditor", "server_risk", "logger"]
+        caps = ["producer", "dev", "report", "supervisor", "auditor", "reviewer",
+                "server_risk", "logger"]
         worker = AgentRuntime(srv.url, "gs-worker", project.manifests(capabilities=caps),
                               token=TOKEN, concurrency=4, poll_wait=1)
         project.register(worker)

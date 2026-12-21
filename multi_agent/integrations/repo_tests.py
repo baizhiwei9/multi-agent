@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -20,11 +21,27 @@ _ERRORS = re.compile(r"(\d+) error")
 def run(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """params：repo_root（必填）、cmd（可选，列表）、timeout_s（默认 300）、tail_bytes（默认 4000）"""
     params = params or {}
-    root = Path(params.get("repo_root") or "")
-    if not root.is_dir():
+    raw_root = params.get("repo_root")
+    root = Path(raw_root) if isinstance(raw_root, str) and raw_root.strip() else None
+    if root is None or not root.is_dir():
         return {"ok": False, "error": "no_repo_root", "passed": 0, "failed": 0}
-    cmd: Sequence[str] = params.get("cmd") or [sys.executable, "-m", "pytest", "-q", "--no-header"]
-    timeout = float(params.get("timeout_s") or 300)
+    raw_cmd = params.get("cmd") or [sys.executable, "-m", "pytest", "-q", "--no-header"]
+    if isinstance(raw_cmd, str):
+        cmd: Sequence[str] = shlex.split(raw_cmd)
+    elif isinstance(raw_cmd, (list, tuple)):
+        cmd = [str(x) for x in raw_cmd]
+    else:
+        return {"ok": False, "error": "bad_cmd", "passed": 0, "failed": 0}
+    if not cmd:
+        return {"ok": False, "error": "empty_cmd", "passed": 0, "failed": 0}
+    try:
+        timeout = float(params.get("timeout_s") or 300)
+    except (TypeError, ValueError):
+        timeout = 300.0
+    try:
+        tail_bytes = max(0, int(params.get("tail_bytes") or 4000))
+    except (TypeError, ValueError):
+        tail_bytes = 4000
     t0 = time.time()
     try:
         proc = subprocess.run(list(cmd), cwd=str(root), capture_output=True, text=True,
@@ -37,7 +54,7 @@ def run(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[st
                 "duration_s": round(time.time() - t0, 2), "cmd": list(cmd)}
 
     out = (proc.stdout or "") + (proc.stderr or "")
-    tail = out[-int(params.get("tail_bytes") or 4000):]
+    tail = out[-tail_bytes:] if tail_bytes else ""
     passed = int(_PASSED.search(out).group(1)) if _PASSED.search(out) else 0
     failed = int(_FAILED.search(out).group(1)) if _FAILED.search(out) else 0
     errors = int(_ERRORS.search(out).group(1)) if _ERRORS.search(out) else 0

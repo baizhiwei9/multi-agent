@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -174,6 +175,40 @@ def parse_diff(text: str) -> List[FileDiff]:
     return [f for f in files if f.path]
 
 
+def _repo_root(params: Dict[str, Any]) -> Optional[Path]:
+    """repo_root 必须是显式给出的目录；空串不能变成当前工作目录。"""
+    raw = (params or {}).get("repo_root") or (params or {}).get("repo")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    root = Path(raw)
+    return root if root.is_dir() else None
+
+
+def _window_fingerprint(files: Sequence[FileDiff], root: Path) -> str:
+    """评审窗口的指纹：diff + 变更文件全文。
+
+    plan 时算一次，review_group 执行时再算一次并比对，防止 workspace/分布式
+    worker 在 plan 与 review 之间看到不同的代码或行号。
+    """
+    h = hashlib.sha256()
+    for fd in sorted(files, key=lambda f: f.path):
+        h.update(fd.path.encode("utf-8", "replace")); h.update(b"\0")
+        h.update(fd.status.encode("utf-8", "replace")); h.update(b"\0")
+        h.update(str(fd.changed_lines).encode("ascii")); h.update(b"\0")
+        for hunk in fd.hunks:
+            h.update(f"{hunk.old_start},{hunk.old_len},{hunk.new_start},"
+                     f"{hunk.new_len}".encode("ascii"))
+            h.update(b"\0")
+            for line in hunk.lines:
+                h.update(line.encode("utf-8", "replace")); h.update(b"\0")
+        try:
+            h.update((root / fd.path).read_bytes())
+        except OSError:
+            pass
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def collect_changes(root: Path, mode: str = "workspace", base: str = "",
                     head: str = "HEAD") -> Tuple[List[FileDiff], str]:
     """三种模式，和 `git diff` 的语义一致；无 git / 非仓库时返回空并给原因。"""
@@ -228,9 +263,9 @@ def resolve_since(spec: str) -> str:
     return s
 
 
-def commits_since(root: Path, spec: str) -> List[Dict[str, Any]]:
+def commits_since(root: Path, spec: str, head: str = "HEAD") -> List[Dict[str, Any]]:
     """按时间窗列提交（新→旧）；没有任何提交就返回空表。"""
-    out = _git(root, "log", f"--since={resolve_since(spec)}",
+    out = _git(root, "log", head, f"--since={resolve_since(spec)}",
                "--format=%H%x09%h%x09%ad%x09%s", "--date=short")
     rows: List[Dict[str, Any]] = []
     for line in out.splitlines():
@@ -249,7 +284,7 @@ def collect_since(root: Path, spec: str, head: str = "HEAD",
     评审要的是"这批提交整体引入了什么"，所以把 N 个提交合成一个 diff，
     而不是逐提交各出一个结论（逐提交会把同一行的反复修改报三遍）。
     """
-    commits = commits_since(root, spec)
+    commits = commits_since(root, spec, head)
     if not commits:
         return [], "no_commits_since", []
     oldest = commits[-1]["sha"]
@@ -316,13 +351,14 @@ def load_rule_layers(repo_root: Optional[Path], explicit: Optional[Dict[str, Any
 def resolve_rule(path: str, layers: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """第一个命中的 pattern 赢；`merge_builtin=True` 时叠加内置规则文本。"""
     builtin = ""
-    for layer in reversed(layers):                      # 先收集内置
+    for layer in layers:                                # 只收集真正的 builtin 层
+        if layer.get("name") != "builtin":
+            continue
         for entry in layer.get("rules", []):
             if _glob_to_regex(entry.get("path", "")).search(path):
                 builtin = entry.get("rule", "")
                 break
-        if builtin:
-            break
+        break
     for layer in layers:
         for entry in layer.get("rules", []):
             if _glob_to_regex(entry.get("path", "")).search(path):
@@ -426,9 +462,16 @@ def group_files(files: Sequence[FileDiff], grouper: Optional[Callable] = None
     seen: List[str] = []
     ok = bool(cand)
     for g in cand or []:
-        if len(g.get("files") or []) > MAX_FILES_PER_GROUP:
+        if not isinstance(g, dict):
             ok = False
-        seen.extend(g.get("files") or [])
+            break
+        gf = g.get("files")
+        if not isinstance(gf, list):
+            ok = False
+            break
+        if len(gf) > MAX_FILES_PER_GROUP:
+            ok = False
+        seen.extend(gf)
     if not ok or len(seen) != len(set(seen)) or set(seen) != want:
         return [{**g, "reason": g["reason"] + "（模型分组不合法，已回退本地规则）"}
                 for g in fallback]
@@ -583,9 +626,10 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     """
     t0 = time.time()
     params = params or {}
-    root = Path(params.get("repo_root") or params.get("repo") or "")
-    if not root.is_dir():
+    root = _repo_root(params)
+    if root is None:
         return {"ok": False, "verdict": "suspect", "action": "review",
+                "error": "no_repo_root",
                 "findings": [{"code": "no_repo_root", "severity": "error",
                               "message": "review 需要 repo_root（被审仓目录）",
                               "path": "", "where": "", "start_line": 0,
@@ -742,18 +786,25 @@ def plan_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                 ) -> Dict[str, Any]:
     """`reviewer/plan`：只做"审谁、怎么分组"，不跑检查（便宜，可单独给 preview）。"""
     params = params or {}
-    root = Path(params.get("repo_root") or "")
-    if not root.is_dir():
+    root = _repo_root(params)
+    if root is None:
         return {"ok": False, "action": "plan", "groups": [], "error": "no_repo_root"}
     files, why, commits, mode = _resolve_window(params, root)
+    if why in ("not_a_git_repo", "missing_base"):
+        return {"ok": False, "action": "plan", "groups": [], "error": why,
+                "mode": mode, "commits": commits, "notes": [why], "stats": {}}
     layers = load_rule_layers(root, params.get("rules"))
     conf = next((l for l in layers if l.get("include") or l.get("exclude")), DEFAULT_CONF)
     kept, excluded = six_gate_filter(files, conf)
     groups = group_files(kept, params.get("grouper"))
+    snapshot_hash = _window_fingerprint(kept, root)
     for g in groups:                       # 组里带上 mode 口径，下游不用再猜
         g["mode"] = mode
         g["base"] = params.get("base") or ""
+        g["head"] = params.get("head") or "HEAD"
         g["since"] = params.get("since") or ""
+        g["include_workspace"] = bool(params.get("include_workspace"))
+        g["snapshot_hash"] = snapshot_hash
     # 拓扑由数据决定，不写死在角色配置里：分片数 = 组数，归并必须单独一步
     topology = {
         "shards": len(groups),
@@ -763,6 +814,7 @@ def plan_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     }
     return {"ok": True, "action": "plan", "mode": mode, "commits": commits,
             "groups": groups, "excluded": excluded, "topology": topology,
+            "snapshot_hash": snapshot_hash,
             "notes": [why] if why else [],
             "stats": {"files": len(files), "reviewed": len(kept), "groups": len(groups)}}
 
@@ -771,16 +823,38 @@ def review_group(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                  ) -> Dict[str, Any]:
     """`reviewer/review_group`：只审给定的一组文件。无共享状态，可并行扇出。"""
     params = params or {}
-    root = Path(params.get("repo_root") or "")
-    want = set(params.get("files") or [])
-    if not root.is_dir() or not want:
+    root = _repo_root(params)
+    raw_files = params.get("files")
+    if isinstance(raw_files, str):
+        want = {raw_files} if raw_files else set()
+    elif isinstance(raw_files, (list, tuple, set)):
+        want = {str(x) for x in raw_files if str(x)}
+    else:
+        want = set()
+    if root is None or not want:
         return {"ok": False, "action": "group", "findings": [],
                 "counts": {"error": 0, "warn": 0, "info": 0},
-                "error": "no_repo_root" if not root.is_dir() else "no_files"}
+                "error": "no_repo_root" if root is None else "no_files"}
     t0 = time.time()
     files, why, commits, mode = _resolve_window(params, root)
-    diffs = {f.path: f for f in files if f.path in want}
+    if why in ("not_a_git_repo", "missing_base"):
+        return {"ok": False, "action": "group", "group_id": params.get("group_id"),
+                "findings": [], "counts": {"error": 0, "warn": 0, "info": 0},
+                "error": why, "files": sorted(want), "notes": [why]}
     layers = load_rule_layers(root, params.get("rules"))
+    conf = next((l for l in layers if l.get("include") or l.get("exclude")), DEFAULT_CONF)
+    kept, _ = six_gate_filter(files, conf)
+    expected_hash = params.get("snapshot_hash") or params.get("window_hash") or ""
+    actual_hash = _window_fingerprint(kept, root)
+    if expected_hash and expected_hash != actual_hash:
+        return {"ok": False, "action": "group", "group_id": params.get("group_id"),
+                "findings": [], "counts": {"error": 0, "warn": 0, "info": 0},
+                "error": "diff_changed", "files": sorted(want),
+                "snapshot_hash": actual_hash,
+                "notes": ["评审窗口在 plan 之后发生变化（文件/行/内容漂移），本次组作废"]}
+    allowed = {f.path for f in kept}
+    diffs = {f.path: f for f in files
+             if f.path in want and f.path in allowed}
     findings: List[Dict[str, Any]] = []
     for fd in diffs.values():
         findings.extend(_check_file(fd, root, collect_checks(fd.path, layers)))
@@ -823,22 +897,44 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     items = params.get("groups") or []
     if isinstance(items, dict):
         items = [items]
+    if not isinstance(items, list):
+        items = [items]
+    plan = params.get("plan")
+    if not isinstance(plan, dict):
+        plan = None
+    plan_failed = bool(plan and plan.get("ok") is False)
+    planned = plan.get("groups") if plan else None
+    expected_ids = [g.get("id") for g in (planned or [])
+                    if isinstance(g, dict) and g.get("id")]
     findings: List[Dict[str, Any]] = []
     dropped: List[Dict[str, Any]] = []
     notes: List[str] = []
     commits: List[Dict[str, Any]] = []
     failed: List[Any] = []
+    seen_ids = set()
     for it in items:
         r = it.get("result") if isinstance(it, dict) and "result" in it else it
         if not isinstance(r, dict):
+            failed.append(None)
             continue
+        gid = r.get("group_id")
+        if gid is not None:
+            seen_ids.add(gid)
         if not r.get("ok"):
-            failed.append(r.get("group_id"))
+            failed.append(gid)
             continue
         findings.extend(r.get("findings") or [])
         dropped.extend(r.get("dropped") or [])
         notes.extend(r.get("notes") or [])
         commits = commits or (r.get("commits") or [])
+    missing = [gid for gid in expected_ids if gid not in seen_ids]
+    incomplete = plan_failed or bool(failed) or bool(missing)
+    if plan_failed:
+        notes.append("评审计划失败，变更集未完整评审")
+    if failed:
+        notes.append(f"评审分片失败：{failed}")
+    if missing:
+        notes.append(f"评审分片缺失：{missing}")
     seen, uniq = set(), []
     for f in findings:
         key = (f.get("code"), f.get("path"), f.get("start_line"))
@@ -846,6 +942,16 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             continue
         seen.add(key)
         uniq.append(f)
+    if incomplete:
+        uniq.append({"code": "review_incomplete", "severity": "warn",
+                     "message": "评审不完整：" + "；".join(
+                         x for x in (
+                             "plan 失败" if plan_failed else "",
+                             f"失败组 {failed}" if failed else "",
+                             f"缺失组 {missing}" if missing else "",
+                         ) if x),
+                     "path": "", "where": "review", "start_line": 0,
+                     "existing_code": "", "soft": False})
     uniq.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
                              f.get("code") or ""))
     counts = {"error": sum(1 for f in uniq if f["severity"] == "error"),
@@ -856,7 +962,9 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             "verdict": verdict, "decision": verdict, "counts": counts,
             "findings": uniq, "dropped": dropped, "commits": commits,
             "groups": len([i for i in items if isinstance(i, dict)]),
-            "failed_groups": failed, "notes": [n for n in dict.fromkeys(notes) if n],
+            "complete": not incomplete, "plan_failed": plan_failed,
+            "failed_groups": failed, "missing_groups": missing,
+            "notes": [n for n in dict.fromkeys(notes) if n],
             "unanchored": sum(1 for f in uniq if not f["start_line"]),
             "stats": {"groups": len(items), "findings": len(uniq),
                       "dropped": len(dropped),
@@ -865,28 +973,45 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
 
 def merge_into_audit(audit: Dict[str, Any], code: Dict[str, Any]) -> Dict[str, Any]:
     """把评审结论并进审计回执：保持 gate/report 不用改就能看到。"""
-    if not isinstance(code, dict) or not code.get("ok"):
+    if not isinstance(code, dict):
         return audit
     out = dict(audit or {})
     findings = list(out.get("findings") or [])
     existing = {(f.get("code"), f.get("where")) for f in findings if isinstance(f, dict)}
     added = 0
     for f in code.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
         key = (f.get("code"), f.get("where"))
         if key in existing:
             continue
         findings.append(f)
+        existing.add(key)
         added += 1
-    if not added:
-        out["review_merged"] = 0
-        return out
     out["findings"] = findings
-    counts = {"error": sum(1 for f in findings if f.get("severity") == "error"),
-              "warn": sum(1 for f in findings if f.get("severity") == "warn"),
-              "info": sum(1 for f in findings if f.get("severity") == "info")}
+    hard = [f for f in findings if isinstance(f, dict) and not f.get("soft")]
+    counts = {"error": sum(1 for f in hard if f.get("severity") == "error"),
+              "warn": sum(1 for f in hard if f.get("severity") == "warn"),
+              "info": sum(1 for f in hard if f.get("severity") == "info"),
+              "soft": len(findings) - len(hard)}
+    sev = "info"
+    for f in hard:
+        s = str(f.get("severity") or "info")
+        if s == "error":
+            sev = "error"
+            break
+        if s == "warn":
+            sev = "warn"
+    by_counts = "fail" if sev == "error" else ("suspect" if sev == "warn" else "pass")
+    rank = {"pass": 0, "suspect": 1, "fail": 2}
+    old_v = str(out.get("verdict") or out.get("decision") or "pass")
+    code_v = str(code.get("verdict") or code.get("decision") or "pass")
+    final = max((old_v, code_v, by_counts), key=lambda v: rank.get(v, 0))
     out["counts"] = counts
-    out["verdict"] = "fail" if counts["error"] else ("suspect" if counts["warn"] else "pass")
-    out["decision"] = out["verdict"]
+    out["severity"] = ("error" if final == "fail" else
+                       "warn" if final == "suspect" and sev == "info" else sev)
+    out["verdict"] = final
+    out["decision"] = final
     out["review_merged"] = added
     return out
 
