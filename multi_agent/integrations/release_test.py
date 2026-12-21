@@ -376,7 +376,8 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
           "## 分片明细", "", "| 分片 | 文件 | passed | failed | errors | 耗时 | 结论 |",
           "|---|---|---|---|---|---|---|"]
     for r in rows:
-        md.append(f"| {str(r.get('shard') or '').replace('|', '\\|')} | "
+        shard = str(r.get('shard') or '').replace('|', '\\|')
+        md.append(f"| {shard} | "
                   f"{len(r.get('files') or [])} | {_count_int(r.get('passed'))} | "
                   f"{_count_int(r.get('failed'))} | {_count_int(r.get('errors'))} | "
                   f"{_count_num(r.get('duration_s'))}s | "
