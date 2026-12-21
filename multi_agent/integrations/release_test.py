@@ -335,7 +335,12 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         if isinstance(r, dict) and isinstance(r.get("files"), list) and r.get("files"):
             sid = r.get("shard")
             if sid not in (None, ""):
-                if sid in seen_shard_ids:
+                try:
+                    duplicate = sid in seen_shard_ids
+                except TypeError:
+                    invalid_shards += 1
+                    continue
+                if duplicate:
                     dup_shards += 1
                     invalid_shards += 1
                     continue

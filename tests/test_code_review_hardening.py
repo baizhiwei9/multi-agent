@@ -136,3 +136,45 @@ def test_timeout_does_not_leak_mcp_config(tmp_path, monkeypatch):
     out = runner.run("general-purpose", "do something", timeout_s=0.2)
     assert out["error"] == "timeout"
     assert "secret" not in " ".join(out["cmd"])
+
+def test_merge_review_rejects_malformed_plan_shapes():
+    for plan in ({}, {"ok": True}, {"ok": True, "groups": "g1"},
+                 {"ok": True, "groups": [{"id": "g1"}, {}]}):
+        out = cr.merge_review({"plan": plan, "groups": []})
+        assert out["complete"] is False and out["verdict"] == "suspect", plan
+        assert any(f["code"] == "review_incomplete" for f in out["findings"])
+
+    empty = cr.merge_review({"plan": {"ok": True, "groups": []}, "groups": []})
+    assert empty["complete"] is True and empty["verdict"] == "pass"
+
+
+def test_merge_review_rejects_unexpected_group_results():
+    out = cr.merge_review({
+        "plan": {"ok": True, "groups": [{"id": "g1"}]},
+        "groups": [{"group_id": "g1", "ok": True, "findings": []},
+                   {"group_id": "g2", "ok": True, "findings": []}],
+    })
+    assert out["complete"] is False and out["verdict"] == "suspect"
+    assert out["unexpected_groups"] == ["g2"]
+
+
+def test_group_files_auto_ids_do_not_collide_with_model_ids():
+    files = [cr.FileDiff(path=f"f{i}.py", additions=10) for i in range(4)]
+    groups = cr.group_files(files, lambda _files: [
+        {"files": ["f0.py", "f1.py"], "reason": "a"},
+        {"files": ["f2.py", "f3.py"], "reason": "b", "id": "g1"},
+    ])
+    ids = [g["id"] for g in groups]
+    assert len(ids) == len(set(ids)) and set(ids) == {"g1", "g2"}
+
+
+def test_release_test_report_unhashable_shard_id_is_invalid(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shard = {"ok": True, "shard": {"bad": 1}, "files": ["test_a.py"], "passed": 1,
+             "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.1,
+             "failures": []}
+    out = rt.report({"repo_root": str(repo), "shards": [shard],
+                     "expected_shards": 1, "out_dir": str(tmp_path / "bad-shard"),
+                     "stage": "release"})
+    assert out["ok"] is False and out["invalid_shards"] == 1
