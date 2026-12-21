@@ -29,6 +29,19 @@ def test_empty_input_makes_no_group():
     assert group_files([]) == []
 
 
+def test_cli_print_downgraded_but_business_print_stays_warn(tmp_path):
+    root = tmp_path
+    (root / "scripts").mkdir()
+    (root / "pkg").mkdir()
+    (root / "scripts" / "tool.py").write_text('print("cli")\n', encoding="utf-8")
+    (root / "pkg" / "logic.py").write_text('print("business")\n', encoding="utf-8")
+
+    cli = _check_file(_fd("scripts/tool.py", ['print("cli")']), root, [])
+    biz = _check_file(_fd("pkg/logic.py", ['print("business")']), root, [])
+    assert [f["severity"] for f in cli if f["code"] == "debug_print"] == ["info"]
+    assert [f["severity"] for f in biz if f["code"] == "debug_print"] == ["warn"]
+
+
 def test_anchor_finds_line_in_diff(tmp_path):
     fd = _fd("server/api.py", ["def ping():", '    return "ok"'])
     found = anchor({"path": "server/api.py", "existing_code": 'return "ok"'}, fd, tmp_path)

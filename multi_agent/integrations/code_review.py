@@ -458,6 +458,17 @@ def collect_checks(path: str, layers: Sequence[Dict[str, Any]]) -> List[Dict[str
     return out
 
 
+# CLI / 脚本入口：print 是正常输出，不是"调试残留"（否则一个命令行仓能刷出上百条 warn）
+CLI_PRINT_PATHS = (
+    re.compile(r"(^|/)(cli|__main__|main)\.py$"),
+    re.compile(r"^(scripts|examples|tools|bin|cmd)/"),
+)
+
+
+def _is_cli_path(path: str) -> bool:
+    return any(r.search(path) for r in CLI_PRINT_PATHS)
+
+
 def _check_file(fd: FileDiff, root: Path, rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """对"新增行"跑确定性检查。行号直接来自 diff，天然可锚定。"""
     findings: List[Dict[str, Any]] = []
@@ -501,6 +512,10 @@ def _check_file(fd: FileDiff, root: Path, rules: List[Dict[str, Any]]) -> List[D
                                  "message": chk.get("desc") or chk.get("message") or chk["id"],
                                  "path": fd.path, "start_line": ln,
                                  "existing_code": text.strip()})
+    for f in findings:                      # CLI 入口的 print 降级，避免噪声淹没真问题
+        if f["code"] == "debug_print" and _is_cli_path(f["path"]):
+            f["severity"] = "info"
+            f["message"] = "CLI/脚本入口的 print（按规则降为 info）"
     return findings
 
 
