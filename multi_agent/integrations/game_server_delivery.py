@@ -156,6 +156,7 @@ class GameServerReporter:
         dev = ctx.get("dev") or []
         audit = ctx.get("audit") or {}
         gate = ctx.get("gate") or {}
+        release_test = ctx.get("release_test") if isinstance(ctx.get("release_test"), dict) else {}
         manifest = ctx.get("manifest") or {}
         as_of = ctx.get("as_of") or datetime.now().strftime("%Y-%m-%d %H:%M")
         gate_verdict = gate.get("gate") or gate.get("verdict") or "unknown"
@@ -337,6 +338,23 @@ class GameServerReporter:
                                  f"`artifacts/test_plan.md` | | |")
             lines.append("")
 
+        # ---- 发布前测试
+        if release_test:
+            lines += ["## 发布前测试", ""]
+            lines.append(
+                f"- 阶段：`{release_test.get('stage') or 'release'}`；"
+                f"结论：**{release_test.get('verdict') or 'unknown'}**；"
+                f"{release_test.get('passed', 0)} passed / "
+                f"{release_test.get('failed', 0)} failed / "
+                f"{release_test.get('errors', 0)} errors / "
+                f"{release_test.get('skipped', 0)} skipped，"
+                f"{release_test.get('shards', 0)} 片")
+            if release_test.get("error"):
+                lines.append(f"- 错误：{_short(release_test.get('error'), 180)}")
+            if release_test.get("report_md"):
+                lines.append(f"- 测试报告：`{os.path.basename(str(release_test.get('report_md')))}`")
+            lines.append("")
+
         # ---- 上线清单
         lines += ["## 上线清单", ""]
         checklist = gate.get("checklist") or _checklist(gate, audit)
@@ -434,6 +452,7 @@ def build_delivery(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         "spec": params.get("spec"),
         "test_plan": params.get("test_plan"),
         "gate": params.get("gate"),
+        "release_test": params.get("release_test"),
         "dev": params.get("dev"),
         "pack": params.get("pack"),
         "ledger": params.get("ledger"),
@@ -474,6 +493,16 @@ def build_delivery(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                             "bytes": os.path.getsize(path),
                             "sha256": sha256_file(path)})
 
+    # 发布前测试报告也随包交付；没有测试时 report 仍会写 empty 三件套。
+    for name, kind in (("release_test_report.md", "report"),
+                       ("release_test_report.html", "report"),
+                       ("release_test_summary.json", "evidence")):
+        path = os.path.join(out_dir, name)
+        if os.path.isfile(path):
+            entries.append({"path": name, "kind": kind,
+                            "bytes": os.path.getsize(path),
+                            "sha256": sha256_file(path)})
+
     context = {
         "title": params.get("title"),
         "as_of": params.get("as_of"),
@@ -483,6 +512,7 @@ def build_delivery(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         "dev": params.get("dev") or [],
         "audit": params.get("audit") or {},
         "gate": params.get("gate") or {},
+        "release_test": params.get("release_test") if isinstance(params.get("release_test"), dict) else {},
         "pack": params.get("pack") or {},
         "ledger": params.get("ledger") or {},
         "log": params.get("log") or {},
