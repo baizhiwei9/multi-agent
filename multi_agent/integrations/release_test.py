@@ -10,12 +10,15 @@
     run     每片一次 pytest，返回通过/失败/耗时
     report  合并各片 → 写报告 + 返回结构化汇总
 
+项目规则（谁的口径谁写）
+    <repo>/release.gate.json —— 测试文件匹配、额外 pytest 参数、阶段覆盖（片数/超时/严格度）；
+    没有就全走框架默认。游戏服、金融、web 各写各的，互不借用；框架只提供引擎与默认阶段。
+
 只做确定性的事：不改测试、不联网、不调模型。
 """
 from __future__ import annotations
 
 import json
-import math
 import re
 import subprocess
 import sys
@@ -44,13 +47,60 @@ STAGES: Dict[str, Dict[str, Any]] = {
 }
 DEFAULT_STAGE = "release"
 
+#: 每个子项目自己的发布规则（放仓库里、随代码走）：`<repo>/release.gate.json`。
+#: 框架只给通用默认；测试口径/片数/阶段/额外参数由项目自己声明，互不借用。
+RULES_FILE = "release.gate.json"
 
-def resolve_stage(name: Optional[str]) -> Dict[str, Any]:
-    """把阶段名解析成策略；未知阶段返回 unknown=True，由调用方决定怎么处理。"""
+
+def load_rules(root: Optional[Path]) -> Dict[str, Any]:
+    """读项目自己的发布规则；没有就是通用默认（source=None）。
+
+    规则文件形状（都可省）：
+        {"patterns": ["test_*.py"], "extra_args": ["-x"],
+         "stages": {"release": {"shards": 6, "timeout_s": 1200,
+                                "strict": true, "note": "游戏服：含回放/容量"}}}
+    规则文件写坏了直接报错（`error`），不静默退回默认——闸门不能靠猜。
+    """
+    base: Dict[str, Any] = {"source": None, "patterns": None, "extra_args": [],
+                            "stages": {}, "error": None}
+    if root is None:
+        return base
+    path = Path(root) / RULES_FILE
+    if not path.is_file():
+        return base
+    base["source"] = str(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        base["error"] = f"invalid {RULES_FILE}: {exc}"
+        return base
+    if not isinstance(data, dict):
+        base["error"] = f"{RULES_FILE} 必须是对象"
+        return base
+    pats = data.get("patterns")
+    if isinstance(pats, list) and all(isinstance(x, str) for x in pats):
+        base["patterns"] = pats
+    extra = data.get("extra_args")
+    if isinstance(extra, list) and all(isinstance(x, str) for x in extra):
+        base["extra_args"] = extra
+    stages = data.get("stages")
+    if isinstance(stages, dict):
+        for name, ov in stages.items():
+            if isinstance(ov, dict):
+                base["stages"][str(name).lower()] = ov
+    base["raw"] = data
+    return base
+
+
+def resolve_stage(name: Optional[str], rules: Optional[Dict[str, Any]] = None
+                  ) -> Dict[str, Any]:
+    """把阶段名解析成策略：项目规则覆盖/扩展框架默认；未知阶段返回 unknown=True。"""
     key = str(name or DEFAULT_STAGE).strip().lower()
-    policy = STAGES.get(key)
-    if policy is None:
+    policy = dict(STAGES.get(key) or {})
+    override = ((rules or {}).get("stages") or {}).get(key) or {}
+    if not policy and not override:
         return {"name": key, "unknown": True}
+    policy.update(override)
     return {"name": key, **policy}
 
 
@@ -84,25 +134,36 @@ def _parse(output: str) -> Dict[str, Any]:
 
 def plan(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """params：repo_root、stage（触发阶段）、shards（目标片数，默认取阶段策略）、patterns"""
-    policy = resolve_stage(params.get("stage"))
+    root = Path(params.get("repo_root") or "")
+    rules = load_rules(root if root.is_dir() else None)
+    if rules.get("error"):
+        return {"ok": False, "action": "plan", "shards": [], "error": rules["error"]}
+    policy = resolve_stage(params.get("stage"), rules)
     if policy.get("unknown"):
         return {"ok": False, "action": "plan", "shards": [],
                 "error": f"unknown_stage:{policy['name']}"}
-    root = Path(params.get("repo_root") or "")
     if not root.is_dir():
         return {"ok": False, "action": "plan", "shards": [], "error": "no_repo_root",
                 "stage": policy["name"], "policy": policy}
-    tests = find_tests(root, params.get("patterns") or ("test_*.py", "*_test.py"))
+    tests = find_tests(root, params.get("patterns") or rules.get("patterns")
+                       or ("test_*.py", "*_test.py"))
     if not tests:
         return {"ok": True, "action": "plan", "shards": [], "tests": 0,
                 "stage": policy["name"], "policy": policy,
                 "notes": ["没有找到测试文件"]}
     n = max(1, min(int(params.get("shards") or policy.get("shards") or 4), len(tests)))
-    size = math.ceil(len(tests) / n)
-    shards = [{"id": f"s{i+1}", "files": tests[i * size:(i + 1) * size]}
-              for i in range(n) if tests[i * size:(i + 1) * size]]
+    # 均分到 n 片（不能只按 ceil 切：8 个文件切 6 片会只剩 4 片）
+    base, rem = divmod(len(tests), n)
+    shards, start = [], 0
+    for i in range(n):
+        cnt = base + (1 if i < rem else 0)
+        if cnt:
+            shards.append({"id": f"s{i+1}", "files": tests[start:start + cnt]})
+        start += cnt
     return {"ok": True, "action": "plan", "tests": len(tests), "shards": shards,
             "stage": policy["name"], "policy": policy,
+            "rules": {"source": rules.get("source"),
+                      "extra_args": rules.get("extra_args") or []},
             "topology": {"shards": len(shards), "merge": "separate_step",
                          "max_parallel": len(shards)},
             "notes": []}
@@ -136,7 +197,11 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
 def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
            ) -> Dict[str, Any]:
     """params：repo、shards（各片回执列表）、out_dir、title、stage、tests_found"""
-    policy = resolve_stage(params.get("stage"))
+    root = Path(params.get("repo_root") or params.get("repo") or "")
+    rules = load_rules(root if root.is_dir() else None)
+    if rules.get("error"):
+        return {"ok": False, "action": "report", "error": rules["error"]}
+    policy = resolve_stage(params.get("stage"), rules)
     if policy.get("unknown"):
         return {"ok": False, "action": "report", "error": f"unknown_stage:{policy['name']}"}
     shards = params.get("shards") or []
@@ -220,9 +285,16 @@ td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c
 
 def policy(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """params：stage（可选）→ 返回触发阶段表与当前阶段的预算/判定口径。"""
-    cur = resolve_stage(params.get("stage"))
+    root = Path(params.get("repo_root") or "")
+    rules = load_rules(root if root.is_dir() else None)
+    if rules.get("error"):
+        return {"ok": False, "action": "policy", "error": rules["error"]}
+    merged = {name: resolve_stage(name, rules) for name in
+              set(STAGES) | set(rules.get("stages") or {})}
+    cur = resolve_stage(params.get("stage"), rules)
     return {"ok": True, "action": "policy", "stage": cur.get("name"),
-            "current": cur, "stages": STAGES, "default": DEFAULT_STAGE,
+            "current": cur, "stages": merged, "default": DEFAULT_STAGE,
+            "rules_source": rules.get("source"),
             "unknown": bool(cur.get("unknown"))}
 
 

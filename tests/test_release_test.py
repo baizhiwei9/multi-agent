@@ -57,3 +57,39 @@ def test_plan_run_report_end_to_end(tmp_path):
     assert out["passed"] == 2 and out["failed"] == 0
     assert out["stage"] == "release"
     assert (tmp_path / "report" / "release_test_report.md").exists()
+
+def _rules(repo, data):
+    (repo / rt.RULES_FILE).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return repo
+
+
+def test_project_rules_override_stage_and_extend(tmp_path):
+    """每个子项目自己的发布规则：片数、阶段、额外参数各不相同。"""
+    repo = _repo(tmp_path, n=8)
+    _rules(repo, {"patterns": ["test_*.py"], "extra_args": ["-x"],
+                  "stages": {"release": {"shards": 6, "timeout_s": 1200,
+                                         "note": "游戏服：回放/容量口径"},
+                             "hotfix": {"shards": 1, "timeout_s": 120, "strict": True}}})
+    plan = rt.plan({"repo_root": str(repo), "stage": "release"})
+    assert len(plan["shards"]) == 6
+    assert plan["policy"]["timeout_s"] == 1200
+    assert plan["rules"]["extra_args"] == ["-x"]
+    assert plan["rules"]["source"].endswith(rt.RULES_FILE)
+
+    # 项目自定义阶段也能用；默认阶段名没被项目破坏
+    hot = rt.plan({"repo_root": str(repo), "stage": "hotfix"})
+    assert hot["stage"] == "hotfix" and len(hot["shards"]) == 1
+    assert rt.plan({"repo_root": str(repo)})["stage"] == "release"
+
+    pol = rt.policy({"repo_root": str(repo), "stage": "release"})
+    assert pol["rules_source"].endswith(rt.RULES_FILE)
+    assert pol["stages"]["hotfix"]["shards"] == 1
+
+
+def test_project_rules_broken_fails_loud(tmp_path):
+    repo = _repo(tmp_path, n=2)
+    (repo / rt.RULES_FILE).write_text("{not json", encoding="utf-8")
+    plan = rt.plan({"repo_root": str(repo)})
+    assert plan["ok"] is False and rt.RULES_FILE in plan["error"]
+    # 写坏规则不允许静默退回默认
+    assert rt.policy({"repo_root": str(repo)})["ok"] is False
