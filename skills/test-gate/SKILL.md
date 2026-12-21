@@ -19,14 +19,24 @@ tags: test, release, gate, pytest, parallel
 ## 跑法
 
 ```bash
-# 独立运行：plan 切片 → 逐片跑 pytest → 汇总三份报告
+# 独立运行：plan 切片 → 线程池并发跑片 → 汇总三份报告
 python -m multi_agent.integrations.release_test \
   --repo /path/to/repo --stage release --out /path/to/report
+
+# 控制并发度（默认 4；--concurrency 1 为串行）
+python -m multi_agent.integrations.release_test \
+  --repo /path/to/repo --stage release --concurrency 4 --out /path/to/report
 
 # 机器可读
 python -m multi_agent.integrations.release_test \
   --repo /path/to/repo --stage pre_push --out /path/to/report --json
 ```
+
+## 并发跑片
+
+- CLI 用线程池并发执行各分片（每片本身是独立 pytest 子进程），`--concurrency` 默认 4。
+- `pool.map` 保序，报告分片顺序与 plan 的 `s1..sN` 一致；`--concurrency 1` 可回退串行。
+- Hub 流水线里的 `release_test` 仍通过 `foreach` 逐片派单并发执行。
 
 ## 判定与产出
 

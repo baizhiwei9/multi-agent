@@ -3,7 +3,7 @@
 和"每次提交都测"的分工
 ----------------------
     提交时   ：只跑评审（reviewer/review，0 token、秒级），不跑全量测试
-    发布前   ：tester/release_test —— 全项目测试 + 分片并行 + 汇总报告（md/html）
+    发布前   ：tester/release_test —— 全项目测试 + 分片并行（CLI 线程池并发跑片）+ 汇总报告（md/html）
 
 三段式（与 reviewer 同构，拓扑由数据决定）
     plan    扫出测试文件 → 切片（每片若干文件）
@@ -36,6 +36,7 @@ _FAIL_LINE = re.compile(r"^(FAILED|ERROR)\s+(\S+)(?:\s+-\s+(.*))?$")
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", "dist", "build", ".tox"}
 MAX_SHARDS = 8
+DEFAULT_CONCURRENCY = 4
 
 #: 触发阶段：同一套能力，不同时机用不同预算与判定口径。
 #: 阶段只决定"片数/超时/是否允许空仓"，能力本身不变——所以应用和 DAG 都复用这张表。
@@ -285,6 +286,36 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             "duration_s": round(stats["duration_s"] or (time.time() - t0), 2)}
 
 
+def run_shards(params: Dict[str, Any], concurrency: int = DEFAULT_CONCURRENCY,
+               ctx: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """按 plan 结果并发跑各片（线程池；每片本身是独立 pytest 子进程）。
+
+    pool.map 保序，返回结果顺序与 plan 的 s1..sN 一致；concurrency<=1 时串行。
+    """
+    shards = params.get("shards") or []
+    if not isinstance(shards, list) or not shards:
+        return []
+    repo_root = params.get("repo_root") or ""
+    extra_args = params.get("extra_args") or []
+    timeout_s = params.get("timeout_s") or 900
+    jobs = [{
+        "repo_root": repo_root,
+        "files": (shard.get("files") or []) if isinstance(shard, dict) else [],
+        "shard_id": shard.get("id") if isinstance(shard, dict) else None,
+        "timeout_s": timeout_s,
+        "extra_args": extra_args,
+    } for shard in shards]
+    try:
+        workers = max(1, min(int(concurrency or DEFAULT_CONCURRENCY), len(jobs)))
+    except (TypeError, ValueError):
+        workers = min(DEFAULT_CONCURRENCY, len(jobs))
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(lambda job: run_shard(job, ctx), jobs))
+    return [run_shard(job, ctx) for job in jobs]
+
+
 def _count_int(value: Any) -> int:
     if isinstance(value, bool):
         return 0
@@ -489,6 +520,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--stage", default=DEFAULT_STAGE,
                     help="触发阶段：pre_push / release / nightly（或项目自定义阶段）")
     ap.add_argument("--shards", type=int, default=None, help="覆盖阶段默认分片数")
+    ap.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
+                    help=f"并行跑片线程数（默认 {DEFAULT_CONCURRENCY}，1=串行）")
     ap.add_argument("--out", default=".", help="报告输出目录")
     ap.add_argument("--json", action="store_true", help="输出完整 JSON 汇总")
     args = ap.parse_args(list(argv) if argv is not None else None)
@@ -504,15 +537,12 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
 
     extra_args = ((plan_out.get("rules") or {}).get("extra_args") or [])
     timeout_s = ((plan_out.get("policy") or {}).get("timeout_s") or 900)
-    shard_results = []
-    for shard in plan_out.get("shards") or []:
-        shard_results.append(run_shard({
-            "repo_root": args.repo,
-            "files": shard.get("files") or [],
-            "shard_id": shard.get("id"),
-            "timeout_s": timeout_s,
-            "extra_args": extra_args,
-        }))
+    shard_results = run_shards({
+        "repo_root": args.repo,
+        "shards": plan_out.get("shards") or [],
+        "timeout_s": timeout_s,
+        "extra_args": extra_args,
+    }, concurrency=args.concurrency)
 
     expected = (plan_out.get("topology") or {}).get("shards", len(plan_out.get("shards") or []))
     out = report({

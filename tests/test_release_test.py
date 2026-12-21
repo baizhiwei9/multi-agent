@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 from multi_agent.integrations import release_test as rt
@@ -199,3 +201,64 @@ def test_cli_exit_codes_and_reports(tmp_path, capsys):
     (broken / rt.RULES_FILE).write_text("{bad", encoding="utf-8")
     assert rt._main(["--repo", str(broken), "--stage", "release"]) == 2
     capsys.readouterr()
+
+
+def _fake_shard(params, ctx=None):
+    return {
+        "ok": True, "shard": params.get("shard_id"), "files": params.get("files") or [],
+        "passed": 1, "failed": 0, "errors": 0, "skipped": 0,
+        "duration_s": 0.01, "failures": [],
+    }
+
+
+def test_cli_runs_shards_in_thread_pool_and_preserves_order(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path / "repo", n=4)
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def fake(params, ctx=None):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.12)
+        with lock:
+            state["active"] -= 1
+        return _fake_shard(params, ctx)
+
+    monkeypatch.setattr(rt, "run_shard", fake)
+    rc = rt._main(["--repo", str(repo), "--stage", "release", "--concurrency", "4",
+                   "--out", str(tmp_path / "out"), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["verdict"] == "pass" and payload["passed"] == 4
+    assert state["peak"] >= 2, "默认应多线程并发跑片"
+
+    # run_shards 直接验证 map 保序：输入顺序即返回顺序
+    out = rt.run_shards({
+        "repo_root": str(repo),
+        "shards": [{"id": f"s{i}", "files": [f"test_{i}.py"]} for i in (1, 2, 3, 4)],
+        "timeout_s": 10,
+        "extra_args": [],
+    }, concurrency=4)
+    assert [r["shard"] for r in out] == ["s1", "s2", "s3", "s4"]
+
+
+def test_cli_concurrency_one_stays_serial(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path / "repo", n=3)
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def fake(params, ctx=None):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return _fake_shard(params, ctx)
+
+    monkeypatch.setattr(rt, "run_shard", fake)
+    rc = rt._main(["--repo", str(repo), "--stage", "release", "--concurrency", "1",
+                   "--out", str(tmp_path / "out"), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["passed"] == 3
+    assert state["peak"] == 1
