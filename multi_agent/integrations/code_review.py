@@ -496,6 +496,7 @@ def group_files(files: Sequence[FileDiff], grouper: Optional[Callable] = None
     want = {f.path for f in files}
     seen: List[str] = []
     ok = bool(cand)
+    cand_ids: List[str] = []
     for g in cand or []:
         if not isinstance(g, dict):
             ok = False
@@ -507,14 +508,34 @@ def group_files(files: Sequence[FileDiff], grouper: Optional[Callable] = None
         if len(gf) > MAX_FILES_PER_GROUP:
             ok = False
         seen.extend(gf)
-    cand_ids = [g.get("id") for g in (cand or []) if isinstance(g, dict) and g.get("id")]
+        raw_id = g.get("id")
+        if raw_id in (None, ""):
+            continue
+        if (isinstance(raw_id, bool)
+                or not isinstance(raw_id, (str, int))
+                or not str(raw_id).strip()):
+            ok = False
+            continue
+        cand_ids.append(str(raw_id).strip())
     if len(cand_ids) != len(set(cand_ids)):
         ok = False
     if not ok or len(seen) != len(set(seen)) or set(seen) != want:
         return [{**g, "reason": g["reason"] + "（模型分组不合法，已回退本地规则）"}
                 for g in fallback]
-    return [{**g, "id": g.get("id") or f"g{i}", "origin": g.get("origin") or "model"}
-            for i, g in enumerate(cand or [], 1)]
+    used = set(cand_ids)
+    out: List[Dict[str, Any]] = []
+    next_num = 1
+    for g in cand or []:
+        raw_id = g.get("id")
+        gid = ("" if raw_id in (None, "") else str(raw_id).strip())
+        if not gid:
+            while f"g{next_num}" in used:
+                next_num += 1
+            gid = f"g{next_num}"
+            next_num += 1
+        used.add(gid)
+        out.append({**g, "id": gid, "origin": g.get("origin") or "model"})
+    return out
 
 
 # ═══════════════════════════════════════════ 检查
@@ -952,25 +973,42 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     if plan_missing:
         plan = None
     plan_failed = bool(plan and plan.get("ok") is False)
-    planned = plan.get("groups") if plan else None
-    expected_ids = [g.get("id") for g in (planned or [])
-                    if isinstance(g, dict) and g.get("id")]
+    planned = plan.get("groups") if isinstance(plan, dict) else None
+    plan_shape_bad = False
+    if isinstance(plan, dict) and not plan_failed:
+        if plan.get("ok") is not True or not isinstance(planned, list):
+            plan_shape_bad = True
+    raw_groups = planned if isinstance(planned, list) else []
+    expected_ids: List[str] = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            plan_shape_bad = True
+            continue
+        gid = g.get("id")
+        if (isinstance(gid, bool) or not isinstance(gid, (str, int))
+                or not str(gid).strip()):
+            plan_shape_bad = True
+            continue
+        expected_ids.append(str(gid).strip())
     dup_plan_ids = sorted({gid for gid in expected_ids
                            if expected_ids.count(gid) > 1})
-    plan_invalid = plan_missing or bool(dup_plan_ids)
+    plan_invalid = (plan_missing or plan_shape_bad
+                    or bool(dup_plan_ids) or len(expected_ids) != len(raw_groups))
     findings: List[Dict[str, Any]] = []
     dropped: List[Dict[str, Any]] = []
     notes: List[str] = []
     commits: List[Dict[str, Any]] = []
     failed: List[Any] = []
-    seen_ids = set()
-    dup_result_ids: List[Any] = []
+    seen_ids: set[str] = set()
+    dup_result_ids: List[str] = []
     for it in items:
         r = it.get("result") if isinstance(it, dict) and "result" in it else it
         if not isinstance(r, dict):
             failed.append(None)
             continue
-        gid = r.get("group_id")
+        gid_raw = r.get("group_id")
+        gid = (None if gid_raw in (None, "")
+               else (str(gid_raw).strip() or None))
         if gid is not None:
             if gid in seen_ids and gid not in dup_result_ids:
                 dup_result_ids.append(gid)
@@ -983,10 +1021,15 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         notes.extend(r.get("notes") or [])
         commits = commits or (r.get("commits") or [])
     missing = [gid for gid in dict.fromkeys(expected_ids) if gid not in seen_ids]
+    unexpected_ids = (sorted(seen_ids - set(expected_ids))
+                      if not plan_invalid and not plan_failed else [])
     incomplete = (plan_invalid or plan_failed or bool(failed)
-                  or bool(missing) or bool(dup_result_ids))
+                  or bool(missing) or bool(dup_result_ids)
+                  or bool(unexpected_ids))
     if plan_missing:
         notes.append("缺少评审计划（plan），无法确认分片是否完整")
+    elif plan_shape_bad:
+        notes.append("评审计划格式非法（需 ok=true 且 groups 为含唯一 id 的数组）")
     if dup_plan_ids:
         notes.append(f"评审计划含重复 group id：{dup_plan_ids}")
     if plan_failed:
@@ -997,6 +1040,8 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         notes.append(f"评审分片缺失：{missing}")
     if dup_result_ids:
         notes.append(f"评审分片重复：{dup_result_ids}")
+    if unexpected_ids:
+        notes.append(f"评审分片不在计划中：{unexpected_ids}")
     seen, uniq = set(), []
     for f in findings:
         key = (f.get("code"), f.get("path"), f.get("start_line"))
@@ -1009,11 +1054,13 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                      "message": "评审不完整：" + "；".join(
                          x for x in (
                              "缺少 plan" if plan_missing else "",
+                             "plan 格式非法" if plan_shape_bad else "",
                              f"计划重复组 {dup_plan_ids}" if dup_plan_ids else "",
                              "plan 失败" if plan_failed else "",
                              f"失败组 {failed}" if failed else "",
                              f"缺失组 {missing}" if missing else "",
                              f"重复分片 {dup_result_ids}" if dup_result_ids else "",
+                             f"计划外分片 {unexpected_ids}" if unexpected_ids else "",
                          ) if x),
                      "path": "", "where": "review", "start_line": 0,
                      "existing_code": "", "soft": False})
@@ -1029,6 +1076,7 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             "groups": len([i for i in items if isinstance(i, dict)]),
             "complete": not incomplete, "plan_failed": plan_failed,
             "failed_groups": failed, "missing_groups": missing,
+            "unexpected_groups": unexpected_ids,
             "notes": [n for n in dict.fromkeys(notes) if n],
             "unanchored": sum(1 for f in uniq if not f["start_line"]),
             "stats": {"groups": len(items), "findings": len(uniq),
