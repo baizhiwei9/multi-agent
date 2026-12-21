@@ -58,10 +58,18 @@ def test_anchor_finds_line_in_diff(tmp_path):
 
 
 def test_clean_repo_reports_no_change(tmp_path):
-    (tmp_path / ".git").mkdir()          # 不是真仓库：collect 应降级成"无变更"，不抛异常
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     out = review({"repo_root": str(tmp_path)})
     assert out["ok"] is True and out["stats"]["files"] == 0
     assert any("没有变更" in n for n in out["notes"])
+
+
+def test_fake_git_dir_is_not_a_repo(tmp_path):
+    (tmp_path / ".git").mkdir()
+    out = review({"repo_root": str(tmp_path)})
+    assert out["ok"] is False and out["verdict"] == "fail"
+    assert out["error"] == "not_a_git_repo"
 
 
 def test_missing_repo_root_is_not_cwd(tmp_path):

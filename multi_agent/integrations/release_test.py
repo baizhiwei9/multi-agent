@@ -197,7 +197,8 @@ def plan(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[s
     raw_patterns = params.get("patterns")
     if raw_patterns is not None and not _str_list(raw_patterns):
         return {"ok": False, "action": "plan", "shards": [], "error": "bad_patterns"}
-    patterns = raw_patterns or rules.get("patterns") or ("test_*.py", "*_test.py")
+    patterns = (raw_patterns if raw_patterns is not None
+                else rules.get("patterns") or ("test_*.py", "*_test.py"))
     tests = find_tests(root, patterns)
     if not tests:
         return {"ok": True, "action": "plan", "shards": [], "tests": 0,
@@ -250,6 +251,9 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         rel = Path(item)
         if rel.is_absolute():
             return {"ok": False, "error": "path_outside_repo", "files": list(files)}
+        if any(part.startswith("-") for part in rel.parts):
+            # pytest 会把以 - 开头的参数当选项（如 -k/-p/--override-ini）
+            return {"ok": False, "error": "bad_files", "files": list(files)}
         target = (root_res / rel).resolve()
         if target != root_res and root_res not in target.parents:
             return {"ok": False, "error": "path_outside_repo", "files": list(files)}
@@ -281,7 +285,9 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                 "error": f"exec_failed: {exc}", "duration_s": round(time.time() - t0, 2),
                 "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
     stats = _parse(out)
-    return {"ok": code == 0, "shard": params.get("shard_id"), "files": clean_files,
+    # pytest 退出码 5 = 没收集到用例：记为成功但空结果，由 report 按阶段判 empty
+    return {"ok": code in (0, 5), "shard": params.get("shard_id"), "files": clean_files,
+            "no_tests": code == 5,
             "code": code, "cmd": cmd, "tail": out[-3000:], **stats,
             "duration_s": round(stats["duration_s"] or (time.time() - t0), 2)}
 
@@ -353,9 +359,23 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         invalid_shards += 1
         raw_shards = []
     rows = []
+    seen_shard_ids = set()
+    dup_shards = 0
     for s in raw_shards:
         r = s.get("result") if isinstance(s, dict) and "result" in s else s
         if isinstance(r, dict) and isinstance(r.get("files"), list) and r.get("files"):
+            sid = r.get("shard")
+            if sid not in (None, ""):
+                try:
+                    duplicate = sid in seen_shard_ids
+                except TypeError:
+                    invalid_shards += 1
+                    continue
+                if duplicate:
+                    dup_shards += 1
+                    invalid_shards += 1
+                    continue
+                seen_shard_ids.add(sid)
             rows.append(r)
         else:
             invalid_shards += 1
