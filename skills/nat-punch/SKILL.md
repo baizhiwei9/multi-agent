@@ -26,8 +26,9 @@ tags: nat, punch, stun, udp, p2p, punch-check, relay
      --id my-agent --port 8792 --json > my-probe.json
    ```
 
-   probe 会一次询问多个 STUN 服务器：映射稳定 → `cone`；映射随目的地变化 →
-   `symmetric`；只成功一个 → `unknown`；一个都没成功 → `ok=false`。
+   probe 会一次询问多个 STUN 服务器：公网**端口**随目的地变化 → `symmetric`；
+   端口一致、仅出口 IP 不同（多出口 / NAT 地址池）→ `cone`，并同时给出
+   `multi_egress=true`；只成功一个 → `unknown`；一个都没成功 → `ok=false`。
 
 2. **合并两端画像做判定**：
 
@@ -43,7 +44,7 @@ tags: nat, punch, stun, udp, p2p, punch-check, relay
 
    | verdict | can_punch | 含义 |
    |---|---|---|
-   | `pass` | `true` | 两端映射都可预测（多次 STUN 相同，cone/开放 NAT） |
+   | `pass` | `true` | 两端端口映射都可预测（多次 STUN 端口一致，cone/开放 NAT；含多出口 IP） |
    | `suspect` | `null` | 单侧疑似对称 NAT，或缺 probe 信息；可能可行，需按建议定向尝试 |
    | `fail` | `false` | 两端都疑似对称 NAT；打洞通常不可行，直接走中继 |
    | `unknown` | `null` | 至少一端没有公网映射，无法判断 |
@@ -73,5 +74,7 @@ tags: nat, punch, stun, udp, p2p, punch-check, relay
 - probe/assess 只做 STUN 画像与判断，不做业务收发；不要声称“已经打通”。
 - 没有公网映射是 `unknown`，不是 `pass`；ticket-only 是 `suspect`。
 - 对称 NAT 只建议中继或定向主动尝试；两端都对称直接判 `fail`。
+- 只有出口 IP 不同、端口一致（`multi_egress=true`）不是对称 NAT，判 `pass`，
+  但对方看到的地址可能随路径变化，失败时重试或回退中继。
 - 同一个 UDP socket 必须贯穿 STUN / PUNCH / 业务数据，换 socket 映射就变了。
 - 结果是判断不是保证；生产用 `bootstrap join` 或 `nat.HolePuncher` 做最终验证。

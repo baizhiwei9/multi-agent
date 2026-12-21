@@ -93,7 +93,11 @@ def probe(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     by_mapping = {tuple(s["mapped"]) for s in good}
     ports = {m[1] for m in by_mapping}
     ips = {m[0] for m in by_mapping}
-    symmetric_hint = len(ports) > 1 or len(ips) > 1
+    # 对称 NAT 的核心特征是「公网端口随目的地变化」；只有 IP 变化、端口一致，
+    # 更可能是多出口 / NAT 地址池，据此判对称会把能打洞的场景误报成 suspect。
+    port_varies = len(ports) > 1
+    multi_egress = not port_varies and len(ips) > 1
+    symmetric_hint = port_varies
     first = next(iter(by_mapping), None)
     mapped = list(first) if first else None
 
@@ -103,8 +107,13 @@ def probe(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                   "无法判断，不要当作可以打洞")
     elif symmetric_hint:
         nat_type, verdict, can_punch = "symmetric", "suspect", None
-        reason = ("不同 STUN 服务器返回不同公网映射（ip/port 不稳定）→ 疑似对称 NAT，"
+        reason = ("不同 STUN 服务器返回不同公网端口（映射随目的地变化）→ 疑似对称 NAT，"
                   "单侧对称仍可尝试主动打洞但成功率低，优先准备中继")
+    elif multi_egress:
+        nat_type, verdict, can_punch = "cone", "pass", True
+        reason = ("多个 STUN 服务器返回不同公网 IP、但端口一致 → 多出口/NAT 地址池，"
+                  "不是对称 NAT；端口映射仍可预测，打洞通常可行，"
+                  "对端看到的地址可能随路径变化")
     elif len(good) >= 2:
         nat_type, verdict, can_punch = "cone", "pass", True
         reason = ("多个 STUN 服务器返回同一映射 → 端口映射与目的地无关"
@@ -121,10 +130,14 @@ def probe(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     if symmetric_hint and ticket:
         notes.append("疑似对称 NAT：这张门票对应某个 STUN 目的地，换目的地端口可能变化，"
                      "不能假设对任意 peer 都有效")
+    if multi_egress:
+        notes.append("检测到多个公网出口 IP（端口一致）：门票里的 IP 只是其中一个出口，"
+                     "对端看到的地址可能不同；真实 PUNCH 失败时可重试或走中继")
     return {
         "ok": bool(mapped), "action": "probe", "endpoint": agent_id,
         "local_port": local_port, "mapped": mapped, "samples": samples,
         "good_samples": len(good), "symmetric_hint": symmetric_hint,
+        "multi_egress": multi_egress,
         "nat_type": nat_type, "verdict": verdict, "can_punch": can_punch,
         "reason": reason, "ticket": ticket, "notes": notes,
     }
@@ -140,6 +153,7 @@ def _endpoint(value: Any) -> Dict[str, Any]:
         return {"ok": True, "name": t["agent_id"],
                 "mapped": [t["ip"], t["public_port"]],
                 "local_port": t["local_port"], "symmetric_hint": None,
+                "multi_egress": False,
                 "nat_type": "unknown", "source": "ticket"}
     if not isinstance(value, dict):
         return {"ok": False, "error": "端点必须是 ticket 或 probe JSON"}
@@ -165,6 +179,7 @@ def _endpoint(value: Any) -> Dict[str, Any]:
             "mapped": list(mapped) if mapped else None,
             "local_port": value.get("local_port"),
             "symmetric_hint": hint, "nat_type": nat_type or "unknown",
+            "multi_egress": bool(value.get("multi_egress")),
             "source": value.get("source") or "profile"}
 
 
@@ -204,6 +219,9 @@ def assess(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         elif sa is False and sb is False:
             verdict, can_punch = "pass", True
             reasons.append("两端映射均可预测（多次 STUN 得到相同地址，cone/开放 NAT）")
+            if a.get("multi_egress") or b.get("multi_egress"):
+                reasons.append("某一端有多个公网出口 IP、端口一致：不是对称 NAT，"
+                               "但对方看到的地址可能随路径变化，打洞失败时可重试或回退中继")
             recommendation = ("先让一端发起、另一端等待（active/passive）；"
                               "连接成功后立刻用业务帧确认，失败再回退中继")
             relay = False
