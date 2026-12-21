@@ -11,6 +11,9 @@
 它们都不等于 Claude Code 的 subagent（`.claude/agents/*.md` 或 `claude --agent`）。
 仓库原本也没有 Claude Code 绑定；DSH 侧的 role worker 只认 DSH。本适配补上这块：
 
+> DeepSeek Harness 侧的同构适配见 [`DSH_SUBAGENTS.md`](DSH_SUBAGENTS.md)
+> （`dsh_subagents.DSHSubagentBridge`，跑 DSH SDK 独立会话）。
+
 - 一个 **lead 角色**（默认能力/动作是 `<lead>/delegate`）接收一批任务；
 - 每个任务按 `capability` 找到自己的 Claude Code subagent 定义；
 - 在**不同的 `claude -p` 子代理会话**里并发跑，结果按输入顺序汇总；

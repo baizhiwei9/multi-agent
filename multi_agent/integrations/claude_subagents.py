@@ -117,9 +117,10 @@ def _normalize_roles(roles: Iterable[Any]) -> List[Dict[str, Any]]:
 
 
 def _default_role_prompt(capability: str, actions: Sequence[str],
-                         description: str, suffix: str = "") -> str:
+                         description: str, suffix: str = "",
+                         platform: str = "Claude Code") -> str:
     lines = [
-        f"你是 multi-agent 平台的 Claude Code 子代理，角色 capability = `{capability}`。",
+        f"你是 multi-agent 平台的 {platform} 子代理，角色 capability = `{capability}`。",
         f"角色说明：{description.strip()}" if description.strip() else "角色说明：无。",
         f"可用动作：{', '.join(actions)}。",
         "",
@@ -233,7 +234,8 @@ def definitions_from_roles(roles: Iterable[Any], *, tools: Any = None,
                            tools_by_capability: Optional[Mapping[str, Any]] = None,
                            model_by_capability: Optional[Mapping[str, Optional[str]]] = None,
                            name_map: Optional[Mapping[str, str]] = None,
-                           output_schema: Optional[Mapping[str, Any]] = None
+                           output_schema: Optional[Mapping[str, Any]] = None,
+                           platform: str = "Claude Code",
                            ) -> List[SubagentDefinition]:
     """把 multi-agent 角色表转成 Claude Code subagent 定义（一能力一子代理）。"""
     normalized = _normalize_roles(roles)
@@ -255,7 +257,7 @@ def definitions_from_roles(roles: Iterable[Any], *, tools: Any = None,
         cap_model = model_map.get(cap, model)
         desc = role["description"] or f"multi-agent 角色 {cap}"
         prompt = _default_role_prompt(cap, role["actions"], role["description"],
-                                      suffixes.get(cap, ""))
+                                      suffixes.get(cap, ""), platform=platform)
         defs.append(SubagentDefinition(
             name=agent_name,
             description=desc,
@@ -653,13 +655,15 @@ class SubagentBridge:
                  cwd: Any = None, max_workers: int = 4, max_tasks: int = 32,
                  max_prompt_chars: int = 200_000,
                  prompt_prefix: str = "",
-                 runner_kwargs: Optional[Mapping[str, Any]] = None):
+                 runner_kwargs: Optional[Mapping[str, Any]] = None,
+                 platform: str = "Claude Code"):
         self.roles = _normalize_roles(roles)
         self.role_map = {r["name"]: r for r in self.roles}
         self.max_workers = max(1, int(max_workers))
         self.max_tasks = max(1, int(max_tasks))
         self.max_prompt_chars = max(1000, int(max_prompt_chars))
         self.prompt_prefix = str(prompt_prefix or "")
+        self.platform = str(platform or "Claude Code")
         self.definitions = list(definitions) if definitions is not None else \
             definitions_from_roles(self.roles)
         if not self.definitions:
@@ -735,7 +739,8 @@ class SubagentBridge:
         self.lead_capabilities = clean_caps
         self.lead_description = str(
             raw.get("description") or
-            "总控角色：lead/delegate 把一个请求扇出到多个能力对应的 Claude Code 子代理并发执行")
+            f"总控角色：lead/delegate 把一个请求扇出到多个能力对应的 "
+            f"{self.platform} 子代理并发执行")
 
     def manifests(self) -> List[Dict[str, Any]]:
         """可直接传给 AgentRuntime(...) 的 roles 清单。"""

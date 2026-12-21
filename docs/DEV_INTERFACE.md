@@ -129,6 +129,9 @@ rt.add_handler("dev", "implement", my_dev.implement)
 框架只负责派单与验收，不关心它是规则还是模型。若要用 Claude Code 的
 subagent（`.claude/agents` / `claude -p --agent`），见 `docs/CLAUDE_SUBAGENTS.md`
 （`claude_subagents.SubagentBridge`：一个 lead 角色可把任务扇出到不同能力的子代理）。
+若要用 DeepSeek Harness 自己的 SDK runtime 跑子代理，见
+`docs/DSH_SUBAGENTS.md`（`dsh_subagents.DSHSubagentBridge`：一个 lead 角色可把
+任务扇出到多个独立 DSH 会话并归并结果）。
 
 ## 4. 三条边界（实现方也必须守）
 
