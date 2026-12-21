@@ -209,21 +209,51 @@ def _window_fingerprint(files: Sequence[FileDiff], root: Path) -> str:
     return h.hexdigest()
 
 
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}~^:+-]*$")
+_HARD_WINDOW_ERRORS = ("not_a_git_repo", "missing_base", "bad_ref")
+_WINDOW_ERROR_MESSAGES = {
+    "not_a_git_repo": "目录不是 git 仓库",
+    "missing_base": "mode=range 缺少 base",
+    "bad_ref": "git 引用非法或不存在",
+}
+
+
+def _is_git_repo(root: Path) -> bool:
+    return _git(root, "rev-parse", "--is-inside-work-tree").strip() == "true"
+
+
+def _valid_commit(root: Path, ref: str) -> bool:
+    """引用必须是已有提交，且不能以 - 开头被 git 当成选项。"""
+    ref = str(ref or "").strip()
+    if not ref or ref.startswith("-") or not _REF_RE.match(ref):
+        return False
+    return bool(_git(root, "rev-parse", "--verify", "--quiet",
+                     f"{ref}^{{commit}}").strip())
+
+
 def collect_changes(root: Path, mode: str = "workspace", base: str = "",
                     head: str = "HEAD") -> Tuple[List[FileDiff], str]:
     """三种模式，和 `git diff` 的语义一致；无 git / 非仓库时返回空并给原因。"""
-    if not (root / ".git").exists() and not _git(root, "rev-parse", "--git-dir"):
+    if not _is_git_repo(root):
         return [], "not_a_git_repo"
     if mode == "range":
         if not base:
             return [], "missing_base"
-        if (head or "HEAD") == base:
+        head = head or "HEAD"
+        if not _valid_commit(root, base) or not _valid_commit(root, head):
+            return [], "bad_ref"
+        if head == base:
             # `--from HEAD` 且不另给终点：等价 `git diff HEAD`（相对该点的工作区改动）
             return parse_diff(_git(root, "diff", "-U3", base)), ""
-        mb = _git(root, "merge-base", base, head).strip() or base
+        mb = _git(root, "merge-base", base, head).strip()
+        if not mb:
+            return [], "bad_ref"
         return parse_diff(_git(root, "diff", "-U3", mb, head)), ""
     if mode == "commit":
-        return parse_diff(_git(root, "show", "--format=", "-U3", base or "HEAD")), ""
+        ref = base or head or "HEAD"
+        if not _valid_commit(root, ref):
+            return [], "bad_ref"
+        return parse_diff(_git(root, "show", "--format=", "-U3", ref)), ""
     files = parse_diff(_git(root, "diff", "-U3", "HEAD"))
     untracked: List[str] = []
     for line in _git(root, "status", "--porcelain").splitlines():
@@ -284,6 +314,11 @@ def collect_since(root: Path, spec: str, head: str = "HEAD",
     评审要的是"这批提交整体引入了什么"，所以把 N 个提交合成一个 diff，
     而不是逐提交各出一个结论（逐提交会把同一行的反复修改报三遍）。
     """
+    if not _is_git_repo(root):
+        return [], "not_a_git_repo", []
+    head = head or "HEAD"
+    if not _valid_commit(root, head):
+        return [], "bad_ref", []
     commits = commits_since(root, spec, head)
     if not commits:
         return [], "no_commits_since", []
@@ -472,6 +507,9 @@ def group_files(files: Sequence[FileDiff], grouper: Optional[Callable] = None
         if len(gf) > MAX_FILES_PER_GROUP:
             ok = False
         seen.extend(gf)
+    cand_ids = [g.get("id") for g in (cand or []) if isinstance(g, dict) and g.get("id")]
+    if len(cand_ids) != len(set(cand_ids)):
+        ok = False
     if not ok or len(seen) != len(set(seen)) or set(seen) != want:
         return [{**g, "reason": g["reason"] + "（模型分组不合法，已回退本地规则）"}
                 for g in fallback]
@@ -646,6 +684,16 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     else:
         files, why = collect_changes(root, mode, params.get("base") or "",
                                      params.get("head") or "HEAD")
+    if why in _HARD_WINDOW_ERRORS:
+        detail = _WINDOW_ERROR_MESSAGES.get(why, why)
+        return {"ok": False, "verdict": "fail", "decision": "fail",
+                "action": "review", "mode": mode, "error": why,
+                "findings": [{"code": why, "severity": "error",
+                              "message": f"无法评审变更集：{detail}",
+                              "path": "", "where": "", "start_line": 0,
+                              "existing_code": ""}],
+                "counts": {"error": 1, "warn": 0, "info": 0},
+                "notes": [detail], "stats": {}}
     layers = load_rule_layers(root, params.get("rules"))
     conf = next((l for l in layers if l.get("include") or l.get("exclude")), DEFAULT_CONF)
 
@@ -790,7 +838,7 @@ def plan_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     if root is None:
         return {"ok": False, "action": "plan", "groups": [], "error": "no_repo_root"}
     files, why, commits, mode = _resolve_window(params, root)
-    if why in ("not_a_git_repo", "missing_base"):
+    if why in _HARD_WINDOW_ERRORS:
         return {"ok": False, "action": "plan", "groups": [], "error": why,
                 "mode": mode, "commits": commits, "notes": [why], "stats": {}}
     layers = load_rule_layers(root, params.get("rules"))
@@ -837,7 +885,7 @@ def review_group(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                 "error": "no_repo_root" if root is None else "no_files"}
     t0 = time.time()
     files, why, commits, mode = _resolve_window(params, root)
-    if why in ("not_a_git_repo", "missing_base"):
+    if why in _HARD_WINDOW_ERRORS:
         return {"ok": False, "action": "group", "group_id": params.get("group_id"),
                 "findings": [], "counts": {"error": 0, "warn": 0, "info": 0},
                 "error": why, "files": sorted(want), "notes": [why]}
@@ -900,18 +948,23 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     if not isinstance(items, list):
         items = [items]
     plan = params.get("plan")
-    if not isinstance(plan, dict):
+    plan_missing = not isinstance(plan, dict)
+    if plan_missing:
         plan = None
     plan_failed = bool(plan and plan.get("ok") is False)
     planned = plan.get("groups") if plan else None
     expected_ids = [g.get("id") for g in (planned or [])
                     if isinstance(g, dict) and g.get("id")]
+    dup_plan_ids = sorted({gid for gid in expected_ids
+                           if expected_ids.count(gid) > 1})
+    plan_invalid = plan_missing or bool(dup_plan_ids)
     findings: List[Dict[str, Any]] = []
     dropped: List[Dict[str, Any]] = []
     notes: List[str] = []
     commits: List[Dict[str, Any]] = []
     failed: List[Any] = []
     seen_ids = set()
+    dup_result_ids: List[Any] = []
     for it in items:
         r = it.get("result") if isinstance(it, dict) and "result" in it else it
         if not isinstance(r, dict):
@@ -919,6 +972,8 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             continue
         gid = r.get("group_id")
         if gid is not None:
+            if gid in seen_ids and gid not in dup_result_ids:
+                dup_result_ids.append(gid)
             seen_ids.add(gid)
         if not r.get("ok"):
             failed.append(gid)
@@ -927,14 +982,21 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         dropped.extend(r.get("dropped") or [])
         notes.extend(r.get("notes") or [])
         commits = commits or (r.get("commits") or [])
-    missing = [gid for gid in expected_ids if gid not in seen_ids]
-    incomplete = plan_failed or bool(failed) or bool(missing)
+    missing = [gid for gid in dict.fromkeys(expected_ids) if gid not in seen_ids]
+    incomplete = (plan_invalid or plan_failed or bool(failed)
+                  or bool(missing) or bool(dup_result_ids))
+    if plan_missing:
+        notes.append("缺少评审计划（plan），无法确认分片是否完整")
+    if dup_plan_ids:
+        notes.append(f"评审计划含重复 group id：{dup_plan_ids}")
     if plan_failed:
         notes.append("评审计划失败，变更集未完整评审")
     if failed:
         notes.append(f"评审分片失败：{failed}")
     if missing:
         notes.append(f"评审分片缺失：{missing}")
+    if dup_result_ids:
+        notes.append(f"评审分片重复：{dup_result_ids}")
     seen, uniq = set(), []
     for f in findings:
         key = (f.get("code"), f.get("path"), f.get("start_line"))
@@ -946,9 +1008,12 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         uniq.append({"code": "review_incomplete", "severity": "warn",
                      "message": "评审不完整：" + "；".join(
                          x for x in (
+                             "缺少 plan" if plan_missing else "",
+                             f"计划重复组 {dup_plan_ids}" if dup_plan_ids else "",
                              "plan 失败" if plan_failed else "",
                              f"失败组 {failed}" if failed else "",
                              f"缺失组 {missing}" if missing else "",
+                             f"重复分片 {dup_result_ids}" if dup_result_ids else "",
                          ) if x),
                      "path": "", "where": "review", "start_line": 0,
                      "existing_code": "", "soft": False})
@@ -978,8 +1043,17 @@ def merge_into_audit(audit: Dict[str, Any], code: Dict[str, Any]) -> Dict[str, A
     out = dict(audit or {})
     findings = list(out.get("findings") or [])
     existing = {(f.get("code"), f.get("where")) for f in findings if isinstance(f, dict)}
+    code_findings = list(code.get("findings") or [])
+    if code.get("ok") is False or code.get("error"):
+        reason = code.get("error") or "review ok=false"
+        if not any(isinstance(f, dict) and f.get("code") == "review_failed"
+                   for f in code_findings):
+            code_findings.insert(0, {
+                "code": "review_failed", "severity": "error",
+                "message": f"代码评审未完成：{reason}",
+                "where": "review", "existing_code": ""})
     added = 0
-    for f in code.get("findings") or []:
+    for f in code_findings:
         if not isinstance(f, dict):
             continue
         key = (f.get("code"), f.get("where"))
@@ -1135,7 +1209,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             collected.append(out)                 # 多仓 JSON 必须是数组，不能是两段对象
         else:
             _print_report(out, args.json, label)
-        if (out.get("counts") or {}).get("error"):
+        if (out.get("verdict") != "pass" or out.get("ok") is False
+                or out.get("complete") is False):
             exit_code = 1
     if collected:
         print(json.dumps(collected, ensure_ascii=False, indent=2))

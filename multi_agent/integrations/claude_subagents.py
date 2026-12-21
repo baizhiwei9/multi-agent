@@ -133,6 +133,27 @@ def _default_role_prompt(capability: str, actions: Sequence[str],
     return "\n".join(lines)
 
 
+def _redact_cmd(cmd: Sequence[str]) -> List[str]:
+    """去掉 --mcp-config 的内联 JSON（可能含 env/token），避免泄进日志回执。"""
+    out: List[str] = []
+    redact_next = False
+    for arg in cmd:
+        text = str(arg)
+        if redact_next:
+            out.append("<redacted>")
+            redact_next = False
+            continue
+        if text == "--mcp-config":
+            out.append(text)
+            redact_next = True
+            continue
+        if text.startswith("--mcp-config="):
+            out.append("--mcp-config=<redacted>")
+            continue
+        out.append(text)
+    return out
+
+
 @dataclass(frozen=True)
 class SubagentDefinition:
     """一个 Claude Code subagent 的完整定义（可写 `.claude/agents/<name>.md`）。"""
@@ -512,7 +533,8 @@ class ClaudeSubagentRunner:
         except subprocess.TimeoutExpired:
             return {"ok": False, "subagent": agent, "error": "timeout",
                     "detail": f"timeout {timeout:.1f}s",
-                    "duration_ms": int((time.time() - t0) * 1000), "cmd": cmd}
+                    "duration_ms": int((time.time() - t0) * 1000),
+                    "cmd": _redact_cmd(cmd)}
         except OSError as exc:
             return {"ok": False, "subagent": agent, "error": "exec_failed",
                     "detail": str(exc), "duration_ms": int((time.time() - t0) * 1000)}
