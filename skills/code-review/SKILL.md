@@ -24,6 +24,9 @@ tags: review, release, gate, code, changeset
      --repo /path/to/repo --from origin/main --to HEAD --json
    ```
 
+   分组级并行默认走进程池（`--concurrency` 默认 4；`--executor auto|process|thread|serial`，
+   `auto` 在确定性检查时用进程池，配置了 `llm_review` 回调时自动回落到线程池）。
+
    运行 `reviewer/plan` 时要把 `base/head/since/mode/include_workspace` 传到每个
    `review_group`，并把 plan 的 `snapshot_hash` 一起传；`reviewer/merge` 要同时接收
    `groups` 和 `plan`。`review_group` 返回 `diff_changed` 说明窗口漂移，必须重新 plan。

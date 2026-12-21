@@ -609,6 +609,18 @@ def drop_unfounded(findings: List[Dict[str, Any]], diffs: Dict[str, FileDiff]
     return kept, dropped
 
 
+def _run_group_process(payload: Tuple[str, Dict[str, Any], Dict[str, FileDiff],
+                                  List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """进程池 worker：只跑确定性检查。参数必须可 pickle（root 用字符串）。"""
+    root_s, group, diffs, layers = payload
+    root = Path(root_s)
+    out: List[Dict[str, Any]] = []
+    gd = {x: diffs[x] for x in group["files"] if x in diffs}
+    for fd in gd.values():
+        out.extend(_check_file(fd, root, collect_checks(fd.path, layers)))
+    return out
+
+
 # ═══════════════════════════════════════════ 入口
 def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """`reviewer/review`：变更集 → 过滤 → 分组 → 检查 → 锚定 → 去噪 → 回执。
@@ -622,6 +634,9 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     rules       显式规则层（dict），优先级最高
     grouper     可选：语义分组回调（模型）
     llm_review  可选：语义评审回调，签名 (group, diffs) -> [finding]
+    concurrency 可选：组级并行 worker 数，默认 4
+    executor    可选：auto（默认：确定性检查走进程池，有 llm_review 走线程池）/
+                process / thread / serial
     session_path 可选：JSONL 事件流落盘位置
     """
     t0 = time.time()
@@ -676,6 +691,9 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     llm = params.get("llm_review")
     llm_note = ""
     workers = max(1, min(int(params.get("concurrency") or 4), len(groups) or 1))
+    executor_mode = str(params.get("executor") or "auto").strip().lower()
+    if executor_mode not in ("auto", "process", "thread", "serial"):
+        executor_mode = "auto"
 
     def run_group(g: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
         """一个组的工作单元：确定性检查 + 可选语义回调。组之间互不共享状态。"""
@@ -696,15 +714,26 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
 
     findings: List[Dict[str, Any]] = []
     extras: List[Dict[str, Any]] = []
-    if len(groups) > 1 and workers > 1:
-        # 组级并行：线程池。审计是 IO/模型等待为主，线程足够；CPU 再加进程见 instances
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for out, extra, note in pool.map(run_group, groups):   # map 保序 -> 结果确定
-                findings.extend(out)
-                extras.extend(extra)
-                if note:
-                    llm_note = note
+    has_llm = callable(llm)
+    if len(groups) > 1 and workers > 1 and executor_mode != "serial":
+        if executor_mode in ("auto", "process") and not has_llm:
+            # 默认多进程：每个 group 独立的确定性检查工作单元交给进程池。
+            from concurrent.futures import ProcessPoolExecutor
+            payloads = [(str(root), g, diffs, layers) for g in groups]
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for out in pool.map(_run_group_process, payloads):   # map 保序 -> 结果确定
+                    findings.extend(out)
+            group_executor = "process"
+        else:
+            # 有语义回调（不可跨进程 pickle）或显式要求线程时用线程池。
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for out, extra, note in pool.map(run_group, groups):   # map 保序 -> 结果确定
+                    findings.extend(out)
+                    extras.extend(extra)
+                    if note:
+                        llm_note = note
+            group_executor = "thread"
     else:
         for g in groups:
             out, extra, note = run_group(g)
@@ -712,6 +741,7 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
             extras.extend(extra)
             if note:
                 llm_note = note
+        group_executor = "serial"
 
     if llm and not callable(llm):
         llm_note = "llm_review 不是可调用对象"
@@ -762,6 +792,7 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
                   "groups": len(groups), "findings": len(anchored),
                   "dropped": len(dropped), "unanchored": unanchored,
                   "group_workers": workers,
+                  "group_executor": group_executor,
                   "elapsed_s": round(time.time() - t0, 2)},
     }
 
@@ -1104,12 +1135,19 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--rule", default="")
     ap.add_argument("--session", default="")
+    ap.add_argument("--concurrency", type=int, default=4,
+                    help="组级并行 worker 数（默认 4）")
+    ap.add_argument("--executor", default="auto",
+                    choices=["auto", "process", "thread", "serial"],
+                    help="组级并行方式：auto 默认进程池（有 llm_review 时线程）")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     repos = [Path(x) for x in (args.repo or ["."])]
     since = args.since or ("today" if args.today else "")
     params: Dict[str, Any] = {"mode": args.mode or "", "base": args.base,
                               "head": args.head, "since": since,
+                              "concurrency": max(1, args.concurrency),
+                              "executor": args.executor,
                               "include_workspace": bool(args.include_workspace)}
     if args.rule:
         try:
