@@ -48,7 +48,7 @@ def test_profile_registered_and_project_consistent():
                      "review_plan", "review", "review_merge",
                      "audit", "gate", "ledger", "log", "report", "store"]
     caps = {r["capability"] for r in p.describe()["roles"]}
-    assert {"producer", "dev", "supervisor", "auditor", "reviewer",
+    assert {"producer", "dev", "supervisor", "auditor", "reviewer", "tester",
             "server_risk", "report"} <= caps
 
 
@@ -265,8 +265,14 @@ def test_game_server_pipeline_end_to_end():
     snap = run_demo.run(quiet=True)
     assert snap["state"] in ("succeeded", "degraded")
     for name in ("intake", "spec_gate", "plan", "dev", "test_plan",
-                 "pack", "audit", "gate", "ledger", "log", "report"):
+                 "pack", "review_plan", "review", "review_merge",
+                 "audit", "gate", "ledger", "log", "report"):
         assert snap["steps"][name]["state"] == "succeeded", snap["steps"][name]
+
+    review_plan = snap["steps"]["review_plan"]["result"]
+    assert review_plan["ok"] is True and review_plan["stats"]["groups"] >= 1
+    review_merge = snap["steps"]["review_merge"]["result"]
+    assert review_merge["ok"] is True and review_merge["complete"] is True
 
     spec = snap["steps"]["spec_gate"]["result"]
     assert spec["ok"] is True and spec["counts"]["error"] == 0

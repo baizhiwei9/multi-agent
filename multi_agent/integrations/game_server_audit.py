@@ -1049,7 +1049,7 @@ def audit_code(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> 
     out["snapshot_summary"] = snapshot_summary(snapshot)
     # 评审员（reviewer/review）的变更集结论并进来：保持 gate/report 不用改就能看到
     code = params.get("code_findings")
-    if isinstance(code, dict) and code.get("findings"):
+    if isinstance(code, dict):
         from .code_review import merge_into_audit
         out = merge_into_audit(out, code)
     # 报告官要用的验收/协议样本，已在 summary 里

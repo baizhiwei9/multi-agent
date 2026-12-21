@@ -1,0 +1,44 @@
+---
+name: code-review
+description: 发布前/合并前对本次变更集做代码评审（reviewer/review 或 CLI），fail/suspect 阻断发布
+tags: review, release, gate, code, changeset
+---
+
+# 发布前代码评审（只审本次变更集）
+
+## 什么时候用
+
+- 每次发布、合并、提交 PR 之前；只审本次改动，不重审全仓。
+- Hub 上执行：`reviewer/plan` → `foreach review_group` → `reviewer/merge`。
+- 命令行 / CI：`python -m multi_agent.integrations.code_review`。
+
+## 必须做的步骤
+
+1. 明确窗口：`workspace`（未提交改动）、`range`（base..head）、`commit`（单个提交）或
+   `since`（时间窗内提交合成一个变更集）。发布闸门优先用 `range` 或固定 commit，
+   避免评审过程中代码继续变化。
+2. 跑评审：
+
+   ```bash
+   python -m multi_agent.integrations.code_review \
+     --repo /path/to/repo --from origin/main --to HEAD --json
+   ```
+
+   运行 `reviewer/plan` 时要把 `base/head/since/mode/include_workspace` 传到每个
+   `review_group`，并把 plan 的 `snapshot_hash` 一起传；`reviewer/merge` 要同时接收
+   `groups` 和 `plan`。`review_group` 返回 `diff_changed` 说明窗口漂移，必须重新 plan。
+3. 判读结论：
+   - `verdict=pass` 才放行；
+   - `verdict=suspect` 或 `fail` 阻断发布；
+   - 检查 `complete`、`failed_groups`、`missing_groups`；出现 `review_incomplete`
+     不得当作通过；
+   - 每条 finding 按 `where` / `existing_code` 落到新增行再修。
+
+## 硬边界
+
+- 只读评审：不改代码、不改配置、不联网。
+- 没有 `repo_root`、仓库不是 git、`mode=range` 缺 `base` 都是**失败**，不是“无变更”。
+- 默认 0 token，只有确定性规则；未配置 `llm_review` 时不要声称做过语义评审。
+- `secret_path` 永远不进入模型；`include` 只用于放行检查，不是安全白名单。
+- 报告/审计合并时要保留审计的 `soft` 语义，review 失败或缺失分片必须让结论至少为
+  `suspect`。
