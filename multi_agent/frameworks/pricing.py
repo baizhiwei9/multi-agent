@@ -354,6 +354,11 @@ class PricingGate:
         if flow.get("usable"):
             evidence.append({"key": "flow_divergence", "value": flow.get("divergent"),
                              "cum": flow.get("cum"), "z": flow.get("z")})
+        disp = self._dispersion_today(event_day)
+        if disp.get("usable"):
+            evidence.append({"key": "cross_dispersion", "value": disp.get("ratio"),
+                             "today_std": disp.get("today_std"),
+                             "pre_std": disp.get("pre_std"), "level": disp.get("level")})
 
         # ── 判据链：先冲击（有没有被定价的对象），再熵（抱团还是解开）
         # 读数方向（实测校正）：冲击把资金挤进同一叙事 → 谱熵**降**（抱团）；
@@ -369,15 +374,25 @@ class PricingGate:
         if flat is None and t0 is None:
             verdict, why = "UNJUDGEABLE", "兑现日窗口没有可算收盘价（价格未覆盖事件日）"
         elif shock_level == "none":
+            disp = self._dispersion_today(event_day)
             if crowded and d2 is not None and d2 <= 0:
                 verdict = "B"
                 why = "兑现日无显著冲击（|z|<1），但同业已在抱团且未解开 → 结构在别处定价"
             elif flow.get("divergent"):
                 verdict = "B"
                 why = "无价量冲击，但资金仍在进、价格不响应 → 增量资金尚未定价"
-            else:
+            elif disp.get("usable") and disp.get("level") == "分化":
+                verdict = "B"
+                why = (f"兑现日无显著冲击（|z|<1），但横截面离散度是事前的 {disp.get('ratio')} 倍"
+                       "→ 资金没有把它当统一叙事，而去别的方向，事件未被定价")
+            elif ent.get("usable") and not crowded:
                 verdict = "A"
-                why = "兑现日无显著冲击（|z|<1），熵也基本未动 → 已充分定价"
+                why = "兑现日无显著冲击（|z|<1），熵也稳定 → 已充分定价"
+            else:
+                # 熵窗口没走完（事件刚发生）就不谎称「熵未动」，如实标未判。
+                verdict = "UNJUDGEABLE"
+                why = ("兑现日无显著冲击（|z|<1）；熵需 20 个交易日窗口，"
+                       f"现在判不了（{ent.get('reason')}）")
         elif crowded and d2 is not None and d2 > 0:
             verdict = "A"
             why = (f"冲击期同业抱团（熵降 {abs(d1) * 100:.1f}pp），随后抱团解除"
@@ -413,6 +428,7 @@ class PricingGate:
             "evidence": evidence,
             "shock": shock,
             "entropy": entropy,
+            "dispersion": disp,
             "dull": dull,
             "flow": flow,
             "next_watch": self._next_watch(verdict, node),
@@ -537,6 +553,66 @@ class PricingGate:
             out["note"] = ("熵=相关矩阵特征值谱熵/log(n)，1 为完全分散；"
                             "Δ(post-pre)<0 是冲击把资金挤成抱团，Δ(late-post)>0 是抱团开始解开")
         return out
+
+    # ── 单日横截面离散度：熵窗口没走完时的即时代理
+    def _dispersion_today(self, event_day: Any) -> Dict[str, Any]:
+        """事件日横截面离散度：各标的「相对基准当日超额」的离散程度。
+
+        为什么要有这一层：谱熵要 20 个交易日窗口，事件当天必然算不出来。
+        用单日超额离散度做事前 20 日均值的倍数做即时代理：
+        显著放大 = 资金分化（有人被定价、有人没被定价），不是统一叙事。
+        """
+        cross = [s for s in self.cross_section if self.prices.get(s)]
+        bench = self.benchmark
+        if len(cross) < 3:
+            return {"usable": False, "reason": f"横截面 {len(cross)} 个标的（<3）"}
+        pool = list(dict.fromkeys(cross + ([bench] if bench else [])))
+        days = self._common_days(pool)
+        try:
+            ev = parse_day(event_day).isoformat()
+        except ValueError:
+            return {"usable": False, "reason": "事件日认不出"}
+        if ev not in days:
+            return {"usable": False, "reason": f"事件日 {ev} 不在共同交易日里"}
+        idx = days.index(ev)
+        if idx < 21:
+            return {"usable": False, "reason": f"事前不足 20 日（idx={idx}）"}
+
+        def _day_excess(i: int) -> Optional[List[float]]:
+            out: List[float] = []
+            for s in cross:
+                close = {str(d): float(c) for d, c in (self.prices.get(s) or [])}
+                if days[i - 1] not in close or days[i] not in close:
+                    return None
+                r = close[days[i]] / close[days[i - 1]] - 1.0
+                if bench:
+                    bclose = {str(d): float(c) for d, c in (self.prices.get(bench) or [])}
+                    if days[i - 1] not in bclose or days[i] not in bclose:
+                        return None
+                    r -= bclose[days[i]] / bclose[days[i - 1]] - 1.0
+                out.append(r)
+            return out
+
+        def _std(vals: Sequence[float]) -> float:
+            m = sum(vals) / len(vals)
+            return (sum((v - m) ** 2 for v in vals) / len(vals)) ** 0.5
+
+        today = _day_excess(idx)
+        if today is None:
+            return {"usable": False, "reason": "事件日有标的缺价"}
+        hist = [_day_excess(i) for i in range(max(1, idx - 20), idx)]
+        hist = [h for h in hist if h]
+        if len(hist) < 10:
+            return {"usable": False, "reason": f"事前可用 {len(hist)} 天（<10）"}
+        today_std = _std(today)
+        pre_std = sum(_std(h) for h in hist) / len(hist)
+        ratio = None if pre_std == 0 else round(today_std / pre_std, 3)
+        level = ("分化" if ratio is not None and ratio >= 1.5
+                 else "同步" if ratio is not None and ratio <= 0.7 else "常态")
+        return {"usable": True, "today_std": round(today_std, 5),
+                "pre_std": round(pre_std, 5), "ratio": ratio, "level": level,
+                "n_symbols": len(cross),
+                "note": "单日横截面超额离散度 / 事前 20 日均值；≥1.5 分化、≤0.7 同步"}
 
     # ── 钝化
     def _dullness(self, event_day: Any, baskets: Mapping[str, Any],
