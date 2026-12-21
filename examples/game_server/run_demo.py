@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -54,6 +55,13 @@ def _prepare_worktree() -> Path:
     work_repo = WORK / "repo"
     shutil.copytree(FIXTURE / "repo", work_repo,
                     ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    # 给工作副本一个基线提交：评审员用 workspace 模式审 dev 的未提交改动
+    for cmd in (["git", "init", "-q"],
+                ["git", "-c", "user.email=demo@local", "-c", "user.name=demo",
+                 "add", "-A"],
+                ["git", "-c", "user.email=demo@local", "-c", "user.name=demo",
+                 "commit", "-qm", "baseline"]):
+        subprocess.run(cmd, cwd=str(work_repo), capture_output=True, text=True)
     return work_repo
 
 
@@ -107,7 +115,8 @@ def run(quiet: bool = False, ticket: Optional[str] = None,
         runtime.append(rt_db)
 
         # 业务 + 框架角色一个进程（dev 并发 3 以吃下扇出）
-        caps = ["producer", "dev", "report", "supervisor", "auditor", "server_risk", "logger"]
+        caps = ["producer", "dev", "report", "supervisor", "auditor",
+                "reviewer", "server_risk", "logger", "tester"]
         worker = AgentRuntime(srv.url, "gs-worker", project.manifests(capabilities=caps),
                               token=TOKEN, concurrency=4, poll_wait=1)
         project.register(worker)

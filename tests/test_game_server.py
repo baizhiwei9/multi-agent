@@ -46,7 +46,8 @@ def test_profile_registered_and_project_consistent():
     # 评审是三段式：plan 列组 → foreach 扇出（review）→ merge 合并；审计并入 merge 结论
     assert steps == ["intake", "spec_gate", "plan", "dev", "test_plan", "pack",
                      "review_plan", "review", "review_merge",
-                     "audit", "gate", "ledger", "log", "report", "store"]
+                     "audit", "release_plan", "release_test", "release_report",
+                     "gate", "ledger", "log", "report", "store"]
     caps = {r["capability"] for r in p.describe()["roles"]}
     assert {"producer", "dev", "supervisor", "auditor", "reviewer",
             "server_risk", "report"} <= caps
@@ -151,6 +152,8 @@ def _clean_gate_inputs():
         "rollback": {"plan": "回滚", "script": "ops/rollback.sh", "tested": True},
         "canary_pct": 5,
         "economy": {"faucet_daily_cap": 10000, "inflation_daily_pct": 0.1},
+        "release_test": {"ok": True, "verdict": "pass", "passed": 189, "failed": 0,
+                         "errors": 0, "skipped": 1, "shards": 4, "stage": "release"},
     }
 
 
@@ -265,7 +268,8 @@ def test_game_server_pipeline_end_to_end():
     snap = run_demo.run(quiet=True)
     assert snap["state"] in ("succeeded", "degraded")
     for name in ("intake", "spec_gate", "plan", "dev", "test_plan",
-                 "pack", "audit", "gate", "ledger", "log", "report"):
+                 "pack", "audit", "release_plan", "release_report",
+                 "gate", "ledger", "log", "report"):
         assert snap["steps"][name]["state"] == "succeeded", snap["steps"][name]
 
     spec = snap["steps"]["spec_gate"]["result"]
@@ -284,6 +288,11 @@ def test_game_server_pipeline_end_to_end():
     gate_res = snap["steps"]["gate"]["result"]
     assert gate_res["gate"] == "block"
     assert "audit" in gate_res["blocked_by"]
+    # 发布前测试被接进闸门：fixture 仓没有测试文件 → empty → warn（不冒充已验证）
+    rel = snap["steps"]["release_report"]["result"]
+    assert rel["stage"] == "release"
+    assert rel["verdict"] == "empty" and not rel["ok"]
+    assert "release_test" in gate_res["warns"]
 
     report = snap["steps"]["report"]["result"]
     out_dir = Path(report["out_dir"])

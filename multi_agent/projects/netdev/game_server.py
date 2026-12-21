@@ -109,7 +109,32 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
                     "code_findings": "${steps.review_merge.result}"},
          "depends_on": ["pack", "review_merge"], "timeout_s": 600},
 
-        # 8) 风控官：容量 + 回放 + 回滚 + 灰度 + 经济 → 闸门
+        # 7.8) 发布前测试（tester 三段式）：plan 切片 → foreach 并行跑片 → report 汇总。
+        #      阶段由 params.release_stage 决定（默认 release：上线必须全量跑一遍）。
+        {"name": "release_plan", "capability": "tester", "action": "plan",
+         "params": {"repo_root": "${params.repo_root}",
+                    "stage": "${params.release_stage}"},
+         "depends_on": ["audit"], "timeout_s": 120},
+
+        {"name": "release_test", "capability": "tester", "action": "run_shard",
+         "foreach": {"from": "${steps.release_plan.result.shards}", "as": "shard", "max": 8},
+         "params": {"repo_root": "${params.repo_root}",
+                    "files": "${shard.files}",
+                    "shard_id": "${shard.id}",
+                    "timeout_s": 900},
+         "depends_on": ["release_plan"], "timeout_s": 900},
+
+        {"name": "release_report", "capability": "tester", "action": "report",
+         "params": {"repo": "${params.repo_root}", "repo_root": "${params.repo_root}",
+                    "shards": "${steps.release_test.result}",
+                    "tests_found": "${steps.release_plan.result.tests}",
+                    "stage": "${params.release_stage}",
+                    "out_dir": "${params.out_dir}",
+                    "title": "发布前测试报告"},
+         # 没有测试文件时 release_test 会被跳过；报告仍要出（verdict=empty），不能连带 gate 一起跳过
+         "depends_on": ["release_test"], "run_on_skipped": True, "timeout_s": 120},
+
+        # 8) 风控官：容量 + 回放 + 回滚 + 灰度 + 经济 + 发布前测试 → 闸门
         {"name": "gate", "capability": "server_risk", "action": "gate",
          "params": {"audit": "${steps.audit.result}",
                     "capacity": "${params.capacity}",
@@ -117,8 +142,9 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
                     "rollback": "${params.rollback}",
                     "canary_pct": "${params.canary_pct}",
                     "economy": "${params.economy}",
+                    "release_test": "${steps.release_report.result}",
                     "strict": "${params.strict}"},
-         "depends_on": ["audit"], "timeout_s": 300},
+         "depends_on": ["audit", "release_report"], "timeout_s": 300},
 
         # 9) 经理台账：送审件 + 审计/闸门结论
         {"name": "ledger", "capability": "supervisor", "action": "ledger",
@@ -159,6 +185,7 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
                     "pack": "${steps.pack.result}",
                     "audit": "${steps.audit.result}",
                     "gate": "${steps.gate.result}",
+                    "release_test": "${steps.release_report.result}",
                     "ledger": "${steps.ledger.result}",
                     "log": "${steps.log.result}",
                     "repo_root": "${params.repo_root}",
@@ -329,6 +356,8 @@ class GameServerProject(Project):
         "canary_pct": 5,
         "economy": {"faucet_daily_cap": 0, "inflation_daily_pct": 1.2},
         "strict": True,
+        # 发布前测试的触发阶段（pre_push / release / nightly）；上线走 release
+        "release_stage": "release",
         # 日志官：遗憾可显式从 params 传入（Balis AI / 技能跑完主动交）；
         # 台账默认落在 out_dir，需要跨 ticket 累积时显式给 logger_backlog
         "logger_backlog": None,
@@ -351,6 +380,8 @@ class GameServerProject(Project):
         RoleSpec("reviewer", ["plan", "review_group", "merge", "review"],
                  "评审员：plan 列组 → review_group 并行审组（foreach 扇出）→ merge 合并；"
                  "只审本次变更集，默认 0 token"),
+        RoleSpec("tester", ["plan", "run_shard", "report", "policy"],
+                 "测试员：按触发阶段(plan)切片 → 并行跑片 → 汇总出报告；全项目测试，0 token"),
         RoleSpec("server_risk", ["gate", "capacity", "replay"],
                  "风控官：容量/确定性回放/回滚/灰度/经济闸门（框架实现）"),
         RoleSpec("report", ["build"],
@@ -475,6 +506,7 @@ class GameServerProject(Project):
         from ...integrations.game_server_spec import register_spec, register_test_plan
         from ...integrations.logger import register as register_logger
         from ...integrations.code_review import register as register_review
+        from ...integrations.release_test import register as register_release_test
 
         register_supervisor(runtime, client=client)   # pack / ledger 零 token
         register_logger(runtime)                      # logger/record|status|resolve（0 token）
@@ -483,6 +515,7 @@ class GameServerProject(Project):
         register_spec(runtime)                        # producer/spec_check（前置门）
         register_test_plan(runtime)                   # auditor/test_plan（用例 + 可选模型）
         register_review(runtime)                      # reviewer/review（变更集代码评审）
+        register_release_test(runtime)                # tester/plan|run_shard|report（发布前测试）
 
 
 def _hash(text: str) -> str:
