@@ -145,3 +145,42 @@ def test_cli_accepts_executor_and_concurrency(tmp_path, capsys):
     captured = capsys.readouterr().out
     assert rc in (0, 1)  # verdict fail -> 0 / suspect -> 1
     assert '"group_executor": "serial"' in captured
+
+def test_process_start_method_default_is_spawn_and_matches_serial(tmp_path):
+    root = _small_repo(tmp_path)
+    base = _base(root)
+    proc = cr.review({**base, "executor": "process"})
+    serial = cr.review({**base, "executor": "serial"})
+    assert proc["stats"]["group_executor"] == "process"
+    assert proc["stats"]["process_start_method"] == "spawn"
+    assert proc["findings"] == serial["findings"]
+
+
+def test_process_start_method_explicit_fork_when_supported(tmp_path):
+    if "fork" not in mp.get_all_start_methods():
+        pytest.skip("当前平台不支持 fork")
+    root = _small_repo(tmp_path)
+    base = _base(root)
+    proc = cr.review({**base, "executor": "process", "start_method": "fork"})
+    serial = cr.review({**base, "executor": "serial"})
+    assert proc["stats"]["process_start_method"] == "fork"
+    assert proc["findings"] == serial["findings"]
+
+
+def test_invalid_start_method_warns_and_falls_back_to_spawn(tmp_path):
+    root = _small_repo(tmp_path)
+    with pytest.warns(RuntimeWarning, match="未知 start_method"):
+        out = cr.review(_base(root, executor="process", start_method="bogus"))
+    assert out["stats"]["process_start_method"] == "spawn"
+    assert "start_method" in out["stats"]["executor_note"]
+
+
+def test_cli_accepts_start_method(tmp_path, capsys):
+    if "fork" not in mp.get_all_start_methods():
+        pytest.skip("当前平台不支持 fork")
+    root = _small_repo(tmp_path)
+    rc = cr._main(["--repo", str(root), "--mode", "workspace", "--json",
+                   "--executor", "process", "--start-method", "fork"])
+    captured = capsys.readouterr().out
+    assert rc in (0, 1)
+    assert '"process_start_method": "fork"' in captured

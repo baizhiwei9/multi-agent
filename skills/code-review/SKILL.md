@@ -27,7 +27,8 @@ tags: review, release, gate, code, changeset
    分组级并行按规模自动选择（`--concurrency` 默认 4；`--executor auto|process|thread|serial`）。
    `auto` 只在确定性检查且组数 ≥ 8、变更行数 ≥ 5000 时才用进程池（小变更集上进程池启动
    与 pickle 开销更大）；有 `llm_review` 回调（不可跨进程 pickle）或在 daemonic 进程内时
-   自动回落线程池。回落原因写在 `stats.executor_note`。
+   自动回落线程池。回落原因写在 `stats.executor_note`。进程池默认显式使用 `spawn` 启动方式
+   （可用 `--start-method spawn|fork|forkserver` 覆盖），避免多线程进程 fork 的告警/死锁风险。
 
    运行 `reviewer/plan` 时要把 `base/head/since/mode/include_workspace` 传到每个
    `review_group`，并把 plan 的 `snapshot_hash` 一起传；`reviewer/merge` 要同时接收

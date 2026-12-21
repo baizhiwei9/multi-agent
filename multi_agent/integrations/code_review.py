@@ -620,6 +620,25 @@ def _in_daemonic_process() -> bool:
 PROCESS_MIN_GROUPS = 8
 PROCESS_MIN_LINES = 5000
 
+# 显式指定进程池启动方式：默认 spawn，避免多线程进程里 fork 的 DeprecationWarning / 死锁风险
+PROCESS_START_METHOD = "spawn"
+
+
+def _resolve_process_start_method(raw: Any) -> Tuple[str, str]:
+    """校验并解析进程池 start method，返回 (method, note)。"""
+    import multiprocessing as mp
+    method = str(raw or PROCESS_START_METHOD).strip().lower()
+    valid = set(mp.get_all_start_methods())
+    if method not in ("fork", "spawn", "forkserver"):
+        msg = f"未知 start_method={method!r}，已改用 {PROCESS_START_METHOD}"
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+        return PROCESS_START_METHOD, msg
+    if method not in valid:
+        msg = f"当前平台不支持 start_method={method!r}，已改用 {PROCESS_START_METHOD}"
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+        return PROCESS_START_METHOD, msg
+    return method, ""
+
 
 def _pick_group_executor(mode: str, has_llm: bool, groups: List[Dict[str, Any]],
                          diffs: Dict[str, FileDiff]) -> Tuple[str, str]:
@@ -667,6 +686,7 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     concurrency 可选：组级并行 worker 数，默认 4
     executor    可选：auto（默认：确定性检查走进程池，有 llm_review 走线程池）/
                 process / thread / serial
+    start_method 可选：进程池启动方式 spawn（默认）/ fork / forkserver
     session_path 可选：JSONL 事件流落盘位置
     """
     t0 = time.time()
@@ -748,15 +768,22 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     extras: List[Dict[str, Any]] = []
     has_llm = callable(llm)
     executor_note = ""
+    process_start_method = ""
     if len(groups) > 1 and workers > 1 and executor_mode != "serial":
         group_executor, executor_note = _pick_group_executor(executor_mode, has_llm,
                                                              groups, diffs)
         if group_executor == "process":
             # 每组只带自己的 diff：整份 diffs 重复 pickle 会让并行收益被序列化吃掉
+            import multiprocessing as mp
             from concurrent.futures import ProcessPoolExecutor
+            process_start_method, sm_note = _resolve_process_start_method(
+                params.get("start_method"))
+            if sm_note:
+                executor_note = f"{executor_note}；{sm_note}" if executor_note else sm_note
             payloads = [(str(root), g, {x: diffs[x] for x in g["files"] if x in diffs}, layers)
                         for g in groups]
-            with ProcessPoolExecutor(max_workers=workers) as pool:
+            with ProcessPoolExecutor(max_workers=workers,
+                                     mp_context=mp.get_context(process_start_method)) as pool:
                 for out in pool.map(_run_group_process, payloads):   # map 保序 -> 结果确定
                     findings.extend(out)
         else:
@@ -828,6 +855,7 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
                   "dropped": len(dropped), "unanchored": unanchored,
                   "group_workers": workers,
                   "group_executor": group_executor,
+                  "process_start_method": process_start_method,
                   "executor_note": executor_note,
                   "elapsed_s": round(time.time() - t0, 2)},
     }
@@ -1175,7 +1203,10 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                     help="组级并行 worker 数（默认 4）")
     ap.add_argument("--executor", default="auto",
                     choices=["auto", "process", "thread", "serial"],
-                    help="组级并行方式：auto 默认进程池（有 llm_review 时线程）")
+                    help="组级并行方式：auto 按规模选进程/线程池")
+    ap.add_argument("--start-method", default="spawn",
+                    choices=["spawn", "fork", "forkserver"],
+                    help="进程池启动方式（默认 spawn，避免多线程 fork 告警）")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     repos = [Path(x) for x in (args.repo or ["."])]
@@ -1184,6 +1215,7 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                               "head": args.head, "since": since,
                               "concurrency": max(1, args.concurrency),
                               "executor": args.executor,
+                              "start_method": args.start_method,
                               "include_workspace": bool(args.include_workspace)}
     if args.rule:
         try:
