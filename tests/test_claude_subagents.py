@@ -193,6 +193,8 @@ def test_definition_validation_and_name_collisions():
     with pytest.raises(ValueError):
         cs.SubagentDefinition(name="ok", description="d", prompt="p", tools=["A\nB"])
     with pytest.raises(ValueError):
+        cs.SubagentDefinition(name="ok", description="d", prompt="p", model="sonnet\n---")
+    with pytest.raises(ValueError):
         cs.definitions_from_roles([
             {"name": "a", "actions": ["x"]},
             {"name": "b", "actions": ["x"]},
@@ -673,8 +675,32 @@ def test_install_project_roles_build_definitions():
                                     capabilities=["reviewer", "tester"])
     assert {d.name for d in defs} == {"reviewer", "tester"}
     assert set(defs[0].actions) | set(defs[1].actions) == {
-        "plan", "review_group", "merge", "review", "run"}
+        "plan", "review_group", "merge", "review", "run",
+        "run_shard", "report", "policy"}
+    tester = next(d for d in defs if d.capabilities == ("tester",))
+    assert {"run", "plan", "run_shard", "report", "policy"} <= set(tester.actions)
     with pytest.raises(ValueError):
         cs.build_definitions_cli(project="game-server", capabilities=["nope"])
     with pytest.raises(ValueError):
         cs.build_definitions_cli(preset="code-review", project="game-server")
+
+
+def test_local_action_tester_supports_release_gate_actions(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "test_ok.py").write_text(
+        "def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+    plan = cs.local_action("tester", "plan", {
+        "repo_root": str(repo), "stage": "release"})
+    assert plan["ok"] is True and len(plan["shards"]) == 1
+    shard = cs.local_action("tester", "run_shard", {
+        "repo_root": str(repo), "files": plan["shards"][0]["files"],
+        "shard_id": "s1", "timeout_s": 60})
+    assert shard["ok"] is True and shard["passed"] == 1
+    rep = cs.local_action("tester", "report", {
+        "repo_root": str(repo), "shards": [shard], "expected_shards": 1,
+        "stage": "release", "out_dir": str(tmp_path / "out")})
+    assert rep["ok"] is True and rep["verdict"] == "pass"
+    policy = cs.local_action("tester", "policy", {
+        "repo_root": str(repo), "stage": "release"})
+    assert policy["ok"] is True and policy["stage"] == "release"

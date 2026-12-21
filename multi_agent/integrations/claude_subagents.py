@@ -160,7 +160,10 @@ class SubagentDefinition:
         if self.model is not None:
             if not isinstance(self.model, str) or not self.model.strip():
                 raise ValueError(f"subagent {self.name} 的 model 必须是非空字符串")
-            object.__setattr__(self, "model", self.model.strip())
+            model = self.model.strip()
+            if "\n" in model or "\r" in model:
+                raise ValueError(f"subagent {self.name} 的 model 不能包含换行")
+            object.__setattr__(self, "model", model)
         if self.output_schema is not None and not isinstance(self.output_schema, Mapping):
             raise ValueError(f"subagent {self.name} 的 output_schema 必须是对象")
 
@@ -564,11 +567,14 @@ def local_action(capability: str, action: str, params: Optional[Dict[str, Any]] 
             except ValueError as exc:
                 return {"ok": False, "error": "unknown_action", "detail": str(exc)}
         if capability == "tester":
-            if action != "run":
-                return {"ok": False, "error": "unknown_action",
-                        "detail": f"tester 不支持动作 {action!r}"}
-            from . import repo_tests
-            return repo_tests.run(params)
+            if action == "run":
+                from . import repo_tests
+                return repo_tests.run(params)
+            from . import release_test
+            try:
+                return release_test.run_action(action, params)
+            except ValueError as exc:
+                return {"ok": False, "error": "unknown_action", "detail": str(exc)}
     except Exception as exc:  # noqa: BLE001 - 作为子代理结果原样回传
         return {"ok": False, "error": "local_action_failed",
                 "detail": f"{type(exc).__name__}: {exc}"}
@@ -973,7 +979,7 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--project", default=None)
     p.add_argument("--capability", action="append", default=None)
     p.add_argument("--out", default=".claude/agents")
-    p.add_argument("--tools", default=None, help="逗号或空格分隔的工具名")
+    p.add_argument("--tools", default=None, help="逗号分隔的工具名")
     p.add_argument("--model", default=None)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--print", dest="print_only", action="store_true")

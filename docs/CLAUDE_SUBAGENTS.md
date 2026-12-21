@@ -147,7 +147,8 @@ python -m multi_agent.integrations.claude_subagents exec \
 
 - `--params-file -` 从 stdin 读 JSON；也可 `--params '{"repo_root": "..."}'`。
 - `reviewer` → `code_review.run_action`（`review/diff/pr`、`plan/groups`、
-  `group/review_group`、`merge/merge_review`）；`tester/run` → `repo_tests.run`。
+  `group/review_group`、`merge/merge_review`）；`tester/run` → `repo_tests.run`；
+  `tester/plan|run_shard|report|policy` → `release_test.run_action`（发布前测试闸门）。
 - 参数非法返回 `{ok: false, error: "bad_params", ...}`；未知能力/动作同样返回 JSON 错误。
 - 子代理不重写规则引擎：只把 `params` 传给确定性实现并原样返回其 JSON 输出。
 
