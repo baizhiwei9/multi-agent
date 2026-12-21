@@ -11,6 +11,7 @@
     canary    —— 灰度比例是否在安全区间
     economy   —— 产出上限/通胀是否会把经济打崩
     audit     —— 审计 fail / 关键 error 直接拦（strict 模式下）
+    release_test —— 发布前测试回执（tester/report）：failed/errors>0 直接拦
 
 输出只有三档：`pass` / `warn` / `block`，并给出 `blocked_by`（哪几条拦的），
 报告官据此写"未通过"而不是"已通过"。
@@ -220,6 +221,33 @@ def gate(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[s
         _check(checks, "audit_critical", "block",
                f"{len(critical)} 个关键缺陷（鉴权/事务/迁移/经济/密钥）",
                codes=[f.get("code") for f in critical][:10])
+
+    # 1.5) 发布前测试（tester/report 回执）——上线阶段必须真跑过一遍
+    rel = params.get("release_test") if isinstance(params.get("release_test"), dict) else {}
+    rel_verdict = rel.get("verdict")
+    if not rel:
+        _check(checks, "release_test", "warn",
+               "没有发布前测试回执（上线前应跑一遍全量测试）")
+    elif rel.get("error"):
+        _check(checks, "release_test", "block" if strict else "warn",
+               f"发布前测试执行失败：{rel.get('error')}")
+    elif rel_verdict == "empty":
+        _check(checks, "release_test", "warn",
+               "审计仓库里没有可跑的测试，测试闸门未能验证任何东西")
+    elif rel.get("ok") is True and rel_verdict == "pass":
+        _check(checks, "release_test", "ok",
+               f"发布前测试通过（{rel.get('passed', 0)} passed / "
+               f"{rel.get('skipped', 0)} skipped，{rel.get('shards', 0)} 片，"
+               f"阶段 {rel.get('stage', 'release')}）",
+               report=rel.get("report_md"))
+    elif rel.get("ok") is False or rel_verdict == "fail":
+        _check(checks, "release_test", "block" if strict else "warn",
+               f"发布前测试未通过（{rel.get('failed', 0)} failed / {rel.get('errors', 0)} errors）",
+               failures=[f.get("test") for f in (rel.get("failures") or [])][:10])
+    else:
+        # 缺少 ok/verdict 或字段不完整：不能把未知回执当成通过
+        _check(checks, "release_test", "block" if strict else "warn",
+               "发布前测试回执不完整，无法确认通过")
 
     # 2) 容量
     capacity = capacity_check(params.get("capacity") or {}, checks)

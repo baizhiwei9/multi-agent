@@ -46,7 +46,8 @@ def test_profile_registered_and_project_consistent():
     # 评审是三段式：plan 列组 → foreach 扇出（review）→ merge 合并；审计并入 merge 结论
     assert steps == ["intake", "spec_gate", "plan", "dev", "test_plan", "pack",
                      "review_plan", "review", "review_merge",
-                     "audit", "gate", "ledger", "log", "report", "store"]
+                     "audit", "release_plan", "release_test", "release_report",
+                     "gate", "ledger", "log", "report", "store"]
     caps = {r["capability"] for r in p.describe()["roles"]}
     assert {"producer", "dev", "supervisor", "auditor", "reviewer", "tester",
             "server_risk", "report"} <= caps
@@ -151,6 +152,8 @@ def _clean_gate_inputs():
         "rollback": {"plan": "回滚", "script": "ops/rollback.sh", "tested": True},
         "canary_pct": 5,
         "economy": {"faucet_daily_cap": 10000, "inflation_daily_pct": 0.1},
+        "release_test": {"ok": True, "verdict": "pass", "passed": 189, "failed": 0,
+                         "errors": 0, "skipped": 1, "shards": 4, "stage": "release"},
     }
 
 
@@ -169,6 +172,46 @@ def test_gate_blocks_on_audit_fail_and_capacity():
     res = gate(inputs)
     assert res["gate"] == "block"
     assert {"audit", "audit_critical", "capacity_ccu", "capacity_tick"} <= set(res["blocked_by"])
+
+
+def test_game_server_release_test_wiring_and_tester_actions():
+    p = GameServerProject()
+    steps = {s["name"]: s for s in p.pipeline["steps"]}
+    rt_step = steps["release_test"]
+    assert rt_step["params"]["extra_args"] == "${steps.release_plan.result.rules.extra_args}"
+    assert rt_step["params"]["timeout_s"] == "${steps.release_plan.result.policy.timeout_s}"
+    assert steps["release_report"]["params"]["expected_shards"] == (
+        "${steps.release_plan.result.topology.shards}")
+    tester = next(r for r in p.describe()["roles"] if r["capability"] == "tester")
+    assert {"run", "plan", "run_shard", "report", "policy"} <= set(tester["actions"])
+
+
+def _release_check(inputs):
+    return next(c for c in gate(inputs)["checks"] if c["name"] == "release_test")
+
+
+def test_gate_treats_release_test_errors_and_unknown_receipts_as_blocking():
+    inputs = _clean_gate_inputs()
+    inputs["release_test"] = {"ok": False, "error": "invalid release.gate.json"}
+    assert "release_test" in gate(inputs)["blocked_by"]
+
+    inputs = _clean_gate_inputs()
+    inputs["release_test"] = {"anything": 1}
+    assert "release_test" in gate(inputs)["blocked_by"]
+
+    inputs = _clean_gate_inputs()
+    inputs["release_test"] = {"ok": False, "verdict": "fail", "failed": 1,
+                              "errors": 0, "failures": [{"test": "test_x"}]}
+    res = gate(inputs)
+    assert "release_test" in res["blocked_by"]
+    assert _release_check(inputs)["evidence"]["failures"] == ["test_x"]
+
+    inputs = _clean_gate_inputs()
+    inputs["release_test"] = {"ok": False, "verdict": "empty", "failed": 0,
+                              "errors": 0, "failures": []}
+    res = gate(inputs)
+    assert "release_test" in res["warns"]
+    assert _release_check(inputs)["level"] == "warn"
 
 
 def test_gate_blocks_on_nondeterministic_replay(tmp_path):
@@ -265,8 +308,8 @@ def test_game_server_pipeline_end_to_end():
     snap = run_demo.run(quiet=True)
     assert snap["state"] in ("succeeded", "degraded")
     for name in ("intake", "spec_gate", "plan", "dev", "test_plan",
-                 "pack", "review_plan", "review", "review_merge",
-                 "audit", "gate", "ledger", "log", "report"):
+                 "pack", "review_plan", "review", "review_merge", "audit",
+                 "release_plan", "release_report", "gate", "ledger", "log", "report"):
         assert snap["steps"][name]["state"] == "succeeded", snap["steps"][name]
 
     review_plan = snap["steps"]["review_plan"]["result"]
@@ -290,6 +333,11 @@ def test_game_server_pipeline_end_to_end():
     gate_res = snap["steps"]["gate"]["result"]
     assert gate_res["gate"] == "block"
     assert "audit" in gate_res["blocked_by"]
+    # 发布前测试被接进闸门：fixture 仓没有测试文件 → empty → warn（不冒充已验证）
+    rel = snap["steps"]["release_report"]["result"]
+    assert rel["stage"] == "release"
+    assert rel["verdict"] == "empty" and not rel["ok"]
+    assert "release_test" in gate_res["warns"]
 
     report = snap["steps"]["report"]["result"]
     out_dir = Path(report["out_dir"])
@@ -305,7 +353,10 @@ def test_game_server_pipeline_end_to_end():
     assert Path(log["files"]["log"]).exists()
     assert "## 日志与调用框架图" in report["markdown"]
     paths = {f["path"] for f in report["files"]}
-    assert {"logger_log.md", "logger_backlog.json"} <= paths
+    assert {"logger_log.md", "logger_backlog.json",
+            "release_test_report.md", "release_test_report.html",
+            "release_test_summary.json"} <= paths
+    assert "## 发布前测试" in report["markdown"]
     # 调用框架图依赖 Pillow（flow 可选依赖）+ 中文字体；两者都在才要求随包交付
     from multi_agent.observability.flow import _font_path
 

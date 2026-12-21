@@ -120,8 +120,8 @@ def run(quiet: bool = False, ticket: Optional[str] = None,
         runtime.append(rt_db)
 
         # 业务 + 框架角色一个进程（dev 并发 3 以吃下扇出）
-        caps = ["producer", "dev", "report", "supervisor", "auditor", "reviewer",
-                "server_risk", "logger"]
+        caps = ["producer", "dev", "report", "supervisor", "auditor",
+                "reviewer", "server_risk", "logger", "tester"]
         worker = AgentRuntime(srv.url, "gs-worker", project.manifests(capabilities=caps),
                               token=TOKEN, concurrency=4, poll_wait=1)
         project.register(worker)
