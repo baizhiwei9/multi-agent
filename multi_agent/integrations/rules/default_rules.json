@@ -1,0 +1,55 @@
+{
+  "include": [
+    "config/*.json",
+    "conf/*.json",
+    "*.md"
+  ],
+  "exclude": [
+    "**/*.min.js",
+    "**/*.min.css",
+    "**/fixtures/**"
+  ],
+  "rules": [
+    {
+      "path": "server/*.py",
+      "rule": "接口实现：只报本次新增行的通用缺陷；鉴权/事务/幂等这类领域判定由审计官负责。",
+      "checks": [
+        {
+          "id": "mutable_default",
+          "severity": "warn",
+          "pattern": "def\\s+\\w+\\s*\\([^)]*=\\s*(\\[\\]|\\{\\})",
+          "desc": "可变默认参数（跨调用共享，典型隐蔽 bug）"
+        },
+        {
+          "id": "hardcoded_host",
+          "severity": "warn",
+          "pattern": "(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0)(:\\d+)?",
+          "desc": "硬编码主机/端口（应从配置读）"
+        }
+      ]
+    },
+    {
+      "path": "server/*.py",
+      "merge_builtin": true,
+      "rule": "Python 接口实现：只报本次新增行，历史遗留不要重复报。"
+    },
+    {
+      "path": "config/*.json",
+      "merge_builtin": true,
+      "rule": "配置表：概率/上限/引用必须自洽（配置语义由审计官核对，这里只查结构与格式）。"
+    },
+    {
+      "path": "migrations/*.sql",
+      "merge_builtin": true,
+      "rule": "迁移：破坏性语句必须可回滚；版本连续。"
+    },
+    {
+      "path": "**/*.py",
+      "rule": "Python 通用：异常不要吞、不要留调试输出。"
+    },
+    {
+      "path": "**/*.json",
+      "rule": "JSON：必须是合法 JSON，键名不要出现拼写歧义。"
+    }
+  ]
+}

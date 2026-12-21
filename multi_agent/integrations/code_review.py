@@ -1,0 +1,1021 @@
+"""代码评审（capability=`reviewer`，action=`review`）—— 只审"这次改了什么"。
+
+和 `auditor/code` 的分工
+------------------------
+    auditor/code   全仓快照，判"领域对不对"（协议↔实现、迁移、经济、验收）
+    reviewer/review  变更集，判"这次改动本身"（语法、密钥、裸 except、调试输出、
+                     规则命中），并且**每个结论都带行号**
+
+为什么单独一层
+--------------
+评审里不能出错的环节（选文件、过滤、分组、定位、去噪）全部是确定性代码，
+模型只在 `llm_review` 回调里做语义判断。默认不回调 -> 0 token、可复算、可卡闸门。
+
+用法
+----
+    from multi_agent.integrations.code_review import review, register
+    out = review({"repo_root": "/path/repo", "mode": "range", "base": "HEAD~1"})
+
+    python -m multi_agent.integrations.code_review --repo . --from HEAD~1 --preview
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+MAX_FILES_PER_GROUP = 10
+SMALL_GROUP_MERGE_LINES = 200
+GREATER_THAN_BUDGET_RATIO = 0.8
+MAX_FILE_CHANGED_LINES = 3000      # 单文件超过就不派（生成物/批量改动）
+LARGE_CHANGE_TOTAL = 800           # 整次改动小于这个行数时不做占比判断
+DEFAULT_CONF = {"include": [], "exclude": [], "rules": []}
+
+SECRET_PATH_RE = re.compile(
+    r"(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.pem|.*\.key|secrets?\.(json|ya?ml)|credentials)$",
+    re.I)
+DEFAULT_EXCLUDE = [
+    (re.compile(r"(^|/)(tests?|__tests__|spec)/"), "test_files"),
+    (re.compile(r"(^|/)(node_modules|vendor|third_party|Plugins|sdk|sdk_src)/"), "vendored_deps"),
+    (re.compile(r"(^|/)(dist|build|out|target|__pycache__|\.venv|\.git)/"), "build_output"),
+    (re.compile(r"(^|/)generated/"), "generated_code"),
+    (re.compile(r"\.min\.(js|css)$"), "minified"),
+    (re.compile(r"\.(lock|snap)$"), "lockfile"),
+    (re.compile(r"(_pb2\.py|\.pb\.go)$"), "generated_proto"),
+    (re.compile(r"(^|/)assets?/"), "game_assets"),
+    (re.compile(r"\.(uasset|umap|prefab|meta|fbx|png|jpg|jpeg|wav|mp3|ogg)$", re.I), "binary_asset"),
+]
+SUPPORTED_EXT = {".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".rs",
+                 ".c", ".h", ".cpp", ".cc", ".cs", ".rb", ".php", ".swift", ".sql",
+                 ".json", ".yaml", ".yml", ".toml", ".md", ".proto", ".sh", ".lua"}
+
+# ── 内置确定性检查：只在这个文件里加规则，不要去改引擎调用方
+BUILTIN_CHECKS: List[Dict[str, Any]] = [
+    {"id": "syntax_error", "severity": "error", "desc": "改动后的文件无法解析"},
+    {"id": "secret_hardcoded", "severity": "error",
+     "pattern": r"(?i)(api[_-]?key|secret|passwd|password|access[_-]?token|private[_-]?key"
+                r"|sk_live_)[\"']?\s*[:=]\s*[\"'][^\"'\s]{8,}",
+     "desc": "硬编码密钥/口令"},
+    {"id": "broad_except", "severity": "error",
+     "pattern": r"except\s*(Exception)?\s*:\s*$",
+     "desc": "裸 except / 吞掉所有异常"},
+    {"id": "debug_print", "severity": "warn", "pattern": r"^\s*print\s*\(",
+     "desc": "调试输出残留（应改用日志）"},
+    {"id": "todo_left", "severity": "info", "pattern": r"(TODO|FIXME|XXX)\b",
+     "desc": "改动里留下 TODO/FIXME"},
+    {"id": "debug_route", "severity": "warn",
+     "pattern": r"@(route|app\.(get|post|put|delete))\([^)]*[\"']/.*debug",
+     "desc": "把 debug 接口暴露成路由"},
+]
+
+
+# ═══════════════════════════════════════════ diff
+@dataclass
+class Hunk:
+    old_start: int
+    old_len: int
+    new_start: int
+    new_len: int
+    lines: List[str] = field(default_factory=list)
+
+
+@dataclass
+class FileDiff:
+    path: str
+    status: str = "M"
+    additions: int = 0
+    deletions: int = 0
+    binary: bool = False
+    hunks: List[Hunk] = field(default_factory=list)
+
+    @property
+    def changed_lines(self) -> int:
+        return self.additions + self.deletions
+
+    def added(self) -> List[Tuple[int, str]]:
+        """[(新侧行号, 内容)]，只取新增行（评审结论要挂在这里）。"""
+        out: List[Tuple[int, str]] = []
+        for h in self.hunks:
+            ln = h.new_start
+            for line in h.lines:
+                tag, body = line[:1], line[1:]
+                if tag == "-":
+                    continue
+                if tag == "+":
+                    out.append((ln, body))
+                ln += 1
+        return out
+
+    def new_side(self) -> List[Tuple[int, str]]:
+        out: List[Tuple[int, str]] = []
+        for h in self.hunks:
+            ln = h.new_start
+            for line in h.lines:
+                tag, body = line[:1], line[1:]
+                if tag == "-":
+                    continue
+                out.append((ln, body))
+                ln += 1
+        return out
+
+
+def _git(root: Path, *args: str) -> str:
+    try:
+        r = subprocess.run(["git", *args], cwd=str(root), capture_output=True,
+                           text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_diff(text: str) -> List[FileDiff]:
+    files: List[FileDiff] = []
+    cur: Optional[FileDiff] = None
+    hunk: Optional[Hunk] = None
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            cur = FileDiff(path="")
+            files.append(cur)
+            hunk = None
+            continue
+        if cur is None:
+            continue
+        if line.startswith("new file mode"):
+            cur.status = "A"
+        elif line.startswith("deleted file mode"):
+            cur.status = "D"
+        elif line.startswith("Binary files ") or line.startswith("GIT binary patch"):
+            cur.binary = True
+        elif line.startswith("+++ b/"):
+            cur.path = line[6:]
+        elif line.startswith("--- a/") and not cur.path:
+            cur.path = line[6:]
+        elif line.startswith("@@"):
+            m = _HUNK_RE.match(line)
+            if m:
+                hunk = Hunk(int(m.group(1)), int(m.group(2) or 1),
+                            int(m.group(3)), int(m.group(4) or 1))
+                cur.hunks.append(hunk)
+        elif hunk is not None and line[:1] in "+- ":
+            hunk.lines.append(line)
+            if line.startswith("+"):
+                cur.additions += 1
+            elif line.startswith("-"):
+                cur.deletions += 1
+    return [f for f in files if f.path]
+
+
+def collect_changes(root: Path, mode: str = "workspace", base: str = "",
+                    head: str = "HEAD") -> Tuple[List[FileDiff], str]:
+    """三种模式，和 `git diff` 的语义一致；无 git / 非仓库时返回空并给原因。"""
+    if not (root / ".git").exists() and not _git(root, "rev-parse", "--git-dir"):
+        return [], "not_a_git_repo"
+    if mode == "range":
+        if not base:
+            return [], "missing_base"
+        if (head or "HEAD") == base:
+            # `--from HEAD` 且不另给终点：等价 `git diff HEAD`（相对该点的工作区改动）
+            return parse_diff(_git(root, "diff", "-U3", base)), ""
+        mb = _git(root, "merge-base", base, head).strip() or base
+        return parse_diff(_git(root, "diff", "-U3", mb, head)), ""
+    if mode == "commit":
+        return parse_diff(_git(root, "show", "--format=", "-U3", base or "HEAD")), ""
+    files = parse_diff(_git(root, "diff", "-U3", "HEAD"))
+    untracked: List[str] = []
+    for line in _git(root, "status", "--porcelain").splitlines():
+        if not line.startswith("?? "):
+            continue
+        rel = line[3:]
+        p = root / rel
+        if p.is_dir():
+            untracked.extend(str(x.relative_to(root)) for x in p.rglob("*")
+                             if x.is_file() and ".git" not in x.parts)
+        elif p.is_file():
+            untracked.append(rel)
+    for rel in untracked:
+        p = root / rel
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        lines = text.splitlines()
+        fd = FileDiff(path=rel, status="A", additions=len(lines))
+        fd.hunks = [Hunk(0, 0, 1, len(lines), ["+" + l for l in lines])]
+        files.append(fd)
+    return files, ""
+
+
+_SINCE_ALIAS = {"today": "midnight", "今天": "midnight",
+               "yesterday": "midnight yesterday", "昨天": "midnight yesterday"}
+
+
+def resolve_since(spec: str) -> str:
+    """把 today / 今天 / yesterday / 7d / YYYY-MM-DD 翻成 git `--since` 表达式。"""
+    s = (spec or "today").strip().lower()
+    if s in _SINCE_ALIAS:
+        return _SINCE_ALIAS[s]
+    if s.endswith("d") and s[:-1].isdigit():
+        return f"{int(s[:-1])} days ago"
+    return s
+
+
+def commits_since(root: Path, spec: str) -> List[Dict[str, Any]]:
+    """按时间窗列提交（新→旧）；没有任何提交就返回空表。"""
+    out = _git(root, "log", f"--since={resolve_since(spec)}",
+               "--format=%H%x09%h%x09%ad%x09%s", "--date=short")
+    rows: List[Dict[str, Any]] = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            rows.append({"sha": parts[0], "short": parts[1],
+                         "date": parts[2], "subject": parts[3]})
+    return rows
+
+
+def collect_since(root: Path, spec: str, head: str = "HEAD",
+                  include_workspace: bool = False
+                  ) -> Tuple[List[FileDiff], str, List[Dict[str, Any]]]:
+    """一段时间内的提交 → 一个合并变更集（最早提交的父 → head）。
+
+    评审要的是"这批提交整体引入了什么"，所以把 N 个提交合成一个 diff，
+    而不是逐提交各出一个结论（逐提交会把同一行的反复修改报三遍）。
+    """
+    commits = commits_since(root, spec)
+    if not commits:
+        return [], "no_commits_since", []
+    oldest = commits[-1]["sha"]
+    base = _git(root, "rev-parse", f"{oldest}^").strip()
+    if not base:                                   # 仓库首个提交：用空树当基线
+        base = _git(root, "hash-object", "-t", "tree", "/dev/null").strip()
+    files = parse_diff(_git(root, "diff", "-U3", base, head))
+    if include_workspace:
+        ws, _ = collect_changes(root, "workspace")
+        seen = {f.path for f in files}
+        files = files + [f for f in ws if f.path not in seen]
+    return files, "", commits
+
+
+# ═══════════════════════════════════════════ 规则（四层）
+def _glob_to_regex(pat: str) -> "re.Pattern[str]":
+    out, i = [], 0
+    while i < len(pat):
+        c = pat[i]
+        if c == "*" and i + 1 < len(pat) and pat[i + 1] == "*":
+            out.append(".*")
+            i += 2
+            if i < len(pat) and pat[i] == "/":
+                out.append("/?")
+                i += 1
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def load_rule_layers(repo_root: Optional[Path], explicit: Optional[Dict[str, Any]] = None
+                     ) -> List[Dict[str, Any]]:
+    """高→低：本次显式 > 仓库 .gameqa/rule.json > 团队 ~/.gameqa/rule.json > 内置。
+
+    内置那层读 `integrations/rules/default_rules.json`（语言 + 游戏域约定）。
+    """
+    layers: List[Dict[str, Any]] = []
+    if explicit:
+        layers.append({**explicit, "name": "explicit"})
+    if repo_root:
+        layers.append({**_read_json(Path(repo_root) / ".gameqa" / "rule.json"),
+                       "name": "project"})
+    home = Path(os.environ.get("GAMEQA_HOME", str(Path.home() / ".gameqa")))
+    layers.append({**_read_json(home / "rule.json"), "name": "team"})
+    layers.append({**_read_json(Path(__file__).parent / "rules" / "default_rules.json"),
+                   "name": "builtin"})
+    return layers
+
+
+def resolve_rule(path: str, layers: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """第一个命中的 pattern 赢；`merge_builtin=True` 时叠加内置规则文本。"""
+    builtin = ""
+    for layer in reversed(layers):                      # 先收集内置
+        for entry in layer.get("rules", []):
+            if _glob_to_regex(entry.get("path", "")).search(path):
+                builtin = entry.get("rule", "")
+                break
+        if builtin:
+            break
+    for layer in layers:
+        for entry in layer.get("rules", []):
+            if _glob_to_regex(entry.get("path", "")).search(path):
+                text = entry.get("rule", "")
+                if entry.get("merge_builtin") and builtin:
+                    text = text + "\n---- builtin ----\n" + builtin
+                return {"layer": layer.get("name"), "rule": text,
+                        "pattern": entry.get("path")}
+    return {"layer": "builtin", "rule": builtin, "pattern": None}
+
+
+# ═══════════════════════════════════════════ 过滤
+def six_gate_filter(files: Sequence[FileDiff], conf: Dict[str, Any]
+                    ) -> Tuple[List[FileDiff], List[Dict[str, Any]]]:
+    include = [_glob_to_regex(g) for g in conf.get("include", [])]
+    exclude = [_glob_to_regex(g) for g in conf.get("exclude", [])]
+    total = sum(max(f.changed_lines, 1) for f in files)
+    kept: List[FileDiff] = []
+    dropped: List[Dict[str, Any]] = []
+
+    def drop(fd: FileDiff, reason: str, detail: str = "") -> None:
+        dropped.append({"path": fd.path, "reason": reason, "detail": detail})
+
+    for fd in files:
+        if fd.binary:
+            drop(fd, "binary"); continue
+        if SECRET_PATH_RE.search(fd.path):
+            drop(fd, "secret_path", "内容不许进模型，include 也不放行"); continue
+        if any(r.search(fd.path) for r in exclude):
+            drop(fd, "user_exclude"); continue
+        bypass = any(r.search(fd.path) for r in include)
+        if not bypass and Path(fd.path).suffix.lower() not in SUPPORTED_EXT:
+            drop(fd, "unsupported_ext", Path(fd.path).suffix or "(无扩展名)"); continue
+        if not bypass:
+            hit = next((why for r, why in DEFAULT_EXCLUDE if r.search(fd.path)), None)
+            if hit:
+                drop(fd, "default_path", hit); continue
+        if fd.status == "D":
+            drop(fd, "deleted"); continue
+        # 绝对预算优先：小仓里唯一改动文件不应因为"占全部改动 81%"就被丢掉
+        if fd.changed_lines > MAX_FILE_CHANGED_LINES:
+            drop(fd, "too_large", f"{fd.changed_lines} 行 > 单文件上限 {MAX_FILE_CHANGED_LINES}")
+            continue
+        if total > LARGE_CHANGE_TOTAL and fd.changed_lines / total > GREATER_THAN_BUDGET_RATIO:
+            drop(fd, "too_large",
+                 f"{fd.changed_lines}/{total} 行 = {fd.changed_lines / total:.0%}；"
+                 f"整次改动过大，单文件独吞预算")
+            continue
+        kept.append(fd)
+    return kept, dropped
+
+
+# ═══════════════════════════════════════════ 分组
+SEMANTIC_BUCKET = [
+    (re.compile(r"^(proto|docs|api)/"), "protocol"),
+    (re.compile(r"^(config|data|resources)/"), "config"),
+    (re.compile(r"^migrations?/"), "migration"),
+    (re.compile(r"^(ops|deploy|ci)/"), "ops"),
+    (re.compile(r"^(server|src|app|pkg|internal)/"), "handler"),
+]
+
+
+def group_files(files: Sequence[FileDiff], grouper: Optional[Callable] = None
+                ) -> List[Dict[str, Any]]:
+    """单文件自成组；2–3 文件且合计 <200 行合并；4+ 文件才问模型，不合法就回退。"""
+    def local() -> List[Dict[str, Any]]:
+        if not files:
+            return []
+        if len(files) == 1:
+            return [{"id": "g1", "files": [files[0].path], "origin": "local",
+                     "reason": "单文件，直接成组"}]
+        total = sum(f.changed_lines for f in files)
+        if len(files) <= 3 and total < SMALL_GROUP_MERGE_LINES:
+            return [{"id": "g1", "files": [f.path for f in files], "origin": "local",
+                     "reason": f"{len(files)} 文件 / {total} 行 < {SMALL_GROUP_MERGE_LINES}，按规则合并"}]
+        buckets: Dict[str, List[str]] = {}
+        for f in files:
+            key = next((k for r, k in SEMANTIC_BUCKET if r.search(f.path)), None)
+            if key is None:                      # 未命中的按顶层目录归桶，不再一股脑进 misc
+                parts = f.path.split("/")
+                key = parts[0] if len(parts) > 1 else "root"
+            buckets.setdefault(key, []).append(f.path)
+        groups: List[Dict[str, Any]] = []
+        for k, v in buckets.items():
+            for i in range(0, len(v), MAX_FILES_PER_GROUP):     # 单组 ≤10，超了切片
+                chunk = v[i:i + MAX_FILES_PER_GROUP]
+                groups.append({"id": f"g{len(groups) + 1}", "files": chunk,
+                               "origin": "local",
+                               "reason": f"桶 {k} 第 {i // MAX_FILES_PER_GROUP + 1} 片"
+                                         f"（{len(v)} 文件，单组上限 {MAX_FILES_PER_GROUP}）"})
+        return groups
+
+    fallback = local()
+    if not grouper or len(files) < 4:
+        return fallback
+    try:
+        cand = grouper(files)
+    except Exception as exc:                     # 模型侧异常不升级为失败
+        return [{**g, "reason": g["reason"] + f"（模型分组异常：{exc}）"} for g in fallback]
+    want = {f.path for f in files}
+    seen: List[str] = []
+    ok = bool(cand)
+    for g in cand or []:
+        if len(g.get("files") or []) > MAX_FILES_PER_GROUP:
+            ok = False
+        seen.extend(g.get("files") or [])
+    if not ok or len(seen) != len(set(seen)) or set(seen) != want:
+        return [{**g, "reason": g["reason"] + "（模型分组不合法，已回退本地规则）"}
+                for g in fallback]
+    return [{**g, "id": g.get("id") or f"g{i}", "origin": g.get("origin") or "model"}
+            for i, g in enumerate(cand or [], 1)]
+
+
+# ═══════════════════════════════════════════ 检查
+def _lineno_of(text: str, needle: str, base_line: int) -> int:
+    if needle in text:
+        return base_line + text[:text.index(needle)].count("\n")
+    return base_line
+
+
+def collect_checks(path: str, layers: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把各层 `rules[].checks` 里 path 匹配的那些收集起来（正则规则，不需要模型）。"""
+    out: List[Dict[str, Any]] = []
+    for layer in layers:
+        for entry in layer.get("rules", []):
+            if not entry.get("checks"):
+                continue
+            pat = entry.get("path") or "**/*"
+            if _glob_to_regex(pat).search(path):
+                for chk in entry["checks"]:
+                    if isinstance(chk, dict) and chk.get("pattern"):
+                        out.append({**chk, "layer": layer.get("name")})
+    return out
+
+
+# CLI / 脚本入口：print 是正常输出，不是"调试残留"（否则一个命令行仓能刷出上百条 warn）
+CLI_PRINT_PATHS = (
+    re.compile(r"(^|/)(cli|__main__|main)\.py$"),
+    re.compile(r"^(scripts|examples|tools|bin|cmd)/"),
+)
+
+
+def _is_cli_path(path: str) -> bool:
+    return any(r.search(path) for r in CLI_PRINT_PATHS)
+
+
+def _check_file(fd: FileDiff, root: Path, rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """对"新增行"跑确定性检查。行号直接来自 diff，天然可锚定。"""
+    findings: List[Dict[str, Any]] = []
+    suffix = Path(fd.path).suffix.lower()
+    added = fd.added()
+
+    if suffix in (".py", ".json"):
+        full = (root / fd.path).read_text(encoding="utf-8", errors="replace") \
+            if (root / fd.path).is_file() else ""
+        if suffix == ".py":
+            try:
+                compile(full, fd.path, "exec")
+            except SyntaxError as e:
+                findings.append({"code": "syntax_error", "severity": "error",
+                                 "message": f"语法错误：{e.msg}", "path": fd.path,
+                                 "start_line": int(e.lineno or 0),
+                                 "existing_code": (e.text or "").strip()})
+        else:
+            try:
+                json.loads(full)
+            except ValueError as e:
+                findings.append({"code": "syntax_error", "severity": "error",
+                                 "message": f"JSON 解析失败：{e}", "path": fd.path,
+                                 "start_line": 0, "existing_code": ""})
+
+    checks = list(BUILTIN_CHECKS) + [r for r in rules if r.get("pattern")]
+    for chk in checks:
+        pat = chk.get("pattern")
+        if not pat:
+            continue
+        scope = chk.get("path")
+        if scope and not _glob_to_regex(scope).search(fd.path):
+            continue
+        try:
+            rx = re.compile(pat)
+        except re.error:
+            continue
+        for ln, text in added:
+            if rx.search(text):
+                findings.append({"code": chk["id"], "severity": chk.get("severity", "warn"),
+                                 "message": chk.get("desc") or chk.get("message") or chk["id"],
+                                 "path": fd.path, "start_line": ln,
+                                 "existing_code": text.strip()})
+    for f in findings:                      # CLI 入口的 print 降级，避免噪声淹没真问题
+        if f["code"] == "debug_print" and _is_cli_path(f["path"]):
+            f["severity"] = "info"
+            f["message"] = "CLI/脚本入口的 print（按规则降为 info）"
+    return findings
+
+
+def _norm(s: str) -> str:
+    return " ".join((s or "").strip().split())
+
+
+def anchor(finding: Dict[str, Any], fd: FileDiff, root: Path) -> Dict[str, Any]:
+    """new 侧 → old 侧 → 全文 → 0。评审结论必须能被开发点开。"""
+    if finding.get("start_line"):
+        return {**finding, "anchor": "diff_new_side",
+                "end_line": finding.get("end_line") or finding["start_line"]}
+    snip = [x for x in (finding.get("existing_code") or "").splitlines() if x.strip()]
+    if snip:
+        want = [_norm(x) for x in snip]
+        for side, anchor_name in ((fd.new_side(), "new_side_scan"),
+                                  (fd.old_side() if hasattr(fd, "old_side") else [], "old_side_scan")):
+            body = [(_norm(s)) for _, s in side]
+            for i in range(len(body) - len(want) + 1):
+                if body[i:i + len(want)] == want:
+                    return {**finding, "start_line": side[i][0],
+                            "end_line": side[i][0] + len(want) - 1, "anchor": anchor_name}
+        f = root / finding["path"]
+        if f.is_file():
+            seq = [(i, l) for i, l in enumerate(
+                f.read_text(encoding="utf-8", errors="replace").splitlines(), 1)]
+            body = [_norm(s) for _, s in seq]
+            for i in range(len(body) - len(want) + 1):
+                if body[i:i + len(want)] == want:
+                    return {**finding, "start_line": seq[i][0],
+                            "end_line": seq[i][0] + len(want) - 1, "anchor": "file_scan"}
+    return {**finding, "start_line": 0, "end_line": 0, "anchor": "unanchored"}
+
+
+def drop_unfounded(findings: List[Dict[str, Any]], diffs: Dict[str, FileDiff]
+                   ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """去噪：论断必须能在本次 diff 里找到依据，找不到就删（只删不增）。"""
+    kept, dropped = [], []
+    for f in findings:
+        fd = diffs.get(f.get("path", ""))
+        if fd is None:
+            dropped.append({**f, "drop_reason": "not_in_change"}); continue
+        flat = " ".join(_norm(l) for _, l in fd.added())
+        ev = _norm(f.get("existing_code") or "")
+        if ev and ev not in flat and f.get("anchor", "").startswith("diff") is False:
+            dropped.append({**f, "drop_reason": "evidence_not_in_diff"}); continue
+        kept.append(f)
+    return kept, dropped
+
+
+# ═══════════════════════════════════════════ 入口
+def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """`reviewer/review`：变更集 → 过滤 → 分组 → 检查 → 锚定 → 去噪 → 回执。
+
+    params
+    ------
+    repo_root   必填
+    mode        workspace（默认）/ commit / range
+    base        commit 的 sha，或 range 的起点
+    head        range 的终点，默认 HEAD
+    rules       显式规则层（dict），优先级最高
+    grouper     可选：语义分组回调（模型）
+    llm_review  可选：语义评审回调，签名 (group, diffs) -> [finding]
+    session_path 可选：JSONL 事件流落盘位置
+    """
+    t0 = time.time()
+    params = params or {}
+    root = Path(params.get("repo_root") or params.get("repo") or "")
+    if not root.is_dir():
+        return {"ok": False, "verdict": "suspect", "action": "review",
+                "findings": [{"code": "no_repo_root", "severity": "error",
+                              "message": "review 需要 repo_root（被审仓目录）",
+                              "path": "", "where": "", "start_line": 0,
+                              "existing_code": ""}],
+                "counts": {"error": 1, "warn": 0, "info": 0}, "stats": {}}
+
+    mode = params.get("mode") or ("since" if params.get("since")
+                                  else ("range" if params.get("base") else "workspace"))
+    commits: List[Dict[str, Any]] = []
+    if mode == "since":
+        files, why, commits = collect_since(root, params.get("since") or "today",
+                                            params.get("head") or "HEAD",
+                                            bool(params.get("include_workspace")))
+    else:
+        files, why = collect_changes(root, mode, params.get("base") or "",
+                                     params.get("head") or "HEAD")
+    layers = load_rule_layers(root, params.get("rules"))
+    conf = next((l for l in layers if l.get("include") or l.get("exclude")), DEFAULT_CONF)
+
+    session = params.get("session_path")
+    def emit(**ev: Any) -> None:
+        if not session:
+            return
+        with open(session, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": round(time.time(), 3), "mode": mode, **ev},
+                                ensure_ascii=False) + "\n")
+
+    emit(event="diff", files=len(files), paths=[f.path for f in files], reason=why,
+         commits=[c["short"] for c in commits])
+    kept, excluded = six_gate_filter(files, conf)
+    emit(event="filter", kept=[f.path for f in kept], excluded=excluded)
+    diffs = {f.path: f for f in kept}
+
+    rules_by_file: Dict[str, Dict[str, Any]] = {}
+    for fd in kept:
+        r = resolve_rule(fd.path, layers)
+        rules_by_file[fd.path] = r
+        emit(event="rule", path=fd.path, layer=r["layer"], pattern=r["pattern"])
+
+    groups = group_files(kept, params.get("grouper"))
+    emit(event="grouping", groups=[{"id": g["id"], "files": g["files"],
+                                    "origin": g["origin"]} for g in groups])
+
+    llm = params.get("llm_review")
+    llm_note = ""
+    workers = max(1, min(int(params.get("concurrency") or 4), len(groups) or 1))
+
+    def run_group(g: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+        """一个组的工作单元：确定性检查 + 可选语义回调。组之间互不共享状态。"""
+        gd = {x: diffs[x] for x in g["files"] if x in diffs}
+        out: List[Dict[str, Any]] = []
+        for fd in gd.values():
+            out.extend(_check_file(fd, root, collect_checks(fd.path, layers)))
+        extra: List[Dict[str, Any]] = []
+        note = ""
+        if callable(llm):
+            try:
+                for f in (llm(g, gd) or []):
+                    if isinstance(f, dict) and f.get("path"):
+                        extra.append({**f, "origin": "llm"})
+            except Exception as exc:          # 单组语义失败不影响其他组
+                note = f"llm_review 失败（组 {g['id']}）：{exc}"
+        return out, extra, note
+
+    findings: List[Dict[str, Any]] = []
+    extras: List[Dict[str, Any]] = []
+    if len(groups) > 1 and workers > 1:
+        # 组级并行：线程池。审计是 IO/模型等待为主，线程足够；CPU 再加进程见 instances
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for out, extra, note in pool.map(run_group, groups):   # map 保序 -> 结果确定
+                findings.extend(out)
+                extras.extend(extra)
+                if note:
+                    llm_note = note
+    else:
+        for g in groups:
+            out, extra, note = run_group(g)
+            findings.extend(out)
+            extras.extend(extra)
+            if note:
+                llm_note = note
+
+    if llm and not callable(llm):
+        llm_note = "llm_review 不是可调用对象"
+    if not llm:
+        llm_note = "未配置 llm_review 回调（0 token 模式，仅确定性检查）"
+
+    findings, dropped = drop_unfounded(findings + extras, diffs)
+    anchored = [anchor(f, diffs[f["path"]], root) for f in findings
+                if f.get("path") in diffs and f.get("origin") != "llm"]
+    anchored += [anchor(f, diffs[f["path"]], root) for f in findings
+                 if f.get("origin") == "llm" and f.get("path") in diffs]
+    for f in anchored:
+        f["where"] = f"{f['path']}:{f['start_line']}" if f["start_line"] else f["path"]
+        f["evidence"] = {"existing_code": f.get("existing_code", ""),
+                         "anchor": f.get("anchor")}
+
+    anchored.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
+                                 f.get("code") or ""))
+    counts = {"error": sum(1 for f in anchored if f["severity"] == "error"),
+              "warn": sum(1 for f in anchored if f["severity"] == "warn"),
+              "info": sum(1 for f in anchored if f["severity"] == "info")}
+    verdict = "fail" if counts["error"] else ("suspect" if counts["warn"] else "pass")
+    unanchored = sum(1 for f in anchored if not f["start_line"])
+
+    emit(event="result", verdict=verdict, counts=counts,
+         unanchored=unanchored, dropped=len(dropped))
+    note_parts = []
+    if why:
+        note_parts.append(why)
+    if not files:
+        note_parts.append("没有变更（工作区干净、基线为空，或时间窗内没有提交）")
+    note_parts.append(llm_note)
+
+    return {
+        "ok": True, "action": "review", "mode": mode,
+        "verdict": verdict, "decision": verdict,
+        "counts": counts,
+        "findings": anchored,
+        "dropped": dropped,
+        "files": [{"path": f.path, "status": f.status, "changed_lines": f.changed_lines,
+                   "rule_layer": rules_by_file.get(f.path, {}).get("layer")} for f in kept],
+        "excluded": excluded,
+        "groups": groups,
+        "unanchored": unanchored,
+        "notes": note_parts,
+        "commits": commits,
+        "stats": {"files": len(files), "reviewed": len(kept),
+                  "groups": len(groups), "findings": len(anchored),
+                  "dropped": len(dropped), "unanchored": unanchored,
+                  "group_workers": workers,
+                  "elapsed_s": round(time.time() - t0, 2)},
+    }
+
+
+# ── 三段式：plan（列出组）→ 每组一次 review_group（可 foreach 扇出）→ merge
+def _resolve_window(params: Dict[str, Any], root: Path
+                    ) -> Tuple[List[FileDiff], str, List[Dict[str, Any]], str]:
+    """把 mode/base/since 归一成 (files, why, commits, mode)。三段式各段都用它，保证同一口径。"""
+    mode = params.get("mode") or ("since" if params.get("since")
+                                  else ("range" if params.get("base") else "workspace"))
+    if mode == "since":
+        files, why, commits = collect_since(root, params.get("since") or "today",
+                                            params.get("head") or "HEAD",
+                                            bool(params.get("include_workspace")))
+        return files, why, commits, mode
+    files, why = collect_changes(root, mode, params.get("base") or "",
+                                 params.get("head") or "HEAD")
+    return files, why, [], mode
+
+
+def plan_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
+                ) -> Dict[str, Any]:
+    """`reviewer/plan`：只做"审谁、怎么分组"，不跑检查（便宜，可单独给 preview）。"""
+    params = params or {}
+    root = Path(params.get("repo_root") or "")
+    if not root.is_dir():
+        return {"ok": False, "action": "plan", "groups": [], "error": "no_repo_root"}
+    files, why, commits, mode = _resolve_window(params, root)
+    layers = load_rule_layers(root, params.get("rules"))
+    conf = next((l for l in layers if l.get("include") or l.get("exclude")), DEFAULT_CONF)
+    kept, excluded = six_gate_filter(files, conf)
+    groups = group_files(kept, params.get("grouper"))
+    for g in groups:                       # 组里带上 mode 口径，下游不用再猜
+        g["mode"] = mode
+        g["base"] = params.get("base") or ""
+        g["since"] = params.get("since") or ""
+    # 拓扑由数据决定，不写死在角色配置里：分片数 = 组数，归并必须单独一步
+    topology = {
+        "shards": len(groups),
+        "merge": "separate_step" if groups else "none",
+        "max_parallel": min(int(params.get("max_parallel") or 4), len(groups) or 1),
+        "reason": "分片数来自本次分组结果，不是 instances；instances 只是并发容量",
+    }
+    return {"ok": True, "action": "plan", "mode": mode, "commits": commits,
+            "groups": groups, "excluded": excluded, "topology": topology,
+            "notes": [why] if why else [],
+            "stats": {"files": len(files), "reviewed": len(kept), "groups": len(groups)}}
+
+
+def review_group(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
+                 ) -> Dict[str, Any]:
+    """`reviewer/review_group`：只审给定的一组文件。无共享状态，可并行扇出。"""
+    params = params or {}
+    root = Path(params.get("repo_root") or "")
+    want = set(params.get("files") or [])
+    if not root.is_dir() or not want:
+        return {"ok": False, "action": "group", "findings": [],
+                "counts": {"error": 0, "warn": 0, "info": 0},
+                "error": "no_repo_root" if not root.is_dir() else "no_files"}
+    t0 = time.time()
+    files, why, commits, mode = _resolve_window(params, root)
+    diffs = {f.path: f for f in files if f.path in want}
+    layers = load_rule_layers(root, params.get("rules"))
+    findings: List[Dict[str, Any]] = []
+    for fd in diffs.values():
+        findings.extend(_check_file(fd, root, collect_checks(fd.path, layers)))
+    note = ""
+    llm = params.get("llm_review")
+    if callable(llm):
+        try:
+            for f in (llm({"id": params.get("group_id") or "g", "files": sorted(want)},
+                          diffs) or []):
+                if isinstance(f, dict) and f.get("path"):
+                    findings.append({**f, "origin": "llm"})
+        except Exception as exc:           # 单组失败不拖垮整批
+            note = f"llm_review 失败：{exc}"
+    elif llm:
+        note = "llm_review 不是可调用对象"
+    kept, dropped = drop_unfounded(findings, diffs)
+    anchored = [anchor(f, diffs[f["path"]], root) for f in kept]
+    anchored.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
+                                 f.get("code") or ""))
+    for f in anchored:
+        f["where"] = f"{f['path']}:{f['start_line']}" if f["start_line"] else f["path"]
+        f["evidence"] = {"existing_code": f.get("existing_code", ""),
+                         "anchor": f.get("anchor")}
+    counts = {"error": sum(1 for f in anchored if f["severity"] == "error"),
+              "warn": sum(1 for f in anchored if f["severity"] == "warn"),
+              "info": sum(1 for f in anchored if f["severity"] == "info")}
+    return {"ok": True, "action": "group", "group_id": params.get("group_id"),
+            "mode": mode, "files": sorted(want), "commits": commits,
+            "findings": anchored, "dropped": dropped, "counts": counts,
+            "unanchored": sum(1 for f in anchored if not f["start_line"]),
+            "stats": {"files": len(diffs), "findings": len(anchored),
+                      "elapsed_s": round(time.time() - t0, 3)},
+            "notes": [note] if note else []}
+
+
+def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
+                 ) -> Dict[str, Any]:
+    """`reviewer/merge`：把各组的 findings 去重合并成一次评审回执（verdict 在此定）。"""
+    params = params or {}
+    items = params.get("groups") or []
+    if isinstance(items, dict):
+        items = [items]
+    findings: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    commits: List[Dict[str, Any]] = []
+    failed: List[Any] = []
+    for it in items:
+        r = it.get("result") if isinstance(it, dict) and "result" in it else it
+        if not isinstance(r, dict):
+            continue
+        if not r.get("ok"):
+            failed.append(r.get("group_id"))
+            continue
+        findings.extend(r.get("findings") or [])
+        dropped.extend(r.get("dropped") or [])
+        notes.extend(r.get("notes") or [])
+        commits = commits or (r.get("commits") or [])
+    seen, uniq = set(), []
+    for f in findings:
+        key = (f.get("code"), f.get("path"), f.get("start_line"))
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(f)
+    uniq.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
+                             f.get("code") or ""))
+    counts = {"error": sum(1 for f in uniq if f["severity"] == "error"),
+              "warn": sum(1 for f in uniq if f["severity"] == "warn"),
+              "info": sum(1 for f in uniq if f["severity"] == "info")}
+    verdict = "fail" if counts["error"] else ("suspect" if counts["warn"] else "pass")
+    return {"ok": True, "action": "merge", "mode": params.get("mode") or "",
+            "verdict": verdict, "decision": verdict, "counts": counts,
+            "findings": uniq, "dropped": dropped, "commits": commits,
+            "groups": len([i for i in items if isinstance(i, dict)]),
+            "failed_groups": failed, "notes": [n for n in dict.fromkeys(notes) if n],
+            "unanchored": sum(1 for f in uniq if not f["start_line"]),
+            "stats": {"groups": len(items), "findings": len(uniq),
+                      "dropped": len(dropped),
+                      "unanchored": sum(1 for f in uniq if not f["start_line"])}}
+
+
+def merge_into_audit(audit: Dict[str, Any], code: Dict[str, Any]) -> Dict[str, Any]:
+    """把评审结论并进审计回执：保持 gate/report 不用改就能看到。"""
+    if not isinstance(code, dict) or not code.get("ok"):
+        return audit
+    out = dict(audit or {})
+    findings = list(out.get("findings") or [])
+    existing = {(f.get("code"), f.get("where")) for f in findings if isinstance(f, dict)}
+    added = 0
+    for f in code.get("findings") or []:
+        key = (f.get("code"), f.get("where"))
+        if key in existing:
+            continue
+        findings.append(f)
+        added += 1
+    if not added:
+        out["review_merged"] = 0
+        return out
+    out["findings"] = findings
+    counts = {"error": sum(1 for f in findings if f.get("severity") == "error"),
+              "warn": sum(1 for f in findings if f.get("severity") == "warn"),
+              "info": sum(1 for f in findings if f.get("severity") == "info")}
+    out["counts"] = counts
+    out["verdict"] = "fail" if counts["error"] else ("suspect" if counts["warn"] else "pass")
+    out["decision"] = out["verdict"]
+    out["review_merged"] = added
+    return out
+
+
+# ═══════════════════════════════════════════ 注册 + CLI
+def run_action(action: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
+               ) -> Dict[str, Any]:
+    if action in ("review", "diff", "pr"):
+        return review(params, ctx)
+    if action in ("plan", "groups"):
+        return plan_review(params, ctx)
+    if action in ("group", "review_group"):
+        return review_group(params, ctx)
+    if action in ("merge", "merge_review"):
+        return merge_review(params, ctx)
+    raise ValueError(f"reviewer 不支持的动作：{action}")
+
+
+REVIEW_ACTIONS: Tuple[str, ...] = ("review", "plan", "review_group", "merge")
+
+
+def register(runtime: Any, capability: str = "reviewer") -> None:
+    """把 `reviewer/review` 挂到一个 Agent 上（框架注册，项目只声明角色）。"""
+    for action in REVIEW_ACTIONS:
+        runtime.add_handler(capability, action,
+                            (lambda a: (lambda p, c: run_action(a, p, c)))(action))
+
+
+def _print_report(out: Dict[str, Any], json_mode: bool, label: str = "") -> None:
+    if json_mode:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    head = f"[{out['verdict'].upper()}]"
+    if label:
+        head += f" {label}"
+    print(f"{head} {out['stats'].get('reviewed', 0)} 文件 / "
+          f"{len(out.get('findings') or [])} 条发现（error {out['counts']['error']}、"
+          f"warn {out['counts']['warn']}、未定位 {out.get('unanchored', 0)}）")
+    if out.get("commits"):
+        print(f"  时间窗内 {len(out['commits'])} 个提交：")
+        for c in out["commits"][:12]:
+            print(f"    {c['short']} {c['date']} {c['subject']}")
+    for f in out.get("findings") or []:
+        where = f.get("where") or f.get("path") or "(未知位置)"
+        print(f"  {where:<34} {str(f.get('severity')):<5} {str(f.get('code')):<16} "
+              f"{f.get('message')}")
+    for n in out.get("notes") or []:
+        print(f"  note: {n}")
+
+
+def _preview(repo: Path, params: Dict[str, Any]) -> int:
+    mode = params.get("mode") or ("since" if params.get("since")
+                                  else ("range" if params.get("base") else "workspace"))
+    if mode == "since":
+        files, why, commits = collect_since(repo, params.get("since") or "today",
+                                           params.get("head") or "HEAD",
+                                           bool(params.get("include_workspace")))
+    else:
+        files, why = collect_changes(repo, mode, params.get("base") or "",
+                                     params.get("head") or "HEAD")
+        commits = []
+    layers = load_rule_layers(repo, params.get("rules"))
+    conf = next((l for l in layers if l.get("include") or l.get("exclude")), DEFAULT_CONF)
+    kept, excluded = six_gate_filter(files, conf)
+    tag = f"{len(commits)} 个提交" if commits else "变更"
+    print(f"会审 {len(kept)} / {tag} {len(files)} 文件" + (f"（{why}）" if why else ""))
+    for f in kept:
+        print(f"  {f.path:<40} {f.status}  {f.changed_lines:>5} 行")
+    for x in excluded:
+        print(f"  排除 {x['path']:<36} {x['reason']:<14} {x['detail']}")
+    print("tokens = 0")
+    return 0
+
+
+def _main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI：`--repo` 可重复（一次扫多个仓），`--today`/`--since` 扫时间窗内的提交。"""
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m multi_agent.integrations.code_review")
+    ap.add_argument("--repo", action="append", default=None,
+                    help="被审仓目录，可重复：--repo a --repo b")
+    ap.add_argument("--from", dest="base", default="")
+    ap.add_argument("--to", dest="head", default="HEAD")
+    ap.add_argument("--since", default="", help="today / yesterday / 7d / YYYY-MM-DD")
+    ap.add_argument("--today", action="store_true", help="等价 --since today")
+    ap.add_argument("--include-workspace", action="store_true",
+                    help="时间窗模式下一并审未提交改动")
+    ap.add_argument("--mode", default="",
+                    choices=["", "workspace", "commit", "range", "since"])
+    ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--rule", default="")
+    ap.add_argument("--session", default="")
+    args = ap.parse_args(list(argv) if argv is not None else None)
+
+    repos = [Path(x) for x in (args.repo or ["."])]
+    since = args.since or ("today" if args.today else "")
+    params: Dict[str, Any] = {"mode": args.mode or "", "base": args.base,
+                              "head": args.head, "since": since,
+                              "include_workspace": bool(args.include_workspace)}
+    if args.rule:
+        try:
+            params["rules"] = json.loads(Path(args.rule).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"规则文件读不了：{exc}")
+            return 2
+    if args.session:
+        params["session_path"] = args.session
+
+    exit_code = 0
+    collected: List[Dict[str, Any]] = []
+    for repo in repos:
+        label = str(repo) if len(repos) > 1 else ""
+        if len(repos) > 1 and not args.json:
+            print(f"===== {repo} =====")
+        if args.preview:
+            exit_code |= _preview(repo, params)
+            continue
+        out = review({**params, "repo_root": str(repo)})
+        out["repo"] = str(repo)
+        if len(repos) > 1 and args.json:
+            collected.append(out)                 # 多仓 JSON 必须是数组，不能是两段对象
+        else:
+            _print_report(out, args.json, label)
+        if (out.get("counts") or {}).get("error"):
+            exit_code = 1
+    if collected:
+        print(json.dumps(collected, ensure_ascii=False, indent=2))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
