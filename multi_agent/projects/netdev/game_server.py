@@ -80,13 +80,34 @@ GAME_SERVER_PIPELINE: Dict[str, Any] = {
          "params": {"payload": "${steps.dev.result}", "kind": "dev_bundle"},
          "depends_on": ["dev"]},
 
+        # 7.5) 评审员三段式：plan 列组 → foreach 扇出并行审组 → merge 合并（去重定 verdict）。
+        #      默认 0 token；组与组之间无共享状态，所以能像 OCR 那样"一组一个子任务"。
+        {"name": "review_plan", "capability": "reviewer", "action": "plan",
+         "params": {"repo_root": "${params.repo_root}",
+                    "mode": "${params.review_mode}"},
+         "depends_on": ["pack"], "timeout_s": 120},
+
+        {"name": "review", "capability": "reviewer", "action": "review_group",
+         "foreach": {"from": "${steps.review_plan.result.groups}", "as": "group", "max": 20},
+         "params": {"repo_root": "${params.repo_root}",
+                    "mode": "${params.review_mode}",
+                    "files": "${group.files}",
+                    "group_id": "${group.id}"},
+         "depends_on": ["review_plan"], "timeout_s": 300},
+
+        {"name": "review_merge", "capability": "reviewer", "action": "merge",
+         "params": {"groups": "${steps.review.result}",
+                    "mode": "${params.review_mode}"},
+         "depends_on": ["review"], "timeout_s": 120},
+
         # 7) 审计官：读文档/协议/代码/迁移/配置，出 verdict + findings
         {"name": "audit", "capability": "auditor", "action": "code",
          "params": {"repo_root": "${params.repo_root}",
                     "doc_root": "${params.doc_root}",
                     "ticket": "${steps.plan.result}",
-                    "level": "${params.audit_level}"},
-         "depends_on": ["pack"], "timeout_s": 600},
+                    "level": "${params.audit_level}",
+                    "code_findings": "${steps.review_merge.result}"},
+         "depends_on": ["pack", "review_merge"], "timeout_s": 600},
 
         # 8) 风控官：容量 + 回放 + 回滚 + 灰度 + 经济 → 闸门
         {"name": "gate", "capability": "server_risk", "action": "gate",
@@ -294,6 +315,10 @@ class GameServerProject(Project):
         "ticket_id": "gs-demo",
         "out_dir": os.path.join(_EXAMPLES, "out"),
         "audit_level": "rule",
+        # 评审员：审 dev 的未提交改动（worktree 里 review_mode=workspace）；
+        # review_session 给路径才落 JSONL 事件流
+        "review_mode": "workspace",
+        "review_session": None,
         "max_workstreams": MAX_WORKSTREAMS,
         "capacity": {"expected_ccu": 4200, "ccu_limit": 5000,
                      "tick_budget_ms": 50, "p99_tick_ms": 38},
@@ -323,6 +348,9 @@ class GameServerProject(Project):
                  "经理/监理：把分片压成送审件、记送审台账（框架实现）"),
         RoleSpec("auditor", ["code", "test_plan"],
                  "审计官：按文档/协议审代码、迁移、配置；按接口规范生成测试用例（框架实现）"),
+        RoleSpec("reviewer", ["plan", "review_group", "merge", "review"],
+                 "评审员：plan 列组 → review_group 并行审组（foreach 扇出）→ merge 合并；"
+                 "只审本次变更集，默认 0 token"),
         RoleSpec("server_risk", ["gate", "capacity", "replay"],
                  "风控官：容量/确定性回放/回滚/灰度/经济闸门（框架实现）"),
         RoleSpec("report", ["build"],
@@ -446,6 +474,7 @@ class GameServerProject(Project):
         from ...integrations.game_server_risk import register as register_server_risk
         from ...integrations.game_server_spec import register_spec, register_test_plan
         from ...integrations.logger import register as register_logger
+        from ...integrations.code_review import register as register_review
 
         register_supervisor(runtime, client=client)   # pack / ledger 零 token
         register_logger(runtime)                      # logger/record|status|resolve（0 token）
@@ -453,6 +482,7 @@ class GameServerProject(Project):
         register_server_risk(runtime)                 # server_risk/gate|capacity|replay
         register_spec(runtime)                        # producer/spec_check（前置门）
         register_test_plan(runtime)                   # auditor/test_plan（用例 + 可选模型）
+        register_review(runtime)                      # reviewer/review（变更集代码评审）
 
 
 def _hash(text: str) -> str:
