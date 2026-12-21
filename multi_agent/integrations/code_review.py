@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -609,6 +610,35 @@ def drop_unfounded(findings: List[Dict[str, Any]], diffs: Dict[str, FileDiff]
     return kept, dropped
 
 
+def _in_daemonic_process() -> bool:
+    """daemon 进程不能再 fork 子进程（会抛 AssertionError），进程池必须避开。"""
+    import multiprocessing as mp
+    return bool(mp.current_process().daemon)
+
+
+# auto 的进程池门槛：低于这个规模，进程启动 + pickle 开销会吃掉并行收益（实测 4 组时更慢）
+PROCESS_MIN_GROUPS = 8
+PROCESS_MIN_LINES = 5000
+
+
+def _pick_group_executor(mode: str, has_llm: bool, groups: List[Dict[str, Any]],
+                         diffs: Dict[str, FileDiff]) -> Tuple[str, str]:
+    """选组级执行器，返回 (executor, note)；note 写进 stats.executor_note，便于对账。"""
+    if has_llm:
+        note = "llm_review 回调不可跨进程 pickle，已改用线程池" if mode == "process" else ""
+        return "thread", note
+    if mode == "thread":
+        return "thread", ""
+    if _in_daemonic_process():
+        return "thread", "daemonic 进程内不能创建子进程，已改用线程池"
+    if mode == "process":
+        return "process", ""
+    lines = sum(fd.changed_lines for fd in diffs.values())
+    if len(groups) >= PROCESS_MIN_GROUPS and lines >= PROCESS_MIN_LINES:
+        return "process", ""
+    return "thread", "变更集较小（组数或行数未达进程池门槛），auto 用线程池"
+
+
 def _run_group_process(payload: Tuple[str, Dict[str, Any], Dict[str, FileDiff],
                                   List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """进程池 worker：只跑确定性检查。参数必须可 pickle（root 用字符串）。"""
@@ -693,6 +723,8 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     workers = max(1, min(int(params.get("concurrency") or 4), len(groups) or 1))
     executor_mode = str(params.get("executor") or "auto").strip().lower()
     if executor_mode not in ("auto", "process", "thread", "serial"):
+        warnings.warn(f"未知 executor={executor_mode!r}，已按 auto 处理",
+                      RuntimeWarning, stacklevel=2)
         executor_mode = "auto"
 
     def run_group(g: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
@@ -715,17 +747,20 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     findings: List[Dict[str, Any]] = []
     extras: List[Dict[str, Any]] = []
     has_llm = callable(llm)
+    executor_note = ""
     if len(groups) > 1 and workers > 1 and executor_mode != "serial":
-        if executor_mode in ("auto", "process") and not has_llm:
-            # 默认多进程：每个 group 独立的确定性检查工作单元交给进程池。
+        group_executor, executor_note = _pick_group_executor(executor_mode, has_llm,
+                                                             groups, diffs)
+        if group_executor == "process":
+            # 每组只带自己的 diff：整份 diffs 重复 pickle 会让并行收益被序列化吃掉
             from concurrent.futures import ProcessPoolExecutor
-            payloads = [(str(root), g, diffs, layers) for g in groups]
+            payloads = [(str(root), g, {x: diffs[x] for x in g["files"] if x in diffs}, layers)
+                        for g in groups]
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 for out in pool.map(_run_group_process, payloads):   # map 保序 -> 结果确定
                     findings.extend(out)
-            group_executor = "process"
         else:
-            # 有语义回调（不可跨进程 pickle）或显式要求线程时用线程池。
+            # 语义回调不可跨进程 pickle；daemon 进程也不能建子进程，统一走线程。
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for out, extra, note in pool.map(run_group, groups):   # map 保序 -> 结果确定
@@ -793,6 +828,7 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
                   "dropped": len(dropped), "unanchored": unanchored,
                   "group_workers": workers,
                   "group_executor": group_executor,
+                  "executor_note": executor_note,
                   "elapsed_s": round(time.time() - t0, 2)},
     }
 
