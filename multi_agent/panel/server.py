@@ -5,10 +5,14 @@
     GET  /                管理页面
     GET  /healthz         存活
     GET  /api/overview    计数 + Hub 状态 + 模式表
-    GET  /api/panel       整份清单（Agent/角色/技能/知识库/模型/任务/模板）
+    GET  /api/panel       整份清单（Agent/角色/技能/知识库/模型/任务/模板/能力目录）
+    GET  /api/catalog     可派能力目录（含模型、槽位、角色自我上报）
+    GET  /api/orchestrations       编排记录列表
+    GET  /api/orchestration/<id>   单次编排（计划/节点状态/归并结果）
     POST /api/claim       {role, agent}        认领角色
     POST /api/release     {role}               释放
-    POST /api/dispatch    {role, action, params, agent}  派活
+    POST /api/dispatch    {role, action, params, agent, idempotency_key}  派活
+    POST /api/orchestrate {goal, template_id, params, wait, ...}  有模板直派/无模板拆分编排
     POST /api/roles       {name, agent, actions, ...}    建角色（写 overlay）
     POST /api/reload      重载 profile
 
@@ -167,6 +171,19 @@ def _make_handler(state: PanelState, token: Optional[str],
                     task_id = path.split("/api/task/", 1)[1].strip()
                     res = st.task_graph(task_id)
                     return self._send(200 if res.get("ok") else 404, res)
+                if path == "/api/catalog":
+                    cat = st.catalog()
+                    from .orchestrate import dispatchable_catalog
+                    return self._send(200, {"ok": True, "catalog": cat,
+                                            "dispatchable_actions": dispatchable_catalog(cat)})
+                if path == "/api/orchestrations":
+                    snap = st.snapshot()
+                    return self._send(200, {"ok": True,
+                                            "orchestrations": snap.get("orchestrations") or []})
+                if path.startswith("/api/orchestration/"):
+                    run_id = path.split("/api/orchestration/", 1)[1].strip()
+                    res = st.orchestration(run_id)
+                    return self._send(200 if res.get("ok") else 404, res)
                 if path == "/api/overview":
                     snap = st.snapshot()
                     return self._send(200, {"ok": True, "profile": snap["profile"],
@@ -204,8 +221,26 @@ def _make_handler(state: PanelState, token: Optional[str],
                                       str(body.get("action") or ""),
                                       body.get("params") or {},
                                       str(body.get("agent") or ""),
-                                      str(body.get("model_kind") or ""))
+                                      str(body.get("model_kind") or ""),
+                                      str(body.get("idempotency_key") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/orchestrate":
+                    wait = body.get("wait", True)
+                    if isinstance(wait, str):
+                        wait = wait.lower() not in ("0", "false", "no")
+                    res = st.orchestrate(
+                        str(body.get("goal") or ""),
+                        body.get("params") if isinstance(body.get("params"), dict) else {},
+                        str(body.get("template_id") or ""),
+                        wait=bool(wait),
+                        poll_interval=float(body.get("poll_interval") or 0.15),
+                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        idempotency_key=str(body.get("idempotency_key") or ""))
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") in ("plan_invalid", "no_capability",
+                                                   "agent_offline", "template_missing",
+                                                   "state_persist_failed") else 400)
+                    return self._send(status, res)
                 if path == "/api/roles":
                     res = st.create_role(body)
                     return self._send(200 if res.get("ok") else 409, res)

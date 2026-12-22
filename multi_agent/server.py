@@ -133,8 +133,19 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
                 return
             try:
                 if path == "/v1/agents":
-                    self._send(200, {"agents": [r.as_dict() for r in hub.registry.list()],
+                    self._send(200, {"agents": hub.agent_dicts(),
                                      "stats": hub.stats()})
+                elif path == "/v1/receipts":
+                    limit = int(query.get("limit", ["100"])[0])
+                    method = query.get("method", [None])[0]
+                    self._send(200, {"receipts": hub.store.receipts(limit, method)})
+                elif path.startswith("/v1/receipts/"):
+                    rid = path.split("/")[3]
+                    rec = hub.store.receipt(rid)
+                    if rec is None:
+                        self._error(404, "not_found", f"receipt {rid} 不存在")
+                    else:
+                        self._send(200, rec)
                 elif path == "/v1/tasks":
                     limit = int(query.get("limit", ["50"])[0])
                     state = query.get("state", [None])[0]

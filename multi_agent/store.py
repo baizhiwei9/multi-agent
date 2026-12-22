@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -13,6 +14,22 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 TERMINAL_STATES = ("succeeded", "failed", "timeout", "canceled")
+
+
+class IdempotencyConflict(ValueError):
+    """同一个 idempotency_key 被用于不同 capability/action/params 等载荷。"""
+
+
+def payload_fingerprint(capability: str, action: str, params: Dict[str, Any],
+                        labels: Optional[Dict[str, Any]] = None,
+                        timeout_s: float = 60, max_retries: int = 0) -> str:
+    body = {
+        "capability": capability, "action": action, "params": params or {},
+        "labels": labels or {}, "timeout_s": float(timeout_s),
+        "max_retries": int(max_retries),
+    }
+    blob = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -30,7 +47,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_s REAL NOT NULL DEFAULT 60,
     max_retries INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL,
-    updated REAL NOT NULL
+    updated REAL NOT NULL,
+    request_fingerprint TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
@@ -42,6 +60,16 @@ CREATE TABLE IF NOT EXISTS task_events (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_task_events ON task_events(task_id, id);
+CREATE TABLE IF NOT EXISTS mutation_receipts (
+    request_id TEXT PRIMARY KEY,
+    method TEXT NOT NULL,
+    payload_hash TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'completed',
+    receipt TEXT,
+    created REAL NOT NULL,
+    updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_receipts_method ON mutation_receipts(method, updated DESC);
 """
 
 
@@ -53,6 +81,9 @@ class TaskStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "request_fingerprint" not in cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN request_fingerprint TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -63,25 +94,30 @@ class TaskStore:
     def create(self, *, capability: str, action: str, params: Dict[str, Any],
                timeout_s: float = 60, max_retries: int = 0,
                idempotency_key: Optional[str] = None,
-               labels: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], bool]:
-        """返回 (task, created)。命中幂等键时 created=False 且返回原任务。"""
+               labels: Optional[Dict[str, Any]] = None,
+               request_id: Optional[str] = None) -> tuple[Dict[str, Any], bool]:
+        """返回 (task, created)。命中幂等键时校验载荷；不一致抛 IdempotencyConflict。"""
         now = time.time()
         task_id = "t_" + uuid.uuid4().hex[:16]
+        fp = payload_fingerprint(capability, action, params or {}, labels or {},
+                                 timeout_s, max_retries)
         with self._lock:
             if idempotency_key:
                 row = self._conn.execute(
                     "SELECT * FROM tasks WHERE idempotency_key=?", (idempotency_key,)
                 ).fetchone()
                 if row:
+                    self._check_fp(row, fp, idempotency_key)
                     return _row_to_task(row), False
             try:
                 self._conn.execute(
                     """INSERT INTO tasks (id, capability, action, params, labels, state,
-                       attempts, idempotency_key, timeout_s, max_retries, created, updated)
-                       VALUES (?,?,?,?,?,'queued',0,?,?,?,?,?)""",
+                       attempts, idempotency_key, timeout_s, max_retries, created, updated,
+                       request_fingerprint)
+                       VALUES (?,?,?,?,?,'queued',0,?,?,?,?,?,?)""",
                     (task_id, capability, action, json.dumps(params, ensure_ascii=False),
                      json.dumps(labels or {}, ensure_ascii=False), idempotency_key,
-                     float(timeout_s), int(max_retries), now, now),
+                     float(timeout_s), int(max_retries), now, now, fp),
                 )
                 self._conn.commit()
             except sqlite3.IntegrityError:
@@ -89,8 +125,15 @@ class TaskStore:
                     "SELECT * FROM tasks WHERE idempotency_key=?", (idempotency_key,)
                 ).fetchone()
                 if row:
+                    self._check_fp(row, fp, idempotency_key)
                     return _row_to_task(row), False
                 raise
+            self._record_receipt_locked(
+                method="submit", request_id=request_id or idempotency_key or task_id,
+                payload_hash=fp, status="completed",
+                receipt={"task_id": task_id, "capability": capability,
+                         "action": action, "idempotency_key": idempotency_key,
+                         "created": True})
             # "created" 事件必须与 INSERT 同处一把锁：否则别的线程可以在
             # 这里与本连接交错 execute/commit，sqlite 会报
             # "cannot commit - no transaction is active"。
@@ -99,6 +142,56 @@ class TaskStore:
                 "timeout_s": float(timeout_s), "max_retries": int(max_retries),
             })
         return self.get(task_id), True  # type: ignore[return-value]
+
+    def _check_fp(self, row: sqlite3.Row, fp: str, key: str) -> None:
+        old = row["request_fingerprint"]
+        if old and old != fp:
+            raise IdempotencyConflict(
+                f"幂等键 {key!r} 已绑定不同载荷（capability/action/params 不一致）")
+
+    # ---------- 持久化回执（幂等/重放/恢复审计） ----------
+    def _record_receipt_locked(self, *, method: str, request_id: str,
+                               payload_hash: str = "", status: str = "completed",
+                               receipt: Optional[Dict[str, Any]] = None) -> None:
+        now = time.time()
+        rec = json.dumps(receipt or {}, ensure_ascii=False)
+        self._conn.execute(
+            """INSERT INTO mutation_receipts
+               (request_id, method, payload_hash, status, receipt, created, updated)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(request_id) DO UPDATE SET
+                 method=excluded.method, payload_hash=excluded.payload_hash,
+                 status=excluded.status, receipt=excluded.receipt,
+                 updated=excluded.updated""",
+            (request_id, method, payload_hash, status, rec, now, now))
+        self._conn.commit()
+
+    def record_receipt(self, *, method: str, request_id: str,
+                       payload_hash: str = "", status: str = "completed",
+                       receipt: Optional[Dict[str, Any]] = None) -> None:
+        with self._lock:
+            self._record_receipt_locked(method=method, request_id=request_id,
+                                        payload_hash=payload_hash, status=status,
+                                        receipt=receipt)
+
+    def receipt(self, request_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM mutation_receipts WHERE request_id=?", (request_id,)
+            ).fetchone()
+        return _row_to_receipt(row) if row else None
+
+    def receipts(self, limit: int = 100, method: Optional[str] = None) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM mutation_receipts"
+        args: List[Any] = []
+        if method:
+            sql += " WHERE method=?"
+            args.append(method)
+        sql += " ORDER BY updated DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [_row_to_receipt(r) for r in rows]
 
     def add_event(self, task_id: str, event: str, detail: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
@@ -224,6 +317,22 @@ def _set_clause(fields: Dict[str, Any]) -> tuple[List[str], List[Any]]:
     sets.append("updated=?")
     values.append(time.time())
     return ", ".join(sets), values
+
+
+def _row_to_receipt(row: sqlite3.Row) -> Dict[str, Any]:
+    try:
+        receipt = json.loads(row["receipt"]) if row["receipt"] else {}
+    except ValueError:
+        receipt = {}
+    return {
+        "request_id": row["request_id"],
+        "method": row["method"],
+        "payload_hash": row["payload_hash"],
+        "status": row["status"],
+        "receipt": receipt,
+        "created": row["created"],
+        "updated": row["updated"],
+    }
 
 
 def _row_to_task(row: sqlite3.Row) -> Dict[str, Any]:

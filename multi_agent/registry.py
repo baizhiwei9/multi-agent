@@ -22,6 +22,10 @@ MIN_TTL_S = 5.0
 MAX_TTL_S = 600.0
 
 
+class RegistryPersistError(RuntimeError):
+    """注册表落盘失败。注册类变更必须让调用方知道，不能静默丢。"""
+
+
 @dataclass
 class AgentRecord:
     agent_id: str
@@ -32,6 +36,10 @@ class AgentRecord:
     last_seen: float = field(default_factory=time.time)
     registered_at: float = field(default_factory=time.time)
     meta: Dict[str, Any] = field(default_factory=dict)
+    model: str = ""
+    model_kind: str = ""
+    models: List[str] = field(default_factory=list)
+    slots: int = 1
 
     def alive(self, now: Optional[float] = None) -> bool:
         return (now or time.time()) - self.last_seen <= self.ttl_s
@@ -56,6 +64,10 @@ class AgentRecord:
             "alive": self.alive(now),
             "registered_at": self.registered_at,
             "meta": self.meta,
+            "model": self.model,
+            "model_kind": self.model_kind,
+            "models": list(self.models),
+            "slots": self.slots,
         }
 
 
@@ -66,6 +78,7 @@ class Registry:
         self._lock = threading.RLock()
         self._rr: Dict[Tuple[str, str], int] = {}
         self._persist = Path(persist_path) if persist_path else None
+        self.last_persist_error: Optional[str] = None
         if self._persist and self._persist.exists():
             self._load()
 
@@ -75,18 +88,37 @@ class Registry:
         ttl = _clamp_ttl(manifest.get("ttl_s", self._default_ttl))
         with self._lock:
             old = self._agents.get(agent_id)
+            roles = []
+            for role in manifest.get("roles") or []:
+                r = dict(role)
+                r.setdefault("want_to_do", [])
+                r.setdefault("can_do", [])
+                roles.append(r)
             rec = AgentRecord(
                 agent_id=agent_id,
-                roles=manifest["roles"],
+                roles=roles,
                 endpoint=str(manifest.get("endpoint") or ""),
                 labels=dict(manifest.get("labels") or {}),
                 ttl_s=ttl,
                 last_seen=time.time(),
                 registered_at=old.registered_at if old else time.time(),
                 meta=dict(manifest.get("meta") or {}),
+                model=str(manifest.get("model") or ""),
+                model_kind=str(manifest.get("model_kind") or ""),
+                models=list(manifest.get("models") or []),
+                slots=max(1, int(manifest.get("slots")
+                                or manifest.get("capacity") or 1)),
             )
             self._agents[agent_id] = rec
-            self._save_locked()
+            try:
+                self._save_locked()
+            except RegistryPersistError:
+                # 落盘失败就回滚内存，不能让调用方以为注册成功、重启后却消失
+                if old is not None:
+                    self._agents[agent_id] = old
+                else:
+                    self._agents.pop(agent_id, None)
+                raise
             return rec
 
     def heartbeat(self, agent_id: str) -> bool:
@@ -94,26 +126,38 @@ class Registry:
             rec = self._agents.get(agent_id)
             if not rec:
                 return False
+            prev = rec.last_seen
             rec.last_seen = time.time()
-            self._save_locked()
+            try:
+                self._save_locked()
+            except RegistryPersistError:
+                rec.last_seen = prev
+                raise
             return True
 
     def deregister(self, agent_id: str) -> bool:
         with self._lock:
-            existed = self._agents.pop(agent_id, None) is not None
-            if existed:
-                self._save_locked()
-            return existed
+            old = self._agents.pop(agent_id, None)
+            if old is not None:
+                try:
+                    self._save_locked()
+                except RegistryPersistError:
+                    self._agents[agent_id] = old
+                    raise
+            return old is not None
 
     def sweep(self) -> List[str]:
         """清掉过期 Agent，返回被清掉的 id。"""
         now = time.time()
         with self._lock:
             dead = [aid for aid, rec in self._agents.items() if not rec.alive(now)]
-            for aid in dead:
-                self._agents.pop(aid, None)
-            if dead:
-                self._save_locked()
+            removed = {aid: self._agents.pop(aid) for aid in dead}
+            if removed:
+                try:
+                    self._save_locked()
+                except RegistryPersistError:
+                    self._agents.update(removed)
+                    raise
             return dead
 
     # ---------- 读 ----------
@@ -163,12 +207,19 @@ class Registry:
             return
         data = {"version": 1, "agents": [rec.as_dict() for rec in self._agents.values()]}
         tmp = self._persist.with_suffix(self._persist.suffix + ".tmp")
-        try:
-            tmp.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self._persist)
-        except OSError:
-            pass
+        last: Optional[Exception] = None
+        for _ in range(2):
+            try:
+                tmp.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+                tmp.replace(self._persist)
+                self.last_persist_error = None
+                return
+            except OSError as e:
+                last = e
+        self.last_persist_error = f"{type(last).__name__}: {last}"
+        raise RegistryPersistError(self.last_persist_error)
 
     def _load(self) -> None:
         try:
@@ -187,6 +238,10 @@ class Registry:
                     last_seen=float(item.get("last_seen") or 0),
                     registered_at=float(item.get("registered_at") or now),
                     meta=item.get("meta") or {},
+                    model=str(item.get("model") or ""),
+                    model_kind=str(item.get("model_kind") or ""),
+                    models=list(item.get("models") or []),
+                    slots=max(1, int(item.get("slots") or 1)),
                 )
             except (KeyError, TypeError, ValueError):
                 continue

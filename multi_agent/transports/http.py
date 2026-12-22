@@ -22,7 +22,12 @@ class HttpTransport(Transport):
         c = self.client
         if method == "hub.register":
             return c.register(p["agent_id"], p["roles"], p.get("endpoint", ""),
-                              p.get("labels"), p.get("ttl_s", 60))
+                              p.get("labels"), p.get("ttl_s", 60),
+                              model=p.get("model", ""),
+                              model_kind=p.get("model_kind", ""),
+                              models=p.get("models"),
+                              slots=p.get("slots", p.get("capacity")),
+                              meta=p.get("meta"))
         if method == "hub.heartbeat":
             return c.heartbeat(p["agent_id"])
         if method == "hub.agents":

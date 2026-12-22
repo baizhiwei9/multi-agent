@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, List
 
 VERSION = 1
 
@@ -64,6 +64,30 @@ def envelope(type_: str, **fields: Any) -> Dict[str, Any]:
     return msg
 
 
+def _self_report_list(role_name: str, field: str, value: Any) -> List[str]:
+    """角色自报字段：want_to_do / can_do。只用于编排选人，不授予派活权限。
+
+    允许字符串数组，也容忍 `{"text"/"description"/"name": ...}` 形状方便模型输出；
+    统一归一化成字符串数组。缺省为 []。
+    """
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ProtocolError(f"role[{role_name}].{field} 必须是数组")
+    out: List[str] = []
+    for item in value:
+        if isinstance(item, dict):
+            text = item.get("text") or item.get("description") or item.get("name") or ""
+            text = str(text).strip()
+        elif isinstance(item, str):
+            text = item.strip()
+        else:
+            raise ProtocolError(f"role[{role_name}].{field} 的元素必须是字符串或对象")
+        if text:
+            out.append(text)
+    return out
+
+
 def validate_role(role: Any) -> Dict[str, Any]:
     if not isinstance(role, dict):
         raise ProtocolError("role 必须是对象")
@@ -76,11 +100,14 @@ def validate_role(role: Any) -> Dict[str, Any]:
     for a in actions:
         if not isinstance(a, str) or not a.strip():
             raise ProtocolError(f"role[{name}] 的 action 必须是非空字符串")
-    return {
+    out = {
         "name": name.strip(),
         "actions": [a.strip() for a in actions],
         "description": str(role.get("description") or ""),
+        "want_to_do": _self_report_list(name, "want_to_do", role.get("want_to_do")),
+        "can_do": _self_report_list(name, "can_do", role.get("can_do")),
     }
+    return out
 
 
 def validate(msg: Any) -> Dict[str, Any]:
@@ -109,6 +136,22 @@ def validate(msg: Any) -> Dict[str, Any]:
             raise ProtocolError("ttl_s 必须是数字")
         if "labels" in msg and not isinstance(msg["labels"], dict):
             raise ProtocolError("labels 必须是对象")
+        if "endpoint" in msg and not isinstance(msg["endpoint"], str):
+            raise ProtocolError("endpoint 必须是字符串")
+        for key in ("model", "model_kind"):
+            if key in msg and msg[key] is not None and not isinstance(msg[key], str):
+                raise ProtocolError(f"{key} 必须是字符串")
+        if "models" in msg and msg["models"] is not None:
+            if not isinstance(msg["models"], list) or not all(
+                    isinstance(x, str) and x.strip() for x in msg["models"]):
+                raise ProtocolError("models 必须是非空字符串数组")
+        slots = msg.get("slots", msg.get("capacity"))
+        if slots is not None:
+            if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
+                raise ProtocolError("slots/capacity 必须是正整数")
+            msg["slots"] = int(slots)
+        if "meta" in msg and msg["meta"] is not None and not isinstance(msg["meta"], dict):
+            raise ProtocolError("meta 必须是对象")
 
     elif t == "task":
         if not isinstance(msg["task_id"], str) or not msg["task_id"]:

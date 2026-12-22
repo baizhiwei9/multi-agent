@@ -108,6 +108,25 @@ PANEL_HTML = r"""<!doctype html>
 <h2>团队派活 <span class="count">派给团队经理，由经理往下拆；派完点任务上的 DAG 看调用图</span></h2>
 <div class="box" id="teamDispatch"></div>
 
+<h2>无模板编排 <span class="count">没有模板时先拆 DAG → 校验 → 按注册能力派活 → 统一归并</span></h2>
+<div class="box">
+  <div class="form">
+    <label style="flex:1;min-width:260px">目标
+      <input id="oGoal" placeholder="例：分析今日半导体板块资金面并给出结论">
+    </label>
+    <label>模板（可选）
+      <select id="oTemplate"><option value="">（无模板：自动拆单）</option></select>
+    </label>
+    <label style="flex:1;min-width:200px">参数（JSON）
+      <input id="oParams" class="mono" value='{}'>
+    </label>
+    <button class="primary" onclick="orchestrateGoal()">编排执行</button>
+    <button onclick="load()">刷新状态</button>
+  </div>
+  <div class="sub muted">有模板直接派给模板经理；无模板走规划档拆图并校验，再按能力目录的模型/槽位/自我上报名单派发。</div>
+  <div id="orchRuns" style="margin-top:8px"></div>
+</div>
+
 <h2>Agent 小组 <span class="count" id="agentsCount"></span></h2>
 <div class="grid" id="agents"></div>
 
@@ -135,6 +154,8 @@ PANEL_HTML = r"""<!doctype html>
     <label>动作（逗号分隔）<input id="rActions" placeholder="argue"></label>
     <label>模型档（可选）<select id="rModel"></select></label>
     <label>标题<input id="rTitle" placeholder="资金面分析师"></label>
+    <label>想做（逗号分隔）<input id="rWant" placeholder="资金面分析"></label>
+    <label>能做（逗号分隔）<input id="rCan" placeholder="研报解读"></label>
     <button onclick="createRole()">创建</button>
   </div>
 </div>
@@ -263,12 +284,21 @@ function renderAgents(agents) {
                               : '<span class="muted">未注册进程</span>';
     const idle = a.alive ? (a.idle ? '<span class="ok">空闲可接活</span>' : '<span class="warn">占用中</span>') : "";
     const claim = a.claim || {};
+    const slot = a.registered
+      ? `<span class="badge">槽位 ${esc(a.in_use || 0)}/${esc(a.slots || 0)} · 可用 ${esc(a.available_slots || 0)}</span>`
+      : "";
+    const liveModel = (a.live && (a.live.model || (a.live.models || []).length))
+      ? `<div class="sub">注册模型：${esc(a.live.model || "-")}${a.live.model_kind ? " · " + esc(a.live.model_kind) : ""}
+          ${(a.live.models || []).length ? " · [" + esc(a.live.models.join("、")) + "]" : ""}</div>`
+      : "";
     return `<div class="card">
       <h3>${esc(a.title || a.id)} <code class="muted">${esc(a.id)}</code>
         ${live} ${idle}
         ${a.manager ? `<span class="badge">经理 ${esc(a.manager)}</span>` : ""}
         <span class="badge">认领${claim.enabled ? "开" : "关"} · 上限 ${claim.max_inflight || 1}</span>
+        ${slot}
       </h3>
+      ${liveModel}
       <div class="sub">${roles.length} 个角色 · ${(a.skills || []).length} 个技能 ·
         ${(a.knowledge || []).length} 个知识库 · ${a.deployable ? '<span class="ok">可派活</span>' : '<span class="bad">有角色不可派活</span>'}</div>
       <div class="roles">${roles.map(r => roleRow(r, a.id)).join("") || '<span class="muted">没有角色</span>'}</div>
@@ -296,6 +326,10 @@ function renderForms(d) {
     `<option value="${esc(a.id)}">${esc(a.id)} · ${esc(a.title || "")}</option>`).join("");
   $("rModel").innerHTML = '<option value="">（继承 Agent / 默认）</option>' +
     (d.models || []).map(m => `<option value="${esc(m.key)}">${esc(m.key)} · ${esc(m.model || "未填模型")}</option>`).join("");
+  if ($("oTemplate")) {
+    $("oTemplate").innerHTML = '<option value="">（无模板：自动拆单）</option>' +
+      (d.templates || []).map(t => `<option value="${esc(t.id)}">${esc(t.title || t.id)} · ${esc(t.capability)}/${esc(t.action)}</option>`).join("");
+  }
 }
 
 function renderMounts(d) {
@@ -303,8 +337,12 @@ function renderMounts(d) {
     const m = r.effective_model;
     const mk = m ? `${esc(m.model)} <span class="muted">${esc(m.kind === "think" ? "思考" : "判别")}${m.reasoning ? "·开思考" : ""}</span>` : '<span class="bad">无</span>';
     const ok = r.deployable || {};
+    const reports = [];
+    if ((r.want_to_do || []).length) reports.push("想做：" + r.want_to_do.map(esc).join("、"));
+    if ((r.can_do || []).length) reports.push("能做：" + r.can_do.map(esc).join("、"));
     return `<tr>
-      <td><b>${esc(r.name)}</b><div class="muted">${esc((r.actions || []).join("/"))}</div></td>
+      <td><b>${esc(r.name)}</b><div class="muted">${esc((r.actions || []).join("/"))}</div>
+        ${reports.length ? `<div class="muted" style="font-size:12px">${reports.join(" · ")}</div>` : ""}</td>
       <td><code>${esc(r.agent || "-")}</code></td>
       <td>${mk}<div class="muted">档位 ${esc(r.deployable && r.deployable.model_key || "-")}</div></td>
       <td>${(r.effective_skills || []).map(s => `<span class="chip">${esc(s)}</span>`).join(" ") || '<span class="muted">-</span>'}</td>
@@ -381,7 +419,7 @@ function renderTeamDispatch(d) {
   const idle = d.idle_agents || [];
   let html = idle.length
     ? `<div class="sub">空闲可接活：${idle.map(a =>
-        `<span class="chip" title="${esc((a.models || []).map(m => `${m.key}=${m.model || "未填"}`).join("; "))}">${esc(a.title || a.id)} · ${esc((a.roles || []).join("/"))} · ${esc((a.models || []).map(m => `${m.key}(${m.kind === "think" ? "思考" : "判别"})`).join("/") || (a.model_kinds || []).join("/"))}</span>`
+        `<span class="chip" title="${esc((a.models || []).map(m => `${m.key}=${m.model || "未填"}`).join("; "))}">${esc(a.title || a.id)} · ${esc((a.roles || []).join("/"))} · ${esc((a.models || []).map(m => `${m.key}(${m.kind === "think" ? "思考" : "判别"})`).join("/") || (a.model_kinds || []).join("/"))} · 可用 ${esc(a.available_slots || 0)}/${esc(a.slots || 0)}</span>`
       ).join(" ")}</div>`
     : '<div class="sub muted">当前没有在线的空闲团队（或 Hub 上的 Agent id 与 profile 团队 id 不一致）</div>';
   const teams = agents.filter(a => a.manager);
@@ -413,6 +451,39 @@ function renderTeamDispatch(d) {
     </div>`;
   }).join("") + '</div>';
   $("teamDispatch").innerHTML = html;
+}
+
+function renderOrchestrations(d) {
+  const runs = (d.orchestrations || []).slice().reverse();
+  const box = $("orchRuns");
+  if (!box) return;
+  if (!runs.length) {
+    box.innerHTML = '<span class="muted">还没有编排记录。填目标直接“编排执行”，或选模板按原经理链路直派。</span>';
+    return;
+  }
+  box.innerHTML = runs.slice(0, 8).map(r => {
+    const nodes = r.nodes || {};
+    const nodeRows = (r.plan && r.plan.nodes || []).map(n => {
+      const s = nodes[n.id] || {};
+      return `<tr><td class="mono">${esc(n.id)}</td>
+        <td><code>${esc(n.capability || "")}/${esc(n.action || "")}</code></td>
+        <td>${esc(s.state || "pending")}${s.error ? ` · <span class="bad">${esc(s.error).slice(0, 60)}</span>` : ""}</td></tr>`;
+    }).join("");
+    const merged = r.merge || {};
+    const src = r.mode === "template" ? "模板直派" : (r.plan_source || "");
+    return `<div class="card" style="margin-top:6px">
+      <h3>${esc(r.goal || r.id)} <code class="muted">${esc(r.id)}</code>
+        <span class="chip">${esc(r.state || "")}</span>
+        <span class="chip">${esc(src)}</span>
+        ${r.plan_degraded ? `<span class="warn">降级：${esc(r.plan_reason || "")}</span>` : ""}
+      </h3>
+      <div class="muted mono">round ${esc(r.round || "")} · ${esc(r.created ? new Date(r.created * 1000).toLocaleString() : "")}
+        ${r.note ? " · " + esc(r.note) : ""}${r.error ? " · " + esc(r.error) : ""}</div>
+      ${r.persistence_error ? `<div class="bad">状态落盘失败：${esc(r.persistence_error)}</div>` : ""}
+      ${nodeRows ? `<table style="margin-top:6px"><thead><tr><th>节点</th><th>能力/动作</th><th>状态</th></tr></thead><tbody>${nodeRows}</tbody></table>` : ""}
+      ${r.output ? `<details style="margin-top:6px" open><summary>归并结果（${esc(merged.source || "")}）</summary><pre style="white-space:pre-wrap">${esc(r.output)}</pre></details>` : ""}
+    </div>`;
+  }).join("");
 }
 
 function closeDag() { $("dagModal").style.display = "none"; }
@@ -559,7 +630,7 @@ async function load() {
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
-    renderTables(d); renderModes();
+    renderOrchestrations(d); renderTables(d); renderModes();
   } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
 }
 async function post(path, body) {
@@ -591,10 +662,25 @@ function dispatchTemplate(agentId, templateId) {
                          params: t.params || {}, agent: agentId,
                          model_kind: t.model_kind || ""});
 }
+async function orchestrateGoal() {
+  let params = {};
+  try { params = JSON.parse($("oParams").value || "{}"); }
+  catch (e) { return toast("参数不是合法 JSON：" + e.message, true); }
+  try {
+    const r = await api("/api/orchestrate", {
+      goal: $("oGoal").value.trim(), template_id: $("oTemplate").value,
+      params, wait: false,
+    });
+    toast(r.mode === "template" ? "已按模板直派" : ("已提交编排：" + ((r.run || {}).id || "")));
+    await load();
+  } catch (e) { toast("编排失败：" + e.message, true); }
+}
 function createRole() {
   post("/api/roles", {name: $("rName").value.trim(), agent: $("rAgent").value,
                       actions: $("rActions").value, model: $("rModel").value,
-                      title: $("rTitle").value});
+                      title: $("rTitle").value,
+                      want_to_do: $("rWant") ? $("rWant").value : "",
+                      can_do: $("rCan") ? $("rCan").value : ""});
 }
 const reloadProfile = () => post("/api/reload", {});
 function openLatestDag() {

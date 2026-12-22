@@ -30,6 +30,37 @@ agent 启动 → 声明 roles=[{name, actions}] → Hub 注册表
 
 ---
 
+## 1.1 注册：模型 / 槽位 / 角色自报
+
+一次 `register` 对应一个在线 runtime 实例（也就是一个可派席位）。除 `roles` 外可带：
+
+```json
+{
+  "agent_id": "worker-a",
+  "model": "deepseek-v4", "model_kind": "think",
+  "models": ["deepseek-v4", "claude-sonnet"],
+  "slots": 3,
+  "meta": {"host": "gpu-1"},
+  "roles": [{
+    "name": "research", "actions": ["brief"],
+    "want_to_do": ["调研行业"], "can_do": ["写摘要", "画图"]
+  }]
+}
+```
+
+- `slots`（别名 `capacity`）：该实例同时能接多少任务，默认等于 runtime `concurrency`；
+  Hub 在 `/v1/agents`、`/rpc hub.agents`、`/api/panel` 返回 `in_use` 与
+  `available_slots`，`stats` 汇总 `slots_total/slots_available`；
+- 选人优先有空槽的实例，其次负载比例 `in_use/slots` 最低，平局轮转；标签定向
+  `labels.agent_id` 仍然优先且不会因为满槽丢任务；
+- 模型字段是**注册元数据**：`model` / `model_kind` / `models` 供调度与面板展示，
+  不替代调用方自身的模型配置；要扩容就是多启 `AgentRuntime` 实例（或多角色注册
+  到不同 runtime），每个实例可以报不同模型与槽位；
+- 角色自报 `want_to_do` / `can_do` 只进注册表与能力目录，方便选人/规划；
+  **不会**变成可派 `actions`，没有 handler 的动作仍不能派。
+
+---
+
 ## 2. 核心概念：能力 = 角色名 + 动作
 
 Hub 的选人键是 `capability(=role.name) + action`。所以要按"业务口径"路由，

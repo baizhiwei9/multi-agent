@@ -81,6 +81,13 @@ class Coordinator:
         self._by_name: Dict[str, Dict[str, Dict[str, Any]]] = {}   # reflow 要回流图
         self._suffix: Dict[str, str] = {}                          # 幂等后缀
         self._lock = threading.RLock()
+        self._persist_lock = threading.RLock()
+        self._persist_status: Dict[str, Any] = {
+            "ok": True, "pending": False, "error": "", "failures": 0,
+            "last_attempt": 0.0, "last_success": 0.0, "unsaved": [],
+        }
+        self._flush_thread: Optional[threading.Thread] = None
+        self._flush_wake = threading.Event()
         # 防偷懒判定入口：纯代码，读 step["guard"]，不调模型
         self._guard = GUARD
 
@@ -132,7 +139,13 @@ class Coordinator:
             run["steps"][step["name"]] = {"state": "pending"}
         with self._lock:
             self._runs[run_id] = run
-        self._persist(run)
+        try:
+            # 建 run 的首次落盘是硬要求：失败就明确报错，不能假装已启动
+            self._persist(run, strict=True)
+        except Exception:
+            with self._lock:
+                self._runs.pop(run_id, None)
+            raise
         threading.Thread(target=self._execute, args=(run_id, copy.deepcopy(spec)),
                          name=f"run-{run_id}", daemon=True).start()
         return self._snapshot(run_id)
@@ -240,11 +253,15 @@ class Coordinator:
     def status(self, run_id: str) -> Dict[str, Any]:
         with self._lock:
             if run_id in self._runs:
-                return copy.deepcopy(self._runs[run_id])
+                out = copy.deepcopy(self._runs[run_id])
+                out["persistence"] = self.persistence_status()
+                return out
         if self.db:
             rec = self.db.read("pipeline_runs", run_id)
             if rec.get("found"):
-                return rec["value"]
+                out = rec["value"]
+                out["persistence"] = self.persistence_status()
+                return out
         raise KeyError(run_id)
 
     def list_runs(self, limit: int = 20) -> List[Dict[str, Any]]:
@@ -1002,6 +1019,7 @@ class Coordinator:
                     self._runs[run_id] = run
             if run is None:
                 raise KeyError(f"没有这个 run：{run_id}")
+            original_run = copy.deepcopy(run)
             state = run.get("state")
             if state not in TERMINAL + ("paused",) and not (state == "running" and force):
                 raise ValueError(f"run {run_id} 还在 {state}，不能 resume"
@@ -1034,7 +1052,12 @@ class Coordinator:
             run["state"] = "running"
             run["updated"] = time.time()
             snap = copy.deepcopy(run)
-        self._persist(snap)
+        try:
+            self._persist(snap, strict=True)
+        except Exception:
+            with self._lock:
+                self._runs[run_id] = original_run
+            raise
         threading.Thread(target=self._execute,
                          args=(run_id, copy.deepcopy(spec)),
                          kwargs={"resume": True},
@@ -1381,21 +1404,107 @@ class Coordinator:
                 snap = copy.deepcopy(self._runs[run_id])
             self._persist(snap)
 
-    def _persist(self, run: Dict[str, Any]) -> None:
+    def _persist(self, run: Dict[str, Any], *, strict: bool = False) -> bool:
+        """把 run 快照写入 DB；失败不再静默吞掉。
+
+        - 普通 checkpoint 失败：保留内存状态、记录错误与待补写 run_id，
+          由后台重试线程补写；下一次成功写入会清掉 pending。
+        - `strict=True`（start/resume 的初始快照）：失败直接抛错，调用方回滚。
+        - 返回是否写入成功。
+        """
         if not self.db:
-            return
+            return True
+        run_id = str(run.get("run_id") or "")
         try:
-            self.db.write("pipeline_runs", run["run_id"], run)
+            self.db.write("pipeline_runs", run_id, run)
             self.db.append("pipeline_events", {
-                "run_id": run["run_id"], "state": run["state"],
+                "run_id": run_id, "state": run["state"],
                 "pipeline": run["pipeline"], "ts": run["updated"],
             })
-        except Exception:  # noqa: BLE001
-            pass  # DB 不可用时不影响编排，状态仍在内存
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"
+            with self._persist_lock:
+                st = self._persist_status
+                st["ok"] = False
+                st["error"] = err
+                st["failures"] = int(st.get("failures") or 0) + 1
+                st["last_attempt"] = time.time()
+                if strict:
+                    # start/resume 失败会回滚内存 run，不能把已回滚的 run 留在
+                    # unsaved 里让后台线程反复重试一个不存在的状态。
+                    st["pending"] = bool(st.get("unsaved"))
+                else:
+                    st["pending"] = True
+                    if run_id and run_id not in st["unsaved"]:
+                        st["unsaved"].append(run_id)
+            with self._lock:
+                cur = self._runs.get(run_id)
+                if isinstance(cur, dict):
+                    cur["persistence_error"] = err
+            if strict:
+                raise RuntimeError(f"run 快照落盘失败：{err}") from e
+            self._wake_flush()
+            return False
+        with self._persist_lock:
+            st = self._persist_status
+            now = time.time()
+            st["ok"] = True
+            st["last_attempt"] = now
+            st["last_success"] = now
+            st["error"] = ""
+            st["failures"] = 0
+            if run_id in st["unsaved"]:
+                st["unsaved"] = [x for x in st["unsaved"] if x != run_id]
+            st["pending"] = bool(st["unsaved"])
+        return True
+
+    def flush_pending(self) -> Dict[str, Any]:
+        """重试所有待补写的 run 快照，返回当前落盘状态。"""
+        with self._persist_lock:
+            ids = list(self._persist_status.get("unsaved") or [])
+        for rid in ids:
+            with self._lock:
+                cur = self._runs.get(rid)
+                snap = copy.deepcopy(cur) if isinstance(cur, dict) else None
+            if snap is None:
+                with self._persist_lock:
+                    self._persist_status["unsaved"] = [
+                        x for x in self._persist_status["unsaved"] if x != rid]
+                continue
+            snap.pop("persistence_error", None)
+            self._persist(snap, strict=False)
+        return self.persistence_status()
+
+    def persistence_status(self) -> Dict[str, Any]:
+        with self._persist_lock:
+            return copy.deepcopy(self._persist_status)
+
+    def _wake_flush(self) -> None:
+        with self._persist_lock:
+            if self._flush_thread is not None and self._flush_thread.is_alive():
+                return
+            self._flush_thread = threading.Thread(
+                target=self._flush_loop, name="persist-retry", daemon=True)
+            self._flush_thread.start()
+
+    def _flush_loop(self) -> None:
+        delay = 2.0
+        while True:
+            with self._persist_lock:
+                st = self._persist_status
+                if not st.get("pending"):
+                    self._flush_thread = None
+                    return
+                fails = int(st.get("failures") or 0)
+            time.sleep(min(delay * max(1, fails), 30.0))
+            self.flush_pending()
+            delay = min(delay * 1.5, 30.0)
 
     def _snapshot(self, run_id: str) -> Dict[str, Any]:
         with self._lock:
-            return copy.deepcopy(self._runs[run_id])
+            out = copy.deepcopy(self._runs[run_id])
+        out["persistence"] = self.persistence_status()
+        return out
 
     def _render_pipeline_map(self, run_id: str, by_name: Dict[str, Dict[str, Any]],
                              spec: Dict[str, Any]) -> None:

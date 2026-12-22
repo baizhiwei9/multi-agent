@@ -13,14 +13,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
+import uuid
 from collections import deque
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from . import protocol
 from .registry import Registry
-from .store import TERMINAL_STATES, TaskStore
+from .store import IdempotencyConflict, TERMINAL_STATES, TaskStore, payload_fingerprint
 
 
 class Hub:
@@ -32,6 +35,7 @@ class Hub:
         self._cv = threading.Condition()
         self._waiters: Dict[str, threading.Event] = {}
         self._lock = threading.RLock()
+        self._rr: Dict[str, int] = {}
 
     # ---------------- 任务 ----------------
     def submit(self, *, capability: str, action: str, params: Optional[Dict[str, Any]] = None,
@@ -45,11 +49,15 @@ class Hub:
             # 用 ProtocolError 是为了 HTTP 映射 400、RPC 映射 -32602。
             raise protocol.ProtocolError("labels 必须是对象")
         timeout_s = max(0.5, float(timeout_s))
-        task, created = self.store.create(
-            capability=capability, action=action, params=params or {},
-            timeout_s=timeout_s, max_retries=max(0, int(max_retries)),
-            idempotency_key=idempotency_key, labels=labels or {},
-        )
+        try:
+            task, created = self.store.create(
+                capability=capability, action=action, params=params or {},
+                timeout_s=timeout_s, max_retries=max(0, int(max_retries)),
+                idempotency_key=idempotency_key, labels=labels or {},
+                request_id=None,
+            )
+        except IdempotencyConflict as e:
+            raise protocol.ProtocolError(str(e)) from None
         if created:
             ev = threading.Event()
             with self._lock:
@@ -109,11 +117,23 @@ class Hub:
             task = self.store.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            fp = _result_fp(task_id, agent_id, ok, result, error)
+            rid = f"result:{task_id}:{task.get('agent_id') or agent_id}:{task['attempts']}"
             if task["state"] in TERMINAL_STATES:
+                self.store.record_receipt(
+                    method="result", request_id=rid, payload_hash=fp,
+                    status="ignored_terminal",
+                    receipt={"task_id": task_id, "agent_id": agent_id,
+                             "state": task["state"], "applied": False})
                 return task  # 迟到的结果直接忽略，避免覆盖终态
             if task["state"] != "assigned":
                 # 已超时回到 queued（换人重试）或还没派出去：旧结果一律丢弃，
                 # 防止上一轮的迟到结果把重试中的任务误判为成功。
+                self.store.record_receipt(
+                    method="result", request_id=rid, payload_hash=fp,
+                    status="ignored_not_assigned",
+                    receipt={"task_id": task_id, "agent_id": agent_id,
+                             "state": task["state"], "applied": False})
                 return task
             if task["agent_id"] and task["agent_id"] != agent_id:
                 raise PermissionError(f"任务 {task_id} 不属于 {agent_id}")
@@ -130,6 +150,11 @@ class Hub:
                     task_id, expect, state="failed", agent_id=agent_id,
                     error=error or {"code": "handler_error",
                                     "message": "agent 返回失败"})
+            self.store.record_receipt(
+                method="result", request_id=rid, payload_hash=fp,
+                status="applied" if written else "ignored_cas_lost",
+                receipt={"task_id": task_id, "agent_id": agent_id,
+                         "state": (task or {}).get("state"), "applied": bool(written)})
             ev = self._waiters.get(task_id)
             if written and ev:
                 ev.set()
@@ -180,8 +205,7 @@ class Hub:
                 return
             if attempts > task["max_retries"]:
                 break
-            agent = self.registry.next(task["capability"], task["action"],
-                                       exclude=tried, labels=task["labels"])
+            agent = self._pick_agent(task, tried)
             if agent is None:
                 break
             tried.add(agent.agent_id)
@@ -234,6 +258,35 @@ class Hub:
         self.store.update(task_id, state="failed", error=err)
         ev.set()
 
+    def _pick_agent(self, task: Dict[str, Any], tried: set):
+        """按注册的并发槽位选人：优先空闲槽位，其次负载最低。
+
+        `slots` 是 Agent 自己上报的「同时能跑几个任务」（默认=worker 线程数）。
+        Hub 仍然可以把超过 slots 的任务排进收件箱（不会丢），但会先找有余量的
+        Agent；这样 2 个模型配额 × 多台机器时不会全压在第一台上。
+        """
+        candidates = self.registry.find(task["capability"], task["action"],
+                                        exclude=tried, labels=task["labels"])
+        if not candidates:
+            return None
+        load: Dict[str, int] = {}
+        for t in self.store.non_terminal(limit=1000):
+            if t["state"] == "assigned" and t.get("agent_id"):
+                load[t["agent_id"]] = load.get(t["agent_id"], 0) + 1
+        def key(rec):
+            used = load.get(rec.agent_id, 0)
+            slots = max(1, int(rec.slots or 1))
+            return (1 if used >= slots else 0, used / slots)
+        best = min(key(r) for r in candidates)
+        pool = [r for r in candidates if key(r) == best]
+        sig = hashlib.sha1(json.dumps(
+            [task["capability"], task["action"], task.get("labels") or {}],
+            ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        with self._lock:
+            idx = self._rr.get(sig, 0) % len(pool)
+            self._rr[sig] = idx + 1
+        return pool[idx]
+
     def _finish(self, task_id: str) -> None:
         """显式收尾：移掉 waiter 并唤醒它。
 
@@ -246,41 +299,95 @@ class Hub:
             ev.set()
 
     def recover(self, max_dispatch: int = 50) -> int:
-        """Hub 重启后把未完成任务重新派发（否则会永远卡在 queued/assigned）。
+        """Hub 重启后恢复未完成任务；返回实际重派条数（向后兼容）。"""
+        return int(self.recover_report(max_dispatch=max_dispatch)["requeued"])
 
-        重启语义（issue #17）：
-        - `queued`：肯定没派出去过，直接重派；
-        - `assigned` 且 `updated` 还在 `2 × timeout_s` 内：可能只是刚派出去就重启，重派；
-        - `assigned` 且超过 `2 × timeout_s` 没更新：判 `timeout`，**不重派**——
-          旧进程里的 handler 可能已经产生了副作用（写库、落文件），重跑等于二次执行。
-        - 单次最多重派 `max_dispatch` 条，避免重启瞬间几十个线程一起抢 Agent。
+    def recover_report(self, max_dispatch: int = 50) -> Dict[str, Any]:
+        """Hub 重启恢复并留下持久回执。
+
+        每条任务都会给出 disposition，区分「肯定没跑过」与「可能已经执行过」：
+        - queued 且从未 assigned 过 → definitely_not_run；重派。
+        - queued 但历史上有 assigned/超时 → possibly_executed；仍重派（沿用旧语义），
+          但回执明确标记可能二次执行，调用方可据此人工复核。
+        - assigned 且 updated 在 2×timeout_s 内 → possibly_executed；重派。
+        - assigned 且超过 2×timeout_s → possibly_executed_not_retried；判 timeout，
+          **不重派**——旧 handler 可能已有副作用，重跑等于二次执行。
         """
+        rows: List[Dict[str, Any]] = []
         n = 0
         for task in self.store.non_terminal():
             with self._lock:
                 if task["id"] in self._waiters:
                     continue
+            prior_events = {e.get("event") for e in self.store.events(task["id"])}
             if task["state"] == "assigned":
                 stale_after = max(float(task.get("timeout_s") or 60) * 2, 1.0)
                 if time.time() - float(task.get("updated") or 0) > stale_after:
                     # 条件更新：这段时间里如果已经有结果落库，就别覆盖成功结果
-                    self.store.update_if(
+                    snap, moved = self.store.update_if(
                         task["id"], {"state": "assigned"},
                         state="timeout",
                         error={"code": "recover_stale",
                                "message": "Hub 重启时 assigned 已超过 2×timeout_s 未更新，"
                                           "按超时收尾；可能已产生副作用，不重派"})
+                    rows.append({
+                        "task_id": task["id"], "state": "assigned",
+                        "disposition": "possibly_executed_not_retried",
+                        "requeued": False,
+                        "reason": "stale_assigned" if moved else "state_changed_concurrently",
+                    })
                     continue
+                disposition = "possibly_executed"
+            else:
+                disposition = ("possibly_executed"
+                               if "assigned" in prior_events else "definitely_not_run")
             if n >= max(0, int(max_dispatch)):
-                break
+                rows.append({"task_id": task["id"], "state": task["state"],
+                             "disposition": disposition, "requeued": False,
+                             "reason": "max_dispatch_reached"})
+                continue
             with self._lock:
                 ev = threading.Event()
                 self._waiters[task["id"]] = ev
             self.store.update(task["id"], state="queued", agent_id=None)
             threading.Thread(target=self._execute, args=(task["id"], ev),
                              name=f"recover-{task['id']}", daemon=True).start()
+            rows.append({"task_id": task["id"], "state": task["state"],
+                         "disposition": disposition, "requeued": True,
+                         "reason": "requeued"})
             n += 1
-        return n
+        report = {
+            "recovery_id": "rec_" + uuid.uuid4().hex[:16],
+            "requeued": n,
+            "ts": time.time(),
+            "dispositions": rows,
+        }
+        try:
+            self.store.record_receipt(
+                method="recover", request_id=report["recovery_id"],
+                payload_hash=hashlib.sha1(json.dumps(
+                    rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
+                status="completed", receipt=report)
+        except Exception:  # noqa: BLE001 - 回执写失败也不能阻断恢复流程
+            pass
+        return report
+
+    def agent_dicts(self) -> List[Dict[str, Any]]:
+        """存活 Agent 列表，附带实时槽位占用与可用量。"""
+        now = time.time()
+        used: Dict[str, int] = {}
+        for t in self.store.non_terminal(limit=1000):
+            if t["state"] == "assigned" and t.get("agent_id"):
+                used[t["agent_id"]] = used.get(t["agent_id"], 0) + 1
+        out = []
+        for rec in self.registry.list():
+            d = rec.as_dict(now)
+            in_use = used.get(rec.agent_id, 0)
+            slots = max(1, int(rec.slots or 1))
+            d["in_use"] = in_use
+            d["available_slots"] = max(0, slots - in_use)
+            out.append(d)
+        return out
 
     # ---------------- 收件箱（长轮询） ----------------
     def _push(self, agent_id: str, message: Dict[str, Any]) -> None:
@@ -339,8 +446,19 @@ class Hub:
     # ---------------- 状态 ----------------
     def stats(self) -> Dict[str, Any]:
         agents = self.registry.list()
+        agent_rows = self.agent_dicts()
+        slots_total = sum(int(a.get("slots") or 1) for a in agent_rows)
+        slots_available = sum(int(a.get("available_slots") or 0) for a in agent_rows)
         return {
             "agents_alive": len(agents),
+            "slots_total": slots_total,
+            "slots_available": slots_available,
             "tasks": self.store.count_by_state(),
             "ts": protocol.now_iso(),
         }
+
+def _result_fp(task_id: str, agent_id: str, ok: bool, result: Any, error: Any) -> str:
+    blob = json.dumps({"task_id": task_id, "agent_id": agent_id, "ok": bool(ok),
+                       "result": result, "error": error},
+                      ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()

@@ -61,9 +61,16 @@ class HubClient:
     # ---------- API ----------
     def register(self, agent_id: str, roles: List[Dict[str, Any]],
                  endpoint: str = "", labels: Optional[Dict[str, Any]] = None,
-                 ttl_s: float = 60) -> Dict[str, Any]:
+                 ttl_s: float = 60, model: str = "", model_kind: str = "",
+                 models: Optional[List[str]] = None,
+                 slots: Optional[int] = None,
+                 meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         msg = protocol.envelope("register", agent_id=agent_id, roles=roles,
-                                endpoint=endpoint, labels=labels or {}, ttl_s=ttl_s)
+                                endpoint=endpoint, labels=labels or {}, ttl_s=ttl_s,
+                                model=model, model_kind=model_kind,
+                                models=list(models or []),
+                                slots=int(slots or 1),
+                                meta=dict(meta or {}))
         return self._request("POST", "/v1/register", msg)
 
     def heartbeat(self, agent_id: str) -> Dict[str, Any]:
@@ -140,11 +147,22 @@ class AgentRuntime:
     def __init__(self, hub_url: str, agent_id: str, roles: List[Dict[str, Any]],
                  token: Optional[str] = None, concurrency: int = 2, poll_wait: float = 20,
                  ttl_s: float = 60, heartbeat_interval: Optional[float] = None,
-                 labels: Optional[Dict[str, Any]] = None, endpoint: str = ""):
+                 labels: Optional[Dict[str, Any]] = None, endpoint: str = "",
+                 model: str = "", model_kind: str = "",
+                 models: Optional[List[str]] = None,
+                 slots: Optional[int] = None,
+                 meta: Optional[Dict[str, Any]] = None):
         self.client = HubClient(hub_url, token=token)
         self.agent_id = agent_id
         self.roles = [protocol.validate_role(r) for r in roles]
         self.concurrency = max(1, int(concurrency))
+        # 可派并发槽位默认等于本地 worker 线程数；显式传 slots 可覆盖（比如
+        # 多个 worker 共享同一个模型配额时按真实配额上报）。
+        self.slots = max(1, int(slots if slots is not None else self.concurrency))
+        self.model = str(model or "")
+        self.model_kind = str(model_kind or "")
+        self.models = [str(x) for x in (models or []) if str(x).strip()]
+        self.meta = dict(meta or {})
         self.poll_wait = max(1.0, min(float(poll_wait), 30.0))
         self.ttl_s = max(5.0, min(float(ttl_s), 600.0))
         self.heartbeat_interval = heartbeat_interval or max(5.0, self.ttl_s / 3)
@@ -174,7 +192,9 @@ class AgentRuntime:
             actions = [a for a in role["actions"] if (role["name"], a) in self._handlers]
             if actions:
                 out.append({"name": role["name"], "actions": actions,
-                            "description": role.get("description", "")})
+                            "description": role.get("description", ""),
+                            "want_to_do": list(role.get("want_to_do") or []),
+                            "can_do": list(role.get("can_do") or [])})
         return out
 
     # ---------- 生命周期 ----------
@@ -210,9 +230,12 @@ class AgentRuntime:
         last = None
         for i in range(attempts):
             try:
-                return self.client.register(self.agent_id, manifest,
-                                            endpoint=self.endpoint, labels=self.labels,
-                                            ttl_s=self.ttl_s)
+                return self.client.register(
+                    self.agent_id, manifest,
+                    endpoint=self.endpoint, labels=self.labels,
+                    ttl_s=self.ttl_s, model=self.model,
+                    model_kind=self.model_kind, models=self.models,
+                    slots=self.slots, meta=self.meta)
             except HubError as e:
                 last = e
                 time.sleep(min(5, 0.5 * (2 ** i)))

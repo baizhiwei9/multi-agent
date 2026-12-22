@@ -35,10 +35,16 @@ class HubAPI:
     # ---- Agent 生命周期 ----
     def register(self, agent_id: str, roles: List[Dict[str, Any]],
                  endpoint: str = "", labels: Optional[Dict[str, Any]] = None,
-                 ttl_s: float = 60) -> Any:
+                 ttl_s: float = 60, model: str = "", model_kind: str = "",
+                 models: Optional[List[str]] = None,
+                 slots: Optional[int] = None,
+                 meta: Optional[Dict[str, Any]] = None) -> Any:
         return self.transport.call("hub.register", {
             "agent_id": agent_id, "roles": roles, "endpoint": endpoint,
             "labels": labels or {}, "ttl_s": ttl_s,
+            "model": model, "model_kind": model_kind,
+            "models": list(models or []),
+            "slots": int(slots or 1), "meta": dict(meta or {}),
         })
 
     def heartbeat(self, agent_id: str) -> Any:

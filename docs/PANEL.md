@@ -79,7 +79,35 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
   连同 `_app` 一起交给席位记账；这些内部字段不会进 handler 的 `params`；
 - **嵌套调用**：任务里再 `client.submit()` 会继承同一个 `round` / `_app`，并写
   `_parent`；这些字段由 AgentRuntime 从 handler 参数中摘掉，不进业务入参；
-- **建角色**：写 overlay 再重载 profile，profile 不合法时回滚 overlay 那一条。
+- **建角色**：写 overlay 再重载 profile，profile 不合法时回滚 overlay 那一条；
+  写盘失败时回滚内存里的角色与 overlay；
+- **容量槽位**：Agent 在线注册带 `slots`（别名 `capacity`，默认等于 runtime
+  `concurrency`），Hub 报 `in_use / available_slots`，派活优先有闲槽、其次负载比例低的
+  Agent；多个 `AgentRuntime` 实例或 `models` 列表都按实例/角色分别注册，**可派数量 =
+  在线注册的 runtime 实例数与真实槽位之和**，不是从 profile 猜出来的；
+- **角色自报**：角色可写 `want_to_do` / `can_do`（字符串列表，可自由填写），
+  Hub 注册表、面板与编排规划器都能看到；**自报不授予派活动作**，真正可派仍以
+  handler 注册的 `actions` 为准；
+- **持久化与幂等**：认领/释放/派活/编排落盘采用临时文件原子替换；写盘失败会回滚内存
+  改动并返回 `state_persist_failed`；同一 `idempotency_key` 重放返回已有任务/编排，
+  不再重复派发。
+
+### 4.1 无模板编排：拆 → 按波派 → 统一归并
+
+页面「无模板编排」区块或 `POST /api/orchestrate`：
+
+- 传了 `template_id`：仍走原逻辑，直接派给模板指定角色，不拆单；
+- 没传模板：把 profile 角色 + Hub 在线 Agent 合成能力目录（含模型、槽位、自报），
+  用 `planner` 模型拆成 DAG，交给 `plan_graph.validate` 校验（节点、判定/反证、
+  可复现窗口、未知能力/动作、依赖无环）；不合法会把校验错误回喂规划器重试一次，
+  仍不合法返回 `plan_invalid`；规划模型不可用则明确降级为单节点计划
+  （`source=fallback_single_node`）；
+- 按 DAG 波次派活（同波同 `_round`，带 `_orchestrate` / `_node` 内部字段和每节点
+  幂等键 `orch-xxx:<node>`），前波成功才跑后继；失败/跳过如实记在节点上；
+- 全部收口后由归并模型统一输出；归并模型失败时输出确定性的分节点摘要，
+  `merge.source=fallback` 并带降级原因；
+- Hub 离线时计划仍会生成并保存为 `state=planned`（`note` 写明尚未派发）；
+- 编排记录随面板状态文件持久化（最近 50 条），可用 `/api/orchestration/<id>` 查回。
 
 `agent.claim.enabled` 是给「空闲 Agent 自动认领」留的开关。当前版本只提供手动认领与派活，
 自动认领留给调度侧（`docs/ORCHESTRATION.md`），避免面板偷偷替你派活。
@@ -137,6 +165,8 @@ roles:                       # 一个员工一条
     title: 宏观分析师
     agent: research-a
     actions: [argue]         # 必填，Hub 按 capability/action 派活
+    want_to_do: [写日报]     # 可选，角色自报想做什么（不扩权）
+    can_do: [拆因子, 画图]   # 可选，角色自报能做什么（不扩权）
     model: deep              # 可选，覆盖 Agent
     skills: [evidence-check]
     knowledge: [kb-macro]
@@ -160,14 +190,18 @@ tasks:                       # 面板上的「一键派活」模板
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 页面（公司视图为空壳；`?app=<id>` 看某个应用） |
-| GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings） |
+| GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings / 能力目录 / 编排记录 / 状态落盘） |
+| GET | `/api/catalog` | 当前可派能力目录（profile + Hub 在线合并，含模型/槽位/自报） |
+| GET | `/api/orchestrations` | 最近的无模板编排记录 |
+| GET | `/api/orchestration/<id>` | 单条编排详情（节点/结果/归并） |
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
 | GET | `/api/workspace` | 公司视图：所有应用 + 聚合计数 |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
-| POST | `/api/dispatch` | `{role, action, params, agent}` 派活 |
-| POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?}` 建角色 |
+| POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?}` 派活 |
+| POST | `/api/orchestrate` | `{goal, template_id?, params?, wait?, planner?, timeout_s?, idempotency_key?}` 有模板直派 / 无模板拆派归并 |
+| POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?, want_to_do?, can_do?}` 建角色 |
 | POST | `/api/reload` | 重载 profile |
 
 带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`；浏览器也可用 `?token=…`。
@@ -281,7 +315,8 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 
 ## 12. 不做什么
 
-- 不做任务编排（那是 Coordinator 的活，见 `docs/ORCHESTRATION.md`）；
+- 不做常驻流程调度（预定义流水线归 Coordinator，见 `docs/ORCHESTRATION.md`）；
+  面板只做即时的一次性无模板编排（拆→派→归并），不替代 Coordinator；
 - 不代替席位执行 handler，不碰模型调用；
 - 不在前端重复一遍可派活规则（页面只显示服务端给的结论与原因）；
 - 不自动认领、不自动派活（开关留着，行为交给人或调度侧）。
