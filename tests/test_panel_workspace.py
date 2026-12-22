@@ -260,7 +260,7 @@ def test_register_park_http_persists_and_lists(tmp_path):
         assert code == 409 and data["code"] == "park_exists"
         with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310
             page = r.read().decode()
-        assert "研究园区" in page and "公共任务入口" in page and "园区公共 Agent 池" in page
+        assert "研究园区" in page and "公共任务入口" in page and "园区 Agent 资源池" in page
         # 重新加载 WorkspaceState 也能看到（登记落盘在 parks/*.yaml）
         reloaded = WorkspaceState(str(ws))
         assert reloaded.app("research_lab") is not None

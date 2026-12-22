@@ -618,8 +618,8 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             "</tr>")
     pool_html = (
         "<section class='card' id='pool'>"
-        "<h2>园区公共 Agent 池 <span class='badge'>共享资源</span></h2>"
-        "<div class='muted'>Agent 不属于某个园区，按注册的角色/能力被多个园区共用；"
+        "<h2>园区 Agent 资源池 <span class='badge'>机器资源</span></h2>"
+        "<div class='muted'>Agent 是资源机器；同一时刻只绑定一个园区，角色与知识库不跨园区混用。"
         "移除会从 Hub 拉黑并停止远端 attach。</div>"
         "<div style='overflow:auto'><table><thead><tr><th>Agent</th><th>角色</th>"
         "<th>模型</th><th>占用/槽位</th><th>状态 / 所在园区</th><th></th></tr></thead><tbody>"
