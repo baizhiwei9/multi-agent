@@ -62,6 +62,119 @@ def _result_summary(result: Any, limit: int = 180) -> str:
     return str(result or "")[:limit]
 
 
+_CHAIN_ALIASES = {
+    "AI 算力链": ("ai算力链", "ai算力", "算力链", "算力", "ai-compute"),
+    "人形机器人链": ("人形机器人链", "人形机器人", "机器人链", "humanoid-robot"),
+    "游戏产业链": ("游戏产业链", "游戏链", "游戏行业", "游戏", "gaming"),
+}
+
+
+def _cap_tail(capability: Any) -> str:
+    return str(capability or "").rsplit("/", 1)[-1]
+
+
+def _find_node_result(nodes: Dict[str, Dict[str, Any]], tail: str,
+                      action: Optional[str] = None) -> Any:
+    for node in nodes.values():
+        if _cap_tail(node.get("capability")) != tail:
+            continue
+        if action is not None and str(node.get("action") or "") != action:
+            continue
+        result = node.get("result")
+        if result is not None:
+            return result
+    return None
+
+
+def _chain_name_for_plan(nodes: Dict[str, Dict[str, Any]],
+                         params: Dict[str, Any], goal: str) -> str:
+    scope = _find_node_result(nodes, "chain_orchestrator", "plan")
+    if isinstance(scope, dict) and str(scope.get("chain") or "").strip():
+        return str(scope["chain"]).strip()
+    for key in ("chain", "industry", "target"):
+        value = str(params.get(key) or "").strip()
+        if value:
+            return value
+    text = str(goal or "").lower()
+    for title, aliases in _CHAIN_ALIASES.items():
+        if any(str(alias).lower() in text for alias in aliases):
+            return title
+    return ""
+
+
+def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
+                               node: Dict[str, Any], params: Dict[str, Any],
+                               goal: str) -> None:
+    """把 LLM 的产业链 DAG 接到 AK handler 的真实入参。
+
+    planner 只选 capability/action，并不知道 ``plan`` 依赖上游、研究员要拿任务卡、
+    报告官要拿汇总结果。这里只补参数接线，不改 planner 选的节点/动作。
+    """
+    tail = _cap_tail(node.get("capability"))
+    action = str(node.get("action") or "")
+    scope = _find_node_result(nodes, "chain_orchestrator", "plan")
+    chain = _chain_name_for_plan(nodes, params, goal)
+
+    if tail == "chain_orchestrator" and action == "plan":
+        if chain and not params.get("chain"):
+            params["chain"] = chain
+        return
+
+    layers = {
+        "chain_upstream": "upstream",
+        "chain_midstream": "midstream",
+        "chain_downstream": "downstream",
+        "chain_valuation": "valuation",
+    }
+    if tail in layers and action == "research":
+        if chain:
+            params.setdefault("chain", chain)
+        params["layer"] = layers[tail]
+        if scope is not None:
+            params.setdefault("plan", scope)
+        return
+
+    if tail == "calendar" and action == "scan":
+        if chain:
+            params.setdefault("chain", chain)
+        params.setdefault("horizon_days", 60)
+        return
+
+    if tail == "plan_audit" and action == "gate":
+        if scope is not None:
+            params.setdefault("draft", scope)
+        params.setdefault("profile", "chain_scope")
+        return
+
+    if tail == "chain_synth" and action == "synthesize":
+        if chain:
+            params.setdefault("chain", chain)
+        if scope is not None:
+            params.setdefault("plan", scope)
+        for dep_id in node.get("depends_on") or []:
+            dep = nodes.get(str(dep_id)) or {}
+            dep_tail = _cap_tail(dep.get("capability"))
+            if dep_tail in layers and dep.get("result") is not None:
+                params.setdefault(layers[dep_tail], dep["result"])
+            elif dep_tail == "calendar" and dep.get("result") is not None:
+                params.setdefault("calendar", dep["result"])
+        for dep_tail, key in list(layers.items()) + [("calendar", "calendar")]:
+            dep_result = _find_node_result(
+                nodes, dep_tail, "scan" if dep_tail == "calendar" else "research")
+            if dep_result is not None:
+                params.setdefault(key, dep_result)
+        return
+
+    if tail == "chain_report" and action == "build":
+        synthesis = _find_node_result(nodes, "chain_synth", "synthesize")
+        if synthesis is not None:
+            params.setdefault("synthesis", synthesis)
+        gate_result = _find_node_result(nodes, "plan_audit", "gate")
+        if gate_result is not None:
+            params.setdefault("plan_audit", gate_result)
+        return
+
+
 class HubProbe:
     """只读探针：拿在线 Agent 与在跑任务。连不上就把 `online=False` 交给上层显示。"""
 
@@ -1243,6 +1356,9 @@ class PanelState:
             node_params["_orchestrate"] = run_id
             node_params["_node"] = nid
             idem = node.get("idempotency_key") or f"{run_id}:{nid}"
+            _inject_chain_scope_params(
+                run.get("nodes") or {}, node, node_params,
+                str(run.get("goal") or ""))
         if capability in self.profile.roles:
             res = self.dispatch(capability, action, node_params,
                                 idempotency_key=idem)

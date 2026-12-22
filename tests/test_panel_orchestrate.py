@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from multi_agent.panel.inventory import PanelState
+from multi_agent.panel.inventory import PanelState, _inject_chain_scope_params
 from multi_agent.panel.orchestrate import (
     build_catalog,
     dispatchable_catalog,
@@ -366,6 +366,48 @@ def test_merge_results_llm_and_fallback():
     assert "模型降级" in bad["reason"]
     assert "扫描完成" in bad["output"] and "超时" in bad["output"]
     assert "a ·" in bad["output"] and "b ·" in bad["output"]
+
+
+def test_merge_results_prefers_report_node_markdown():
+    plan = _plan(_node("report", "chain_scope/chain_report", "build"))
+    rows = {"report": {
+        "state": "succeeded", "summary": "报告",
+        "result": {"markdown": "# ChainScope · 游戏产业链\n\n结论"},
+    }}
+    def fail(prompt, system):
+        raise AssertionError("有报告官 markdown 时不应再让归并模型重写")
+
+    out = merge_results("目标", plan, rows, merger=fail)
+    assert out["source"] == "report_node" and out["degraded"] is False
+    assert out["output"].startswith("# ChainScope")
+
+
+def test_chain_scope_plan_params_wire_dependency_results():
+    plan_result = {"chain": "游戏产业链", "plan": {"structure": {"upstream": {}}}}
+    upstream_result = {"layer": "upstream", "facts": {"ip_content": {}}}
+    synth_result = {"plan": plan_result["plan"], "counts": {}}
+    nodes = {
+        "scope": {"capability": "chain_scope/chain_orchestrator",
+                  "action": "plan", "result": plan_result},
+        "up": {"capability": "chain_scope/chain_upstream",
+               "action": "research", "result": upstream_result},
+        "synth": {"capability": "chain_scope/chain_synth",
+                  "action": "synthesize", "result": synth_result},
+    }
+    up_params = {"industry": "游戏"}
+    _inject_chain_scope_params(
+        nodes, {"capability": "chain_scope/chain_upstream", "action": "research",
+                "depends_on": []}, up_params, "发一个游戏产业链报告")
+    assert up_params["chain"] == "游戏产业链"
+    assert up_params["layer"] == "upstream"
+    assert up_params["plan"] is plan_result
+
+    report_node = {"capability": "chain_scope/chain_report", "action": "build",
+                   "depends_on": ["synth"]}
+    report_params = {}
+    _inject_chain_scope_params(nodes, report_node, report_params,
+                               "发一个游戏产业链报告")
+    assert report_params["synthesis"] is synth_result
 
 
 # ---------------- 模板直派 / 无模板分波执行 ----------------

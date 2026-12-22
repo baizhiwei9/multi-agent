@@ -102,6 +102,12 @@ def test_app_local_overlay_overrides_profile_token(tmp_path, monkeypatch):
     assert loaded["_app_local_path"].endswith("app-llm.local.json")
 
 
+def test_profile_config_exposes_max_tokens(tmp_path, monkeypatch):
+    path = _write_config(tmp_path, {"planner": {"max_tokens": 16000}})
+    monkeypatch.setenv("MULTI_AGENT_LLM_CONFIG", str(path))
+    assert L.profile_config("planner")["max_tokens"] == 16000
+
+
 def test_status_excludes_profile_missing_its_key(tmp_path, monkeypatch):
     """自检里「有端点但缺自家 Key」不该算 ready，并列出缺的变量名。"""
     path = _write_config(tmp_path, {

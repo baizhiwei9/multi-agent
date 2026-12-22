@@ -245,6 +245,7 @@ def profile_config(name: str = "chat") -> Dict[str, Any]:
         #: 非空表示配置里写了 `${ENV:名字}` 但环境变量没设 —— 这一档不回退别家 Key。
         "token_missing_env": token_missing_env,
         "timeout_s": merged.get("timeout_s"),
+        "max_tokens": merged.get("max_tokens"),
         #: 推理强度（可选，配置驱动）：`reasoning_effort` 是 OpenAI 系字段；
         #: `reasoning` / `thinking` 是各家网关的写法。**都不写就不发**，保持旧行为。
         "reasoning_effort": merged.get("reasoning_effort"),
@@ -361,6 +362,11 @@ def http_caller(url: Optional[str] = None, model: Optional[str] = None,
         if temperature is not None:
             try:
                 payload["temperature"] = float(temperature)
+            except (TypeError, ValueError):
+                pass
+        if cfg.get("max_tokens") is not None:
+            try:
+                payload["max_tokens"] = int(cfg["max_tokens"])
             except (TypeError, ValueError):
                 pass
         payload.update({} if profile in _bad else reasoning_fields)

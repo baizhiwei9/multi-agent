@@ -706,7 +706,10 @@ function renderRunning(d) {
   box.innerHTML = html || '<div class="muted">当前没有正在执行的任务。提交工作后，这里会出现在最前面，并每 15 秒自动刷新；点任务 ID 看 DAG，点编排 ID 看节点执行详情。</div>';
 }
 
-function closeDag() { $("dagModal").style.display = "none"; }
+function closeDag() {
+  $("dagModal").style.display = "none";
+  load();
+}
 async function openTask(id) {
   try {
     const g = await api("/api/task/" + encodeURIComponent(id));
