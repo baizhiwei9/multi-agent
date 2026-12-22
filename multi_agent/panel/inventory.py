@@ -135,7 +135,7 @@ class HubProbe:
             return None
         try:
             return list(self._get("/v1/agents").get("agents") or [])
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
 
