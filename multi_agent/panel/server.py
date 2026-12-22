@@ -287,7 +287,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                         body.get("params") if isinstance(body.get("params"), dict) else {},
                         wait=bool(wait),
                         poll_interval=float(body.get("poll_interval") or 0.15),
-                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        timeout_s=float(body.get("timeout_s") or 300.0),
                         idempotency_key=str(body.get("idempotency_key") or ""))
                     status = 200 if res.get("ok") else (
                         409 if res.get("code") in ("route_unavailable", "no_capability",
@@ -333,7 +333,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                         str(body.get("template_id") or ""),
                         wait=bool(wait),
                         poll_interval=float(body.get("poll_interval") or 0.15),
-                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        timeout_s=float(body.get("timeout_s") or 300.0),
                         idempotency_key=str(body.get("idempotency_key") or ""))
                     status = 200 if res.get("ok") else (
                         409 if res.get("code") in ("plan_invalid", "no_capability",

@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from multi_agent.panel.inventory import PanelState, _inject_chain_scope_params
+from multi_agent.panel.inventory import (
+    PanelState, _inject_chain_scope_params, _inject_generic_orch_params,
+)
 from multi_agent.panel.orchestrate import (
     build_catalog,
     dispatchable_catalog,
@@ -408,6 +410,36 @@ def test_chain_scope_plan_params_wire_dependency_results():
     _inject_chain_scope_params(nodes, report_node, report_params,
                                "发一个游戏产业链报告")
     assert report_params["synthesis"] is synth_result
+
+
+def test_generic_orchestration_params_and_meeting_alias():
+    nodes = {"ingest": {"result": {
+        "ok": True, "record": {"meeting": {"date": "2026-12-01"}},
+        "series": "politburo_econ",
+    }}}
+    node = {"capability": "meeting/meeting_analyst", "action": "extract"}
+    params = {"meeting_series": "中央政治局会议"}
+    _inject_generic_orch_params(nodes, node, params, "分析最近一次政治局会议")
+    assert params["goal"] == "分析最近一次政治局会议"
+    assert params["record"]["meeting"]["date"] == "2026-12-01"
+    assert params["series"] == "politburo_econ"
+    assert "ok" not in params
+
+
+def test_generic_injection_keeps_chain_plan_wrapper():
+    plan_result = {"ok": True, "chain": "游戏产业链",
+                    "plan": {"structure": {"upstream": {}}}}
+    nodes = {"scope": {"capability": "chain_scope/chain_orchestrator",
+                       "action": "plan", "result": plan_result}}
+    synth_node = {"capability": "chain_scope/chain_synth",
+                  "action": "synthesize", "depends_on": ["scope"]}
+    params = {}
+    _inject_chain_scope_params(nodes, synth_node, params,
+                               "发一个游戏产业链报告")
+    _inject_generic_orch_params(nodes, synth_node, params,
+                                "发一个游戏产业链报告")
+    # chain synth 要的是 scope 的整份结果，而不是 generic 从顶层抄来的 plan 内层。
+    assert params["plan"] is plan_result
 
 
 # ---------------- 模板直派 / 无模板分波执行 ----------------

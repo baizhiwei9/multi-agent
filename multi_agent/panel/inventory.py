@@ -33,6 +33,7 @@ from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
 from .teams import discover_teams, sibling_profile_paths
 
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
+ORCH_TASK_TIMEOUT_S = 300.0
 
 
 def _now() -> float:
@@ -68,6 +69,27 @@ _CHAIN_ALIASES = {
     "游戏产业链": ("游戏产业链", "游戏链", "游戏行业", "游戏", "gaming"),
 }
 
+_MEETING_SERIES_ALIASES = {
+    "politburo_econ": ("中共中央政治局会议", "中央政治局会议", "政治局会议",
+                       "政治局经济会议"),
+    "guochanghui": ("国务院常务会议", "国常会"),
+    "cewc": ("中央经济工作会议", "经济工作会议"),
+    "news_general": ("政策新闻/解读", "政策新闻", "新闻解读"),
+}
+
+
+def _meeting_series_id(*values: Any) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if text in _MEETING_SERIES_ALIASES:
+            return text
+        for ident, aliases in _MEETING_SERIES_ALIASES.items():
+            if any(alias in text or text in alias for alias in aliases):
+                return ident
+    return ""
+
 
 def _cap_tail(capability: Any) -> str:
     return str(capability or "").rsplit("/", 1)[-1]
@@ -100,6 +122,35 @@ def _chain_name_for_plan(nodes: Dict[str, Dict[str, Any]],
         if any(str(alias).lower() in text for alias in aliases):
             return title
     return ""
+
+
+def _inject_generic_orch_params(nodes: Dict[str, Dict[str, Any]],
+                                node: Dict[str, Any], params: Dict[str, Any],
+                                goal: str) -> None:
+    """给所有部门做通用参数传递。
+
+    - 每个节点都能拿到原始 goal；
+    - 上游结果里的顶层字段（如 record/signal/study/facts）自动补到下游缺省入参；
+    - 只补空键，不覆盖 planner 或调用方显式写的参数。
+    """
+    if goal:
+        params.setdefault("goal", goal)
+    tail = _cap_tail(node.get("capability"))
+    if tail.startswith("meeting") and not params.get("series"):
+        mapped = _meeting_series_id(params.get("meeting_series"), goal)
+        if mapped:
+            params["series"] = mapped
+    skip = {"ok", "error", "capability", "action", "status", "round", "task_id"}
+    for other in nodes.values():
+        if other is node:
+            continue
+        result = other.get("result")
+        if not isinstance(result, dict):
+            continue
+        for key, value in result.items():
+            if str(key).startswith("_") or key in skip or value is None:
+                continue
+            params.setdefault(str(key), value)
 
 
 def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
@@ -231,7 +282,7 @@ class HubProbe:
 
     def submit(self, capability: str, action: str, params: Dict[str, Any],
                agent_id: str = "", labels: Optional[Dict[str, Any]] = None,
-               idempotency_key: str = "") -> Dict[str, Any]:
+               idempotency_key: str = "", timeout_s: float = 0) -> Dict[str, Any]:
         """提交任务。
 
         Hub 的 `/v1/tasks` 只认 `labels` 做路由，不认顶层 `agent_id`
@@ -248,6 +299,8 @@ class HubProbe:
             body["labels"] = merged
         if idempotency_key:
             body["idempotency_key"] = idempotency_key
+        if timeout_s:
+            body["timeout_s"] = float(timeout_s)
         return self._post("/v1/tasks", body)
 
     def task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -979,13 +1032,22 @@ class PanelState:
     def _hub_submit(self, capability: str, action: str, params: Dict[str, Any],
                     agent_id: str, idempotency_key: str = "") -> Dict[str, Any]:
         """调用 HubProbe.submit；兼容测试桩里没有 idempotency_key 参数的 submit。"""
-        try:
-            return self.hub.submit(capability, action, params, agent_id,
-                                   idempotency_key=idempotency_key)
-        except TypeError as e:
-            if "idempotency_key" not in str(e):
-                raise
-            return self.hub.submit(capability, action, params, agent_id)
+        kwargs: Dict[str, Any] = {"idempotency_key": idempotency_key,
+                                  "timeout_s": ORCH_TASK_TIMEOUT_S}
+        while True:
+            try:
+                return self.hub.submit(capability, action, params, agent_id,
+                                       **kwargs)
+            except TypeError as e:
+                # 旧测试桩可能只认位置参数；新 HubProbe 才认这两个关键字。
+                removed = False
+                for key in ("idempotency_key", "timeout_s"):
+                    if key in kwargs and key in str(e):
+                        kwargs.pop(key)
+                        removed = True
+                        break
+                if not removed:
+                    raise
 
     def create_role(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """在面板上临时建一个角色：写 overlay（不动原 YAML），再重载 profile。"""
@@ -1073,7 +1135,7 @@ class PanelState:
     def orchestrate(self, goal: str, params: Optional[Dict[str, Any]] = None,
                     template_id: str = "", planner=None, merger=None, *,
                     wait: bool = True, poll_interval: float = 0.15,
-                    timeout_s: float = 120.0,
+                    timeout_s: float = 300.0,
                     idempotency_key: str = "") -> Dict[str, Any]:
         """统一编排入口。
 
@@ -1357,6 +1419,9 @@ class PanelState:
             node_params["_node"] = nid
             idem = node.get("idempotency_key") or f"{run_id}:{nid}"
             _inject_chain_scope_params(
+                run.get("nodes") or {}, node, node_params,
+                str(run.get("goal") or ""))
+            _inject_generic_orch_params(
                 run.get("nodes") or {}, node, node_params,
                 str(run.get("goal") or ""))
         if capability in self.profile.roles:
