@@ -180,6 +180,27 @@ def test_catalog_merges_profile_live_slots_and_live_only(tmp_path):
     assert snap["agents"][0]["live_models"] == ["m1", "m2"]
 
 
+def test_direct_dispatch_to_live_only_agent_and_idle_report(tmp_path):
+    extra = {
+        "agent_id": "b1", "alive": True, "model": "m2", "model_kind": "judge",
+        "models": ["m2"], "slots": 1, "in_use": 0, "available_slots": 1,
+        "roles": [{"name": "outside", "actions": ["ping"],
+                   "want_to_do": ["外部任务"], "can_do": ["探活"]}],
+    }
+    hub = RecordingHub([_live("a1"), extra])
+    st = _state(tmp_path, hub)
+    res = st.dispatch("outside", "ping", {"x": 1})
+    assert res["ok"] is True and res["task"].get("live_only") is True
+    # 不指定 Agent 时把选人交给 Hub，让空闲槽位/负载规则生效
+    assert hub.calls[-1]["capability"] == "outside"
+    assert hub.calls[-1]["agent_id"] == ""
+    snap = st.snapshot()
+    assert any(a["id"] == "b1" and a.get("live_only")
+               for a in snap["idle_agents"])
+    bad = st.dispatch("outside", "ping", {}, model_kind="think")
+    assert bad["ok"] is False and bad["code"] == "model_kind_mismatch"
+
+
 def test_profile_role_reports_visible_in_role_view(tmp_path):
     st = _state(tmp_path, RecordingHub())
     role = next(r for r in st.snapshot()["roles"] if r["name"] == "research")

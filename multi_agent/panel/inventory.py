@@ -276,6 +276,40 @@ class PanelState:
                                 task_ids=task_ids)
             agents = [self._agent_view(a, hub, busy) for a in prof.agents.values()]
             catalog = build_catalog(prof, hub.get("agents") or [])
+            idle_agents = [{"id": a["id"], "title": a["title"],
+                            "manager": a.get("manager") or "",
+                            "roles": [r for r in a.get("roles") or []],
+                            "model_kinds": a.get("model_kinds") or [],
+                            "models": a.get("models") or [],
+                            "slots": a.get("slots") or 0,
+                            "in_use": a.get("in_use") or 0,
+                            "available_slots": a.get("available_slots") or 0}
+                           for a in agents if a.get("alive") and a.get("idle")]
+            # profile 未登记的在线 Agent（attach 自定义 / 外部项目）也要出现在
+            # 「空闲可接活」里；否则面板上看不见它，但编排目录里其实能派。
+            profile_ids = {str(a.id) for a in prof.agents.values()}
+            for a in hub.get("agents") or []:
+                aid = str(a.get("agent_id") or "")
+                if not aid or aid in profile_ids or not a.get("alive"):
+                    continue
+                if int(a.get("available_slots") or 0) <= 0:
+                    continue
+                model_names = list(a.get("models") or [])
+                if a.get("model") and str(a["model"]) not in model_names:
+                    model_names.insert(0, str(a["model"]))
+                idle_agents.append({
+                    "id": aid, "title": aid, "manager": "",
+                    "roles": [str(r.get("name") or "") for r in (a.get("roles") or [])
+                              if str(r.get("name") or "")],
+                    "model_kinds": [str(a.get("model_kind"))]
+                                   if a.get("model_kind") else [],
+                    "models": [{"key": m, "kind": str(a.get("model_kind") or ""),
+                                "model": m} for m in model_names],
+                    "slots": int(a.get("slots") or 0),
+                    "in_use": int(a.get("in_use") or 0),
+                    "available_slots": int(a.get("available_slots") or 0),
+                    "live_only": True,
+                })
             return {
                 "profile": {"name": prof.name, "title": prof.title, "mode": prof.mode,
                             "kind": prof.kind, "description": prof.description,
@@ -300,15 +334,7 @@ class PanelState:
                 "warnings": list(prof.warnings),
                 "activity": activities[:200],
                 "latest_round_task": latest_root,
-                "idle_agents": [{"id": a["id"], "title": a["title"],
-                                 "manager": a.get("manager") or "",
-                                 "roles": [r for r in a.get("roles") or []],
-                                 "model_kinds": a.get("model_kinds") or [],
-                                 "models": a.get("models") or [],
-                                 "slots": a.get("slots") or 0,
-                                 "in_use": a.get("in_use") or 0,
-                                 "available_slots": a.get("available_slots") or 0}
-                                for a in agents if a.get("alive") and a.get("idle")],
+                "idle_agents": idle_agents,
                 "catalog": catalog,
                 "dispatchable_actions": dispatchable_catalog(catalog),
                 "orchestrations": list(self._orchestrations.values())[-50:],
@@ -603,7 +629,11 @@ class PanelState:
                     return {"ok": True, "task": existing, "idempotent": True}
             role = self.profile.roles.get(role_name)
             if role is None:
-                return {"ok": False, "code": "role_missing", "error": f"没有这个角色：{role_name!r}"}
+                # profile 没登记的角色：只要 Hub 上有在线 Agent 真的注册了
+                # 这个 capability/action，就允许直接派活；不再要求先补 YAML。
+                return self._dispatch_live_only(
+                    role_name, action, params, agent_id, model_kind,
+                    idempotency_key)
             action = action or (role.actions[0] if role.actions else "")
             if action not in role.actions:
                 return {"ok": False, "code": "action_missing",
@@ -690,6 +720,113 @@ class PanelState:
                         "hub_task": task.get("hub_task"),
                         "idempotency_key": idempotency_key}
             return {"ok": True, "task": task}
+
+    def _dispatch_live_only(self, role_name: str, action: str,
+                            params: Optional[Dict[str, Any]],
+                            agent_id: str, model_kind: str,
+                            idempotency_key: str) -> Dict[str, Any]:
+        """派给 Hub 在线、但 profile 未登记的角色（attach 自定义 Agent）。"""
+        role_name = str(role_name or "").strip()
+        action = str(action or "").strip()
+        model_kind = str(model_kind or "").strip().lower()
+        if model_kind and model_kind not in ("judge", "think"):
+            return {"ok": False, "code": "bad_request",
+                    "error": "model_kind 只能是 judge / think"}
+        live = self.hub.agents() if self.hub.configured else None
+        if live is None:
+            return {"ok": False, "code": "role_missing",
+                    "error": (f"profile 未登记角色 {role_name!r}，且 Hub 不可用/离线；"
+                              "先接通 Hub 或把角色写进 profile")}
+        alive = [a for a in live if a.get("alive")]
+        role_agents = []
+        available_actions: List[str] = []
+        for a in alive:
+            for r in a.get("roles") or []:
+                if str(r.get("name") or "") != role_name:
+                    continue
+                role_agents.append(a)
+                for act in r.get("actions") or []:
+                    if str(act) not in available_actions:
+                        available_actions.append(str(act))
+        if not role_agents:
+            return {"ok": False, "code": "role_missing",
+                    "error": (f"没有这个角色：{role_name!r}"
+                              "（profile 未登记，Hub 上也没有在线席位）")}
+        if not action:
+            action = available_actions[0] if available_actions else ""
+        if action not in available_actions:
+            return {"ok": False, "code": "action_missing",
+                    "error": (f"角色 {role_name!r} 不支持动作 {action!r}"
+                              f"（在线可选：{available_actions}）")}
+        supports = []
+        for a in role_agents:
+            ok = any(str(r.get("name") or "") == role_name
+                     and action in (r.get("actions") or [])
+                     for r in (a.get("roles") or []))
+            if ok:
+                supports.append(a)
+        if model_kind:
+            supports = [a for a in supports
+                        if str(a.get("model_kind") or "").strip().lower() == model_kind]
+            if not supports:
+                return {"ok": False, "code": "model_kind_mismatch",
+                        "error": (f"任务要求 {model_kind} 模型，但在线席位里没有"
+                                  f"同时支持 {role_name}/{action} 的 {model_kind} Agent")}
+        target = ""
+        if agent_id:
+            target = str(agent_id)
+            if not any(str(a.get("agent_id") or "") == target for a in supports):
+                return {"ok": False, "code": "agent_missing",
+                        "error": (f"在线 Agent {target!r} 不支持 {role_name}/{action}"
+                                  + (f" 且模型类型为 {model_kind}" if model_kind else ""))}
+        elif model_kind:
+            # 指定了模型类型时必须挑一个符合类型的席位；没指定则交给 Hub
+            # `_pick_agent` 按槽位/负载选，避免面板拿着旧快照重复钉同一台。
+            best = sorted(supports, key=lambda a: (
+                1 if int(a.get("available_slots") or 0) <= 0 else 0,
+                -int(a.get("available_slots") or 0),
+                int(a.get("in_use") or 0),
+                str(a.get("agent_id") or "")))
+            target = str(best[0].get("agent_id") or "") if best else ""
+        chosen = next((a for a in supports
+                       if not target or str(a.get("agent_id") or "") == target), {})
+        model_info = {"key": "", "kind": str(chosen.get("model_kind") or model_kind or ""),
+                      "model": str(chosen.get("model") or "")}
+        user_params = dict(params or {})
+        round_id = str(user_params.get("_round") or "round-" + uuid.uuid4().hex[:10])
+        wire_params = dict(user_params)
+        wire_params.setdefault("_round", round_id)
+        wire_params.setdefault("_app", self.profile.name)
+        idempotency_key = idempotency_key or ("panel-" + uuid.uuid4().hex[:12])
+        task = {
+            "id": "panel-" + uuid.uuid4().hex[:10], "capability": role_name,
+            "action": action, "params": user_params, "agent_id": target or agent_id,
+            "round": round_id, "state": "queued", "created": _now(),
+            "source": "panel", "model": model_info, "model_kind": model_kind,
+            "requested_agent": agent_id, "routed_agent": target,
+            "hub_task": None, "error": "", "idempotency_key": idempotency_key,
+            "live_only": True,
+        }
+        if self.hub.configured:
+            try:
+                res = self._hub_submit(role_name, action, wire_params,
+                                       target, idempotency_key)
+                task["hub_task"] = (res.get("task") or {}).get("id") or res.get("id")
+                task["state"] = (res.get("task") or {}).get("state") or "submitted"
+            except Exception as e:  # noqa: BLE001
+                task["error"] = f"Hub 提交失败：{type(e).__name__}: {e}"
+                task["state"] = "queued"
+        old_tasks = copy.deepcopy(self._tasks)
+        self._tasks.append(task)
+        try:
+            self._save_state()
+        except OSError as e:
+            self._tasks = old_tasks
+            return {"ok": False, "code": "state_persist_failed",
+                    "error": f"派活状态落盘失败：{e}",
+                    "hub_task": task.get("hub_task"),
+                    "idempotency_key": idempotency_key}
+        return {"ok": True, "task": task}
 
     def _hub_submit(self, capability: str, action: str, params: Dict[str, Any],
                     agent_id: str, idempotency_key: str = "") -> Dict[str, Any]:

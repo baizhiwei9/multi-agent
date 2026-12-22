@@ -328,12 +328,27 @@ function renderAgents(agents) {
 
 function renderForms(d) {
   const roles = d.roles || [];
-  $("dRole").innerHTML = roles.map(r =>
-    `<option value="${esc(r.name)}">${esc(r.name)}${r.deployable && r.deployable.ok ? "" : "（不可派活）"}</option>`).join("");
-  $("dAction").innerHTML = (roles[0] ? roles[0].actions : []).map(a =>
+  const liveMap = new Map();
+  (d.dispatchable_actions || []).forEach(c => {
+    if (c.profile_defined) return;
+    let item = liveMap.get(c.role);
+    if (!item) {
+      item = {name: c.role, actions: [], live_only: true,
+              deployable: {ok: true},
+              effective_model: {kind: c.model_kind || "", model: c.model || ""}};
+      liveMap.set(c.role, item);
+    }
+    (c.actions || [c.action]).forEach(a => {
+      if (a && !item.actions.includes(a)) item.actions.push(a);
+    });
+  });
+  const allRoles = roles.concat([...liveMap.values()]);
+  $("dRole").innerHTML = allRoles.map(r =>
+    `<option value="${esc(r.name)}">${esc(r.name)}${r.live_only ? "（在线未登记）" : (r.deployable && r.deployable.ok ? "" : "（不可派活）")}</option>`).join("");
+  $("dAction").innerHTML = (allRoles[0] ? allRoles[0].actions : []).map(a =>
     `<option value="${esc(a)}">${esc(a)}</option>`).join("");
   $("dRole").onchange = () => {
-    const r = roles.find(x => x.name === $("dRole").value);
+    const r = allRoles.find(x => x.name === $("dRole").value);
     $("dAction").innerHTML = ((r && r.actions) || []).map(a =>
       `<option value="${esc(a)}">${esc(a)}</option>`).join("");
   };
@@ -509,7 +524,7 @@ function renderTeamDispatch(d) {
   const idle = d.idle_agents || [];
   let html = idle.length
     ? `<div class="sub">空闲可接活：${idle.map(a =>
-        `<span class="chip" title="${esc((a.models || []).map(m => `${m.key}=${m.model || "未填"}`).join("; "))}">${esc(a.title || a.id)} · ${esc((a.roles || []).join("/"))} · ${esc((a.models || []).map(m => `${m.key}(${m.kind === "think" ? "思考" : "判别"})`).join("/") || (a.model_kinds || []).join("/"))} · 可用 ${esc(a.available_slots || 0)}/${esc(a.slots || 0)}</span>`
+        `<span class="chip" title="${esc((a.models || []).map(m => `${m.key}=${m.model || "未填"}`).join("; "))}">${esc(a.title || a.id)}${a.live_only ? "（未登记）" : ""} · ${esc((a.roles || []).join("/"))} · ${esc((a.models || []).map(m => `${m.key}(${m.kind === "think" ? "思考" : "判别"})`).join("/") || (a.model_kinds || []).join("/"))} · 可用 ${esc(a.available_slots || 0)}/${esc(a.slots || 0)}</span>`
       ).join(" ")}</div>`
     : '<div class="sub muted">当前没有在线的空闲团队（或 Hub 上的 Agent id 与 profile 团队 id 不一致）</div>';
   const teams = agents.filter(a => a.manager);
