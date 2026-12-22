@@ -27,7 +27,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .sandbox import Sandbox, SandboxError, no_isolation_info, sandbox_config
+from .sandbox import (
+    SUPPORTED_BACKENDS,
+    Sandbox,
+    SandboxError,
+    no_isolation_info,
+    sandbox_config,
+    sandbox_failure_info,
+)
 
 _PASSED = re.compile(r"(\d+) passed")
 _FAILED = re.compile(r"(\d+) failed")
@@ -149,8 +156,7 @@ def load_rules(root: Optional[Path]) -> Dict[str, Any]:
                     errors.append("sandbox.enabled 必须是布尔值")
                 if "copy" in sb and sb["copy"] not in ("auto", "copy"):
                     errors.append("sandbox.copy 只能是 auto 或 copy")
-                if "backend" in sb and sb["backend"] not in (
-                        "auto", "bwrap", "worktree", "copy"):
+                if "backend" in sb and sb["backend"] not in SUPPORTED_BACKENDS:
                     errors.append(
                         "sandbox.backend 只能是 auto/bwrap/worktree/copy（容器后端未实现）")
                 if "allow_degraded" in sb and not isinstance(sb["allow_degraded"], bool):
@@ -331,8 +337,7 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         code = proc.returncode
     except SandboxError as exc:
         # 沙箱起不来就判失败，不允许退回原地执行——那等于静默失去隔离
-        info = no_isolation_info()
-        info.update({"backend": "failed", "fallback_reason": str(exc)})
+        info = sandbox_failure_info(exc)
         return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
                 "error": f"sandbox_failed: {exc}", "sandbox": info,
                 "duration_s": round(time.time() - t0, 2),

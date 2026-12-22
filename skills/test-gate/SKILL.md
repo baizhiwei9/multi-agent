@@ -56,9 +56,11 @@ python -m multi_agent.integrations.release_test \
   源仓留元数据。
 - 回执里的 `sandbox` 写明 `isolation_level`、`host_isolated`、`network_isolated`、
   `degraded`、`fallback_reason`；报告只展示级别和降级状态，不展示路径。
+  沙箱启动失败时 `backend` 与 `isolation_level` 都是 `failed`，报告也会显示
+  `failed`，不会和主动关闭隔离的 `none` 混淆。
 
 `bwrap` 需要内核允许 unprivileged user namespace；`backend: "docker"` 等容器后端仍未
-实现，会直接报错而不是静默降级。
+实现，规则校验和直接构造 `Sandbox(backend="docker")` 都会直接报错而不是静默降级。
 
 ## 判定与产出
 

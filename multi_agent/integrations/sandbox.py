@@ -48,6 +48,8 @@ SANDBOX_PLACEHOLDER = "{sandbox}"
 HIGH_LEVEL = "namespace"
 LOW_LEVEL = "process"
 NONE_LEVEL = "none"
+FAILED_LEVEL = "failed"
+SUPPORTED_BACKENDS = ("auto", "bwrap", "worktree", "copy")
 
 
 class SandboxError(RuntimeError):
@@ -65,6 +67,17 @@ def no_isolation_info() -> Dict[str, Any]:
         "degraded": False,
         "fallback_reason": "",
     }
+
+
+def sandbox_failure_info(error: Any) -> Dict[str, Any]:
+    """沙箱启动失败时的回执：失败要和主动关闭隔离（none）明确区分。"""
+    info = no_isolation_info()
+    info.update({
+        "backend": "failed",
+        "isolation_level": FAILED_LEVEL,
+        "fallback_reason": str(error),
+    })
+    return info
 
 
 def _git(root: Path, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
@@ -201,8 +214,13 @@ class Sandbox:
             or Path(tempfile.gettempdir()) / "multi_agent_sandbox")
         self.copy = copy if copy in ("auto", "copy") else "auto"
         self.env_extra = {str(k): str(v) for k, v in (env_extra or {}).items()}
-        self.requested_backend = backend if backend in (
-            "auto", "bwrap", "worktree", "copy") else "auto"
+        requested = str(backend or "auto")
+        if requested not in SUPPORTED_BACKENDS:
+            raise SandboxError(
+                f"unsupported sandbox backend: {requested} "
+                f"(supported: {', '.join(SUPPORTED_BACKENDS)}; "
+                "container backends not implemented)")
+        self.requested_backend = requested
         self.allow_degraded = bool(allow_degraded)
         self.network = bool(network)
         self.bwrap_bin = bwrap_bin
@@ -491,8 +509,7 @@ def run_isolated(source: Path, cmd: Sequence[str], *, name: str = "task",
                     "stdout": proc.stdout or "", "stderr": proc.stderr or "",
                     "isolation": box.info()}
     except SandboxError as exc:
-        info = no_isolation_info()
-        info.update({"backend": "failed", "fallback_reason": str(exc)})
+        info = sandbox_failure_info(exc)
         return {"ok": False, "code": None, "out": "", "isolation": info,
                 "error": f"sandbox_failed: {exc}"}
     except subprocess.TimeoutExpired:

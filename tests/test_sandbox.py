@@ -160,6 +160,12 @@ def test_missing_source_raises_instead_of_running_in_place(tmp_path: Path) -> No
     res = run_isolated(tmp_path / "nope", [sys.executable, "-c", "print(1)"])
     assert res["ok"] is False
     assert "sandbox_failed" in str(res.get("error"))
+    assert res["isolation"]["isolation_level"] == "failed"
+
+
+def test_unsupported_backend_fails_instead_of_silent_auto(repo: Path) -> None:
+    with pytest.raises(SandboxError, match="docker"):
+        Sandbox(repo, backend="docker")
 
 
 # ---- 两级选择：namespace 优先，不能跑才降级 ----
@@ -270,6 +276,8 @@ def test_run_shard_strict_sandbox_failure_does_not_run_in_place(
     assert res["ok"] is False
     assert "sandbox_failed" in res["error"]
     assert res["sandbox"]["backend"] == "failed"
+    assert res["sandbox"]["isolation_level"] == "failed"
+    assert res["sandbox"]["host_isolated"] is False
     assert not (repo / "artifact.txt").exists()
 
 
@@ -444,3 +452,24 @@ def test_report_surfaces_sandbox_summary(repo: Path, tmp_path: Path) -> None:
     md = Path(out["report_md"]).read_text(encoding="utf-8")
     assert "隔离：namespace" in md
     assert "/tmp/secret" not in md
+
+
+def test_report_distinguishes_sandbox_failure_from_none(repo: Path,
+                                                        tmp_path: Path) -> None:
+    shards = [{
+        "shard": "s1", "files": ["tests/test_ok.py"], "ok": False,
+        "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "duration_s": 0.0,
+        "sandbox": {
+            "backend": "failed", "isolation_level": "failed",
+            "host_isolated": False, "degraded": False,
+            "fallback_reason": "bwrap unavailable",
+        },
+    }]
+    out = release_test.report({
+        "repo_root": str(repo), "shards": shards, "expected_shards": 1,
+        "out_dir": str(tmp_path / "failed"), "stage": "release",
+    })
+    assert out["sandbox"]["levels"] == ["failed"]
+    assert out["sandbox"]["all_host_isolated"] is False
+    md = Path(out["report_md"]).read_text(encoding="utf-8")
+    assert "隔离：failed" in md
