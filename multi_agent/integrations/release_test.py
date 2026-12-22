@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .sandbox import Sandbox, SandboxError, sandbox_config
+from .sandbox import Sandbox, SandboxError, no_isolation_info, sandbox_config
 
 _PASSED = re.compile(r"(\d+) passed")
 _FAILED = re.compile(r"(\d+) failed")
@@ -140,7 +140,8 @@ def load_rules(root: Optional[Path]) -> Dict[str, Any]:
         if not isinstance(sb, dict):
             errors.append("sandbox 必须是对象")
         else:
-            unknown = sorted(set(sb) - {"enabled", "copy", "env", "backend"})
+            unknown = sorted(set(sb) - {
+                "enabled", "copy", "env", "backend", "allow_degraded", "network"})
             if unknown:
                 errors.append(f"sandbox 含未知字段：{', '.join(unknown)}")
             else:
@@ -148,8 +149,14 @@ def load_rules(root: Optional[Path]) -> Dict[str, Any]:
                     errors.append("sandbox.enabled 必须是布尔值")
                 if "copy" in sb and sb["copy"] not in ("auto", "copy"):
                     errors.append("sandbox.copy 只能是 auto 或 copy")
-                if "backend" in sb and sb["backend"] not in ("auto", "worktree", "copy"):
-                    errors.append("sandbox.backend 只能是 auto/worktree/copy（容器后端未实现）")
+                if "backend" in sb and sb["backend"] not in (
+                        "auto", "bwrap", "worktree", "copy"):
+                    errors.append(
+                        "sandbox.backend 只能是 auto/bwrap/worktree/copy（容器后端未实现）")
+                if "allow_degraded" in sb and not isinstance(sb["allow_degraded"], bool):
+                    errors.append("sandbox.allow_degraded 必须是布尔值")
+                if "network" in sb and not isinstance(sb["network"], bool):
+                    errors.append("sandbox.network 必须是布尔值")
                 if "env" in sb and not (
                         isinstance(sb["env"], dict)
                         and all(isinstance(k, str) and isinstance(v, str)
@@ -304,13 +311,17 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     if want_iso is None:
         want_iso = bool(sb_conf.get("enabled", True))
     t0 = time.time()
-    iso: Dict[str, Any] = {"isolated": False}
+    iso: Dict[str, Any] = no_isolation_info()
     try:
         if want_iso:
-            # 每片一份沙箱：并发跑片时各片的代码副本、HOME、TMPDIR 互不相干
+            # 每片一份沙箱：优先 bwrap namespace，不可用时按规则降级到 worktree/copy
             with Sandbox(root_res, name=f"shard-{params.get('shard_id') or 'x'}",
                          copy=str(sb_conf.get("copy") or "auto"),
-                         env_extra=sb_conf.get("env")) as box:
+                         env_extra=sb_conf.get("env"),
+                         backend=str(sb_conf.get("backend") or "auto"),
+                         allow_degraded=bool(sb_conf.get("allow_degraded", True)),
+                         network=bool(sb_conf.get("network", False))) as box:
+                iso = box.info()
                 proc = box.run(cmd, timeout=timeout)
                 iso = box.info()
         else:
@@ -320,9 +331,10 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         code = proc.returncode
     except SandboxError as exc:
         # 沙箱起不来就判失败，不允许退回原地执行——那等于静默失去隔离
+        info = no_isolation_info()
+        info.update({"backend": "failed", "fallback_reason": str(exc)})
         return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
-                "error": f"sandbox_failed: {exc}",
-                "sandbox": {"isolated": True, "backend": "failed"},
+                "error": f"sandbox_failed: {exc}", "sandbox": info,
                 "duration_s": round(time.time() - t0, 2),
                 "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
     except subprocess.TimeoutExpired:
@@ -389,6 +401,17 @@ def _count_num(value: Any) -> float:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _sandbox_report(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    boxes = [r.get("sandbox") for r in rows if isinstance(r.get("sandbox"), dict)]
+    levels = sorted({str(b.get("isolation_level") or "unknown") for b in boxes})
+    return {
+        "levels": levels,
+        "all_host_isolated": bool(boxes) and all(
+            bool(b.get("host_isolated")) for b in boxes),
+        "any_degraded": any(bool(b.get("degraded")) for b in boxes),
+    }
 
 
 def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
@@ -468,6 +491,10 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     # 退出码不变（0/1/2），只多一层“证据到不到底”的语义。
     evidence_state = ("VERIFIED" if verdict == "pass"
                       else "NOT VERIFIED" if verdict == "fail" else "INCONCLUSIVE")
+    sandbox_summary = _sandbox_report(rows)
+    sandbox_levels = ", ".join(sandbox_summary["levels"]) or "unknown"
+    sandbox_host = "全部" if sandbox_summary["all_host_isolated"] else "未全覆盖"
+    sandbox_degraded = "是" if sandbox_summary["any_degraded"] else "否"
 
     out_dir = Path(params.get("out_dir") or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -479,6 +506,7 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
           f"- 触发阶段：`{policy['name']}`（{policy.get('note', '')}）",
           f"- 结论：**{'通过' if ok else ('未找到测试' if verdict == 'empty' else '未通过')}**",
           f"- 证据结论：**{evidence_state}**（{verdict}）",
+          f"- 隔离：{sandbox_levels}；宿主隔离={sandbox_host}；降级={sandbox_degraded}",
           f"- 用例：{passed} passed / {failed} failed / {errors} errors / {skipped} skipped",
           f"- 分片：{len(rows)} 片，耗时合计 {duration}s", "",
           "## 分片明细", "", "| 分片 | 文件 | passed | failed | errors | 耗时 | 结论 |",
@@ -527,6 +555,7 @@ td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c
 用例 {passed} passed / {failed} failed / {errors} errors / {skipped} skipped　
 分片 {len(rows)}，耗时合计 {duration}s　
 证据结论：<b>{evidence_state}</b>（{verdict}）</div>
+<div>隔离：{esc(sandbox_levels)}；宿主隔离={esc(sandbox_host)}；降级={esc(sandbox_degraded)}</div>
 <div>仓库：<code>{esc(repo)}</code></div>
 <table><thead><tr><th>分片</th><th>文件</th><th>passed</th><th>failed</th><th>errors</th>
 <th>耗时</th><th>结论</th></tr></thead><tbody>{html_rows}</tbody></table>
@@ -539,7 +568,7 @@ td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c
     md_path.write_text(md_text, encoding="utf-8")
     html_path.write_text(html, encoding="utf-8")
     summary = {"ok": ok, "verdict": verdict, "evidence_state": evidence_state,
-               "stage": policy["name"],
+               "stage": policy["name"], "sandbox": sandbox_summary,
                "passed": passed, "failed": failed,
                "errors": errors, "skipped": skipped, "duration_s": duration,
                "shards": len(rows), "expected_shards": expected,

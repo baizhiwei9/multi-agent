@@ -38,21 +38,27 @@ python -m multi_agent.integrations.release_test \
 - `pool.map` 保序，报告分片顺序与 plan 的 `s1..sN` 一致；`--concurrency 1` 可回退串行。
 - Hub 流水线里的 `release_test` 仍通过 `foreach` 逐片派单并发执行。
 
-## 隔离（默认开，每片一份）
+## 隔离（默认开启，优先 namespace，不能跑才降级）
 
-每个分片都是一次 `run_shard`，默认自带隔离；多 agent 并发跑片时互不相干。
+每个分片都是一次 `run_shard`，`auto` 会先实际探测 `bwrap` 能否创建 namespace：
 
-- **代码副本**：git 仓走 worktree；工作区有未提交改动时用 `git stash create` 造临时
-  commit（不改工作区），未跟踪文件逐个复制。非 git 目录整体复制。
-- **环境副本**：子进程只拿白名单变量（PATH/LANG/TZ/代理/证书），`HOME`、`TMPDIR`、
-  `XDG_*` 全指向沙箱根，`PYTHONPATH` 指向副本，`PYTHONNOUSERSITE=1`。
-- **收尾**：worktree `remove --force` + 删沙箱根；失败补 `prune`，不在源仓留元数据。
-- **失败即失败**：沙箱起不来返回 `sandbox_failed`，**不会退回原地执行**——退回去等于静默
-  失去隔离。
-- 回执里的 `sandbox` 字段写明 `isolated/backend/root/dirty`，报告不展示路径。
+- **高安全 `namespace`**：`bwrap --unshare-all` 新建 mount/user/PID/network/IPC/UTS
+  namespace；只把当前沙箱副本挂到 `/sandbox`，系统库只读挂载，`/root`、`/home`、
+  原仓路径和宿主 `/tmp` 不可见。高安全后端用整体复制，不挂 worktree 的 `.git` 指针；
+  默认不共享网络。
+- **低安全 `process`（降级）**：`bwrap` 不可用时退回 worktree/copy + 环境白名单 +
+  独立 `HOME`/`TMPDIR`。它能防误写仓库、缓存和用户目录，**不能**防绝对路径写宿主、
+  联网或资源耗尽。
+- **探测与降级**：`auto` 探测失败且 `allow_degraded=true` 时降级，并在回执里标记
+  `degraded: true` 和 `fallback_reason`；`backend: "bwrap"` 或 `allow_degraded: false`
+  时直接 `sandbox_failed`，不会退回原地执行。
+- **收尾**：namespace/副本随沙箱销毁；worktree `remove --force` 失败补 `prune`，不在
+  源仓留元数据。
+- 回执里的 `sandbox` 写明 `isolation_level`、`host_isolated`、`network_isolated`、
+  `degraded`、`fallback_reason`；报告只展示级别和降级状态，不展示路径。
 
-容器后端（docker/podman）未实现：本机无运行时，写了也跑不起来；CI 的 GitHub runner
-本身是一次性容器。要加只需新增 backend，`run` 契约不变。
+`bwrap` 需要内核允许 unprivileged user namespace；`backend: "docker"` 等容器后端仍未
+实现，会直接报错而不是静默降级。
 
 ## 判定与产出
 
@@ -71,15 +77,20 @@ python -m multi_agent.integrations.release_test \
 `tester/run`（repo_tests）同样默认隔离，单任务一次沙箱；显式传 `"sandbox": false`
 才会原地跑。
 
-### sandbox 段（都可省，默认开启）
+### sandbox 段（都可省，默认开启 + auto 优先 namespace）
 
 ```json
-{"sandbox": {"enabled": true, "copy": "auto", "backend": "auto",
+{"sandbox": {"enabled": true, "backend": "auto", "copy": "auto",
+             "allow_degraded": true, "network": false,
              "env": {"DATAHUB_ROOT": "{sandbox}/data"}}}
 ```
 
-- `enabled`：开关；`copy`：`auto`（git 走 worktree）或 `copy`（整体复制）。
-- `env`：额外环境变量，值里的 `{sandbox}` 替换成沙箱根——把项目的数据库/数据目录
-  指进沙箱，测试就不会碰真实数据。
-- `backend`：`auto`/`worktree`/`copy`；写 `docker` 等会直接报错（容器后端未实现，
-  不接受静默降级）。
+- `enabled`：开关。
+- `backend`：`auto`（先 bwrap，再按 `allow_degraded` 决定是否降级）、`bwrap`
+  （强制 namespace）、`worktree`/`copy`（强制低安全后端）。
+- `allow_degraded`：仅 `auto` 生效；设为 false 时 bwrap 不可用直接失败。
+- `network`：仅 namespace 后端生效；false 时使用独立 network namespace，不联网；
+  true 时用 `--share-net` 保留宿主网络（会降低隔离）。
+- `copy`：低安全后端用；`auto`（git 走 worktree）或 `copy`（整体复制）。
+- `env`：额外环境变量；`{sandbox}` 在 namespace 下指向 `/sandbox`，在 process 下
+  指向宿主机上的沙箱根——把项目的数据目录指进沙箱，测试就不会碰真实数据。
