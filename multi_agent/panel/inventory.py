@@ -30,6 +30,7 @@ from .costs import collect_cost
 from .profile import Profile, ProfileError, load_profile
 from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
                           split_goal)
+from .teams import discover_teams, sibling_profile_paths
 
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
 
@@ -167,7 +168,6 @@ class PanelState:
         if hub_cfg.get("token_env"):
             token = os.environ.get(str(hub_cfg["token_env"]), "")
         token = token or os.environ.get("MULTI_AGENT_TOKEN", "")
-        self.hub = hub or HubProbe(url=str(hub_cfg.get("url") or ""), token=token)
         default_state = Path(self.profile_path).expanduser().with_suffix(".panel_state.json")
         self.state_path = Path(state_path or os.environ.get("MULTI_AGENT_PANEL_STATE")
                                or default_state)
@@ -175,8 +175,18 @@ class PanelState:
         self._claims: Dict[str, Dict[str, Any]] = {}
         self._tasks: List[Dict[str, Any]] = []
         self._orchestrations: Dict[str, Dict[str, Any]] = {}
+        self._hub_url = str(hub_cfg.get("url") or "").rstrip("/")
+        self._registered_teams: List[str] = []
+        self._agent_presets: Dict[str, Dict[str, str]] = {}
+        self._agent_commands: Dict[str, Dict[str, str]] = {}
         self._state_error = ""
         self._load_state()
+        if hub is not None:
+            self.hub = hub
+            if getattr(hub, "url", ""):
+                self._hub_url = str(hub.url).rstrip("/")
+        else:
+            self.hub = HubProbe(url=self._hub_url, token=token)
 
     # ---------- 持久化 ----------
     def _load_state(self) -> None:
@@ -190,6 +200,25 @@ class PanelState:
             return
         self._claims = dict(raw.get("claims") or {})
         self._tasks = list(raw.get("tasks") or [])
+        if raw.get("hub_url"):
+            self._hub_url = str(raw["hub_url"]).rstrip("/")
+        teams = raw.get("registered_teams") or []
+        if isinstance(teams, list):
+            self._registered_teams = [str(t) for t in teams if str(t).strip()]
+        ap = raw.get("agent_presets") or {}
+        if isinstance(ap, dict):
+            self._agent_presets = {
+                str(tid): {str(aid): str(pid) for aid, pid in (rows or {}).items()
+                           if str(aid).strip() and str(pid).strip()}
+                for tid, rows in ap.items() if isinstance(rows, dict)
+            }
+        ac = raw.get("agent_commands") or {}
+        if isinstance(ac, dict):
+            self._agent_commands = {
+                str(tid): {str(aid): str(cmd) for aid, cmd in (rows or {}).items()
+                           if str(aid).strip() and str(cmd).strip()}
+                for tid, rows in ac.items() if isinstance(rows, dict)
+            }
         orchs = raw.get("orchestrations") or {}
         if isinstance(orchs, list):
             self._orchestrations = {
@@ -205,7 +234,11 @@ class PanelState:
         """落盘：临时文件原子替换；失败重试一次并向上抛，调用方必须回滚内存态。"""
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"claims": self._claims, "tasks": self._tasks,
-                   "orchestrations": self._orchestrations}
+                   "orchestrations": self._orchestrations,
+                   "hub_url": self._hub_url,
+                   "registered_teams": self._registered_teams,
+                   "agent_presets": self._agent_presets,
+                   "agent_commands": self._agent_commands}
         data = json.dumps(payload, ensure_ascii=False, indent=2)
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
         last = None
@@ -251,6 +284,8 @@ class PanelState:
                 "hub": {"configured": hub["configured"], "online": hub["online"],
                         "offline": bool(hub.get("offline")),
                         "error": hub["error"],
+                        "url": str(getattr(self.hub, "url", "") or ""),
+                        "token_set": bool(getattr(self.hub, "token", "")),
                         "agents_alive": sum(1 for a in hub["agents"] if a.get("alive")),
                         "tasks_running": sum(1 for t in hub["tasks"]
                                              if t.get("state") not in TERMINAL)},
@@ -277,6 +312,7 @@ class PanelState:
                 "catalog": catalog,
                 "dispatchable_actions": dispatchable_catalog(catalog),
                 "orchestrations": list(self._orchestrations.values())[-50:],
+                "registered_teams": list(self._registered_teams),
                 "state": {"ok": not bool(self._state_error),
                           "error": self._state_error,
                           "path": str(self.state_path)},
@@ -1150,3 +1186,156 @@ class PanelState:
         with self._lock:
             self.profile = load_profile(self.profile_path, overlay=self.overlay_path or None)
             return {"ok": True, "counts": self.profile.counts()}
+
+    # ---------- 接入 Hub / 团队模板 / 外部绑定器 ----------
+    def connect_hub(self, url: str, token: str = "") -> Dict[str, Any]:
+        """面板上填 Hub URL（+ token）并尝试接通。
+
+        只持久化 URL，token 只留在进程内存里；接口和状态文件都不会回显明文 token。
+        已配置同 URL 时可只更新 token；token 留空则保留当前内存里的 token。
+        """
+        new_url = str(url or "").strip().rstrip("/")
+        if not new_url:
+            return {"ok": False, "code": "bad_request", "error": "需要 Hub URL"}
+        if not (new_url.startswith("http://") or new_url.startswith("https://")):
+            return {"ok": False, "code": "bad_request",
+                    "error": "Hub URL 需要以 http:// 或 https:// 开头"}
+        new_token = str(token or "").strip() or str(getattr(self.hub, "token", "") or "")
+        with self._lock:
+            old_url = self._hub_url
+            old_hub = self.hub
+            old_hub_url = getattr(old_hub, "url", "")
+            old_hub_token = getattr(old_hub, "token", "")
+            self._hub_url = new_url
+            if hasattr(old_hub, "url") and hasattr(old_hub, "token"):
+                old_hub.url = new_url
+                old_hub.token = new_token
+                if hasattr(old_hub, "offline"):
+                    old_hub.offline = False
+            else:
+                self.hub = HubProbe(url=new_url, token=new_token)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._hub_url = old_url
+                self.hub = old_hub
+                if hasattr(old_hub, "url"):
+                    old_hub.url = old_hub_url
+                    old_hub.token = old_hub_token
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"Hub 配置落盘失败：{e}"}
+            probe = self.hub.snapshot()
+            return {"ok": True, "hub": {
+                "configured": bool(probe.get("configured")),
+                "online": bool(probe.get("online")),
+                "offline": bool(probe.get("offline")),
+                "error": probe.get("error") or "",
+                "url": new_url,
+                "token_set": bool(new_token),
+                "agents_alive": sum(1 for a in probe.get("agents") or []
+                                    if a.get("alive")),
+            }}
+
+    def teams(self, profile_paths: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        """可接入的团队模板目录（来自 profile YAML），带在线状态与 attach 命令。"""
+        with self._lock:
+            live = self.hub.agents() if self.hub.configured else None
+            paths = list(profile_paths) if profile_paths else \
+                sibling_profile_paths(self.profile_path)
+            if self.profile_path not in paths:
+                paths.insert(0, self.profile_path)
+            return discover_teams(
+                paths, hub_url=str(getattr(self.hub, "url", "") or self._hub_url),
+                live_agents=live or [],
+                registered=self._registered_teams,
+                agent_presets={k: dict(v) for k, v in self._agent_presets.items()},
+                agent_commands={k: dict(v) for k, v in self._agent_commands.items()})
+
+    def register_team(self, team_id: str,
+                      profile_paths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """登记一个团队模板（只记录选择）；真正在线仍需在各机器跑 attach 命令。"""
+        team_id = str(team_id or "").strip()
+        if not team_id:
+            return {"ok": False, "code": "bad_request", "error": "需要 team id"}
+        with self._lock:
+            teams = self.teams(profile_paths)
+            team = next((t for t in teams if t["id"] == team_id), None)
+            if team is None:
+                return {"ok": False, "code": "team_missing",
+                        "error": f"没有这个团队模板：{team_id!r}"}
+            if team_id in self._registered_teams:
+                team["registered"] = True
+                return {"ok": True, "team": team, "idempotent": True,
+                        "note": "团队已登记；Agent 进程需运行 attach 命令后才会在线"}
+            old = list(self._registered_teams)
+            self._registered_teams.append(team_id)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._registered_teams = old
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"团队登记落盘失败：{e}"}
+            team["registered"] = True
+            return {"ok": True, "team": team,
+                    "note": ("团队模板已登记。在对应机器复制各 Agent 的 attach 命令"
+                             "（可选 Claude Code / Codex / OpenClaw 龙虾 / Hermes / DSH / 自定义）"
+                             "运行后才会注册上线；面板不能替远端进程启动")}
+
+    def set_agent_attach(self, team_id: str, agent_id: str, *,
+                         preset: str = "", command: Optional[str] = None,
+                         profile_paths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """保存某个 Agent 的接入运行时预设 / 自定义命令，并返回更新后的团队卡片。"""
+        team_id = str(team_id or "").strip()
+        agent_id = str(agent_id or "").strip()
+        if not team_id or not agent_id:
+            return {"ok": False, "code": "bad_request",
+                    "error": "需要 team_id 和 agent_id"}
+        from ..external import resolve_attach_preset
+        pid = str(preset or "").strip()
+        if pid:
+            try:
+                pid, _meta = resolve_attach_preset(pid)
+            except ValueError as e:
+                return {"ok": False, "code": "bad_request", "error": str(e)}
+        else:
+            old_pid = self._agent_presets.get(team_id, {}).get(agent_id, "")
+            pid = old_pid or "claude"
+        cmd = None if command is None else str(command).strip()
+        if "--token" in str(cmd or ""):
+            return {"ok": False, "code": "bad_request",
+                    "error": "自定义命令不要写 --token 明文；token 由 attach 从 $MULTI_AGENT_TOKEN 读取"}
+        if pid == "custom" and not cmd and command is not None:
+            return {"ok": False, "code": "bad_request",
+                    "error": "自定义接入需要填写命令"}
+        with self._lock:
+            teams = self.teams(profile_paths)
+            team = next((t for t in teams if t["id"] == team_id), None)
+            if team is None:
+                return {"ok": False, "code": "team_missing",
+                        "error": f"没有这个团队模板：{team_id!r}"}
+            if not any(a["id"] == agent_id for a in team.get("agents") or []):
+                return {"ok": False, "code": "agent_missing",
+                        "error": f"团队 {team_id!r} 里没有 Agent {agent_id!r}"}
+            old_presets = {k: dict(v) for k, v in self._agent_presets.items()}
+            old_commands = {k: dict(v) for k, v in self._agent_commands.items()}
+            self._agent_presets.setdefault(team_id, {})[agent_id] = pid
+            if command is not None:
+                if cmd:
+                    self._agent_commands.setdefault(team_id, {})[agent_id] = cmd
+                else:
+                    self._agent_commands.get(team_id, {}).pop(agent_id, None)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._agent_presets = old_presets
+                self._agent_commands = old_commands
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"接入预设落盘失败：{e}"}
+            updated = next((t for t in self.teams(profile_paths)
+                            if t["id"] == team_id), None) or team
+            agent = next((a for a in updated.get("agents") or []
+                          if a["id"] == agent_id), {})
+            return {"ok": True, "team": updated, "agent": agent,
+                    "preset": agent.get("attach_preset", pid),
+                    "attach_command": agent.get("attach_command", ""),
+                    "note": f"{agent_id} 接入方式已保存为 {agent.get('attach_preset', pid)}"}

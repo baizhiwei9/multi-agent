@@ -195,6 +195,7 @@ tasks:                       # 面板上的「一键派活」模板
 | GET | `/api/orchestrations` | 最近的无模板编排记录 |
 | GET | `/api/orchestration/<id>` | 单条编排详情（节点/结果/归并） |
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
+| GET | `/api/teams` | 可接入团队模板目录（profile YAML + 在线状态 + 各运行时 attach 命令） |
 | GET | `/api/workspace` | 公司视图：所有应用 + 聚合计数 |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
@@ -203,6 +204,9 @@ tasks:                       # 面板上的「一键派活」模板
 | POST | `/api/orchestrate` | `{goal, template_id?, params?, wait?, planner?, timeout_s?, idempotency_key?}` 有模板直派 / 无模板拆派归并 |
 | POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?, want_to_do?, can_do?}` 建角色 |
 | POST | `/api/reload` | 重载 profile |
+| POST | `/api/hub` | `{url, token?}` 设置 Hub URL（token 只留内存，不落盘不回显）并探测 |
+| POST | `/api/teams/register` | `{team_id}` 登记团队模板（只记录选择，不代为启动进程） |
+| POST | `/api/teams/preset` | `{team_id, agent_id, preset, command?}` 保存该 Agent 的接入运行时或自定义命令 |
 
 带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`；浏览器也可用 `?token=…`。
 
@@ -211,7 +215,8 @@ tasks:                       # 面板上的「一键派活」模板
 - 位置：`<profile>.overlay.json`（可用 `--overlay` / `MULTI_AGENT_PROFILE_OVERLAY` 改）；
 - 只允许四类改动：改模型档位、加角色、加 Agent、改 Agent 的模型与挂载；
 - 加载顺序：YAML → overlay 覆盖 → 校验。删掉 overlay 就回到模板状态；
-- 状态文件 `<profile>.panel_state.json` 存认领与任务，和 overlay 分开（可清理、可审计）。
+- 状态文件 `<profile>.panel_state.json` 存认领、任务、Hub URL、已登记团队和 Agent 接入预设/自定义命令，
+  和 overlay 分开（可清理、可审计）；**Hub token 只留进程内存，不写入状态文件、不回显**。
 
 ## 8. 示例配置
 
@@ -313,7 +318,31 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   根任务标「根」，节点颜色对应成功 / 失败 / 运行中；同一轮的模型费用一并显示；
 - 没有 Hub 任务的纯本地面板派活，也能点开，显示单节点（不会假装有子任务）。
 
-## 12. 不做什么
+## 12. 接入与注册（面板窗口 + 多运行时 attach）
+
+页面顶部「接入与注册」是填 Hub 地址和注册团队/Agent 的窗口：
+
+- **Hub URL / Token**：填 `http://…` 或 `https://…`，点「接通 Hub」保存并探测。
+  URL 写进 `<profile>.panel_state.json`；token 只留进程内存，重启后从
+  `MULTI_AGENT_TOKEN`（或 profile 的 `hub.token_env`）读取，不回显、不落盘；
+- **团队模板**：自动列出同目录 / 当前 workspace 的 `config/profiles/*.yaml`
+  （如 `debate_stock`、`meeting`），卡片显示角色、任务模板、模型档、Agent 列表和在线数；
+  点「登记团队」记录选择（落盘 `registered_teams`），页面明确提示**登记不等于在线**；
+- **每个 Agent 的运行时**：下拉选择 Claude Code / Codex / OpenClaw（龙虾）/ Hermes /
+  DSH（DeepSeek Harness）/ 自定义命令，页面即时切换对应的 `multi-agent attach …` 命令，
+  可复制到对应机器运行；选择与自定义命令落盘（`agent_presets` / `agent_commands`）；
+- **出站绑定器，不推绑定器文件**：不需要远端向 Hub 发绑定器或配置公网入口。
+  在 Agent 所在机器跑 `multi-agent attach --hub <URL> --id <agent_id> --preset <runtime> ...`，
+  它会出站 `register → heartbeat → 长轮询 inbox → result`；任务说明/JSON 走 stdin
+  （命令含 `{prompt}` 时替换成参数），stdout 按 JSON / JSONL / 文本整理回传。
+  命令末尾引用 `--token "$MULTI_AGENT_TOKEN"`，不写明文 token；
+- **自定义命令**：其他项目的 Agent（包括其他 DSH 部署、自研脚本）选「自定义命令」，
+  填可执行命令即可（`--token` 不允许写进命令文本）。DSH 预设直接走本仓
+  `DSHSubagentRunner` 的 `dsh --profile sdk` 会话，不经过 shell。
+
+各运行时细节见 [`ATTACH.md`](ATTACH.md)。
+
+## 13. 不做什么
 
 - 不做常驻流程调度（预定义流水线归 Coordinator，见 `docs/ORCHESTRATION.md`）；
   面板只做即时的一次性无模板编排（拆→派→归并），不替代 Coordinator；

@@ -9,12 +9,16 @@
     GET  /api/catalog     可派能力目录（含模型、槽位、角色自我上报）
     GET  /api/orchestrations       编排记录列表
     GET  /api/orchestration/<id>   单次编排（计划/节点状态/归并结果）
+    GET  /api/teams       团队模板目录（debate_stock / meeting 等 + 在线状态 + attach 命令）
     POST /api/claim       {role, agent}        认领角色
     POST /api/release     {role}               释放
     POST /api/dispatch    {role, action, params, agent, idempotency_key}  派活
     POST /api/orchestrate {goal, template_id, params, wait, ...}  有模板直派/无模板拆分编排
     POST /api/roles       {name, agent, actions, ...}    建角色（写 overlay）
     POST /api/reload      重载 profile
+    POST /api/hub         {url, token}         接入 Hub（URL 落盘，token 只在内存）
+    POST /api/teams/register {team_id}         登记团队模板并返回各 Agent 的 attach 命令
+    POST /api/teams/preset {team_id, agent_id, preset, command?} 保存 Agent 接入运行时/自定义命令
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -140,6 +144,14 @@ def _make_handler(state: PanelState, token: Optional[str],
                 raise KeyError(f"没有这个应用：{app_id!r}")
             return st
 
+        def _team_profile_paths(self):
+            if workspace is None:
+                return None
+            try:
+                return [str(a.profile_path) for a in workspace.workspace.apps]
+            except AttributeError:
+                return None
+
         # ---------- 路由 ----------
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -184,6 +196,16 @@ def _make_handler(state: PanelState, token: Optional[str],
                     run_id = path.split("/api/orchestration/", 1)[1].strip()
                     res = st.orchestration(run_id)
                     return self._send(200 if res.get("ok") else 404, res)
+                if path == "/api/teams":
+                    teams = st.teams(self._team_profile_paths())
+                    hub_url = str(getattr(st.hub, "url", "") or "")
+                    return self._send(200, {
+                        "ok": True, "teams": teams,
+                        "hub": {"url": hub_url, "configured": bool(hub_url),
+                                "token_set": bool(getattr(st.hub, "token", "")),
+                                "online": bool(teams) and any(
+                                    t.get("online_agents") for t in teams)},
+                    })
                 if path == "/api/overview":
                     snap = st.snapshot()
                     return self._send(200, {"ok": True, "profile": snap["profile"],
@@ -246,6 +268,32 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/reload":
                     return self._send(200, st.reload())
+                if path == "/api/hub":
+                    res = st.connect_hub(str(body.get("url") or ""),
+                                         str(body.get("token") or ""))
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "state_persist_failed" else 400)
+                    return self._send(status, res)
+                if path == "/api/teams/register":
+                    res = st.register_team(
+                        str(body.get("team_id") or body.get("id") or ""),
+                        self._team_profile_paths())
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "state_persist_failed" else 404)
+                    return self._send(status, res)
+                if path == "/api/teams/preset":
+                    res = st.set_agent_attach(
+                        str(body.get("team_id") or body.get("id") or ""),
+                        str(body.get("agent_id") or body.get("agent") or ""),
+                        preset=str(body.get("preset") or ""),
+                        command=(body.get("command") if body.get("command") is not None
+                                 else None),
+                        profile_paths=self._team_profile_paths())
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "state_persist_failed" else
+                        (404 if res.get("code") in ("team_missing", "agent_missing")
+                         else 400))
+                    return self._send(status, res)
             except Exception as e:
                 return self._error(500, "server_error", f"{type(e).__name__}: {e}")
             return self._error(404, "not_found", f"没有这个路径：{path}")

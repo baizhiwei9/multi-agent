@@ -155,7 +155,23 @@ python -m multi_agent.integrations.claude_subagents exec \
 - 参数非法返回 `{ok: false, error: "bad_params", ...}`；未知能力/动作同样返回 JSON 错误。
 - 子代理不重写规则引擎：只把 `params` 传给确定性实现并原样返回其 JSON 输出。
 
-## 5. 代码位置与测试
+## 5. 把 Claude Code 注册到 Hub（出站 attach，不推绑定器）
+
+Claude Code 所在机器不需要向 Hub 发绑定器文件：面板「接入与注册」或
+`multi-agent attach --preset claude` 会出站注册、心跳、长轮询领任务：
+
+```bash
+multi-agent attach --hub http://127.0.0.1:8787 --id research-a \
+  --preset claude --role analyst:brief --slots 1 --concurrency 1 \
+  --command "claude -p --output-format json" --token "$MULTI_AGENT_TOKEN"
+```
+
+任务说明走 stdin，stdout 的 `{"result": "..."}` 整理成 `{"text": ...}` 回传；
+同一套 attach 也支持 Codex / OpenClaw（龙虾）/ Hermes / DSH / 自定义命令，
+见 [`ATTACH.md`](ATTACH.md)。本节是“一个 Claude Code 进程挂成一个 Hub Agent”；
+上文 Runner/Bridge 是“一个 lead 在进程内并发起多个 `claude -p` 子会话”。
+
+## 6. 代码位置与测试
 
 - `multi_agent/integrations/claude_subagents.py`：定义生成、Runner、Bridge、exec/install CLI。
 - `multi_agent/cli.py`：`multi-agent claude-agents` 子命令。

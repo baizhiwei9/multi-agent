@@ -126,6 +126,22 @@ python -m multi_agent.integrations.dsh_subagents exec \
 - `tester/plan|run_shard|report|policy` → `release_test.run_action`；
 - 参数非法返回 `{ok: false, error: "bad_params", ...}`。
 
+## 出站接入：把 DSH 进程挂成 Hub Agent
+
+除上文进程内 Bridge 外，也可以直接起一个 DSH 接入进程（每个任务启动独立
+`dsh --profile sdk` 会话）：
+
+```bash
+multi-agent attach --hub http://127.0.0.1:8787 --id dsh-reviewer \
+  --preset dsh --role reviewer:review --slots 2 --concurrency 2 \
+  --dsh-profile sdk --dsh-model deepseek-flash --permission-mode workspace-write \
+  --token "$MULTI_AGENT_TOKEN"
+```
+
+它在面板「接入与注册」里选 DSH 预设即可复制同样的命令；不走文本命令/stdin，
+复用 `DSHSubagentRunner`。其他项目的 DSH 或不同 CLI 参数可用 `--preset custom
+--command "..."` 覆盖。详见 [`ATTACH.md`](ATTACH.md)。
+
 ## 代码位置与测试
 
 - `multi_agent/integrations/dsh_subagents.py`：Runner、Bridge、确定性 exec CLI。
