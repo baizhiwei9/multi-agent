@@ -1,6 +1,6 @@
 """仓库测试执行（capability=`tester`，action=`run`）—— 把"这个项目自己的测试"接进流水线。
 
-只做一件事：在目标仓里跑一次测试命令，把结果结构化成 `{ok, passed, failed, tail}`。
+只做一件事：在目标仓的沙箱副本里跑一次测试命令，把结果结构化成 `{ok, passed, failed, tail}`。
 不做断言改写、不改代码、不联网。默认 `python -m pytest -q`，可用 params.cmd 覆盖。
 """
 from __future__ import annotations
