@@ -99,6 +99,7 @@ _READONLY_PREFIXES = ("read", "search", "get", "list", "query", "fetch", "lookup
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CONFIG_REL = os.path.join("config", "llm.json")
 _LOCAL_CONFIG = "llm.local.json"   # 与主配置同目录，不进仓库，专门放 Key
+_APP_OVERLAY_ENV = "MULTI_AGENT_LLM_LOCAL"   # 项目/app 私有的额外覆盖文件
 _BUILTIN_CONFIG = {
     "enabled": False,
     "default": {"backend": "http", "url": "", "model": "", "token": "",
@@ -145,13 +146,15 @@ def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_config(path: Optional[str] = None) -> Dict[str, Any]:
-    """读模型配置：内置默认 ← `config/llm.json` ← 同目录 `llm.local.json`。
+    """读模型配置：内置默认 ← `config/llm.json` ← 同目录 `llm.local.json`
+    ← `MULTI_AGENT_LLM_LOCAL` 指定的 app 私有覆盖文件。
 
     本地覆盖文件的用途是**直接填 Key**：主配置里 `token` 写 `${ENV:LLM_TOKEN}` 占位，
     真正的 Key 放 `config/llm.local.json`（已在 `.gitignore`），不用 export、也不会误提交。
     也可以反过来——主配置留空、只在本地文件里写 `{"profiles": {"chat": {"token": "sk-..."}}}`。
 
-    显式传 `path` 时不合并本地文件（测试与多环境切换用）。
+    显式传 `path` 时不合并同目录本地文件（测试与多环境切换用）；app 私有覆盖
+    仍由 `MULTI_AGENT_LLM_LOCAL` 显式指定。
     """
     target = path or config_path()
     out: Dict[str, Any] = {}
@@ -166,8 +169,17 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
             out = _merge(out, _read_json(local))
         else:
             local = ""
+    extra = ""
+    overlay = os.environ.get(_APP_OVERLAY_ENV)
+    if overlay:
+        extra = os.path.abspath(os.path.expanduser(overlay))
+        if os.path.isfile(extra):
+            out = _merge(out, _read_json(extra))
+        else:
+            extra = ""
     out["_path"] = target
     out["_local_path"] = local
+    out["_app_local_path"] = extra
     return out
 
 

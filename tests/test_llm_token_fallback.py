@@ -80,6 +80,28 @@ def test_literal_empty_token_still_falls_back(tmp_path, monkeypatch):
     assert callable(fn) and reason == ""
 
 
+def test_app_local_overlay_overrides_profile_token(tmp_path, monkeypatch):
+    """每个 app 的私有配置可通过 MULTI_AGENT_LLM_LOCAL 覆盖 main/local 配置。"""
+    path = _write_config(tmp_path, {
+        "chat": {"url": "https://api.siliconflow.cn/v1",
+                 "model": "flash", "token": "${ENV:LLM_TOKEN}"},
+    })
+    overlay = tmp_path / "app-llm.local.json"
+    overlay.write_text(json.dumps({
+        "default": {"url": "http://127.0.0.1:3080/akllm/v1"},
+        "profiles": {"chat": {"token": "ak-dsh-local"}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("MULTI_AGENT_LLM_CONFIG", str(path))
+    monkeypatch.setenv("MULTI_AGENT_LLM_LOCAL", str(overlay))
+    monkeypatch.delenv("LLM_TOKEN", raising=False)
+
+    prof = L.profile_config("chat")
+    assert prof["token"] == "ak-dsh-local"
+    assert prof["token_source"] == "inline"
+    loaded = L.load_config()
+    assert loaded["_app_local_path"].endswith("app-llm.local.json")
+
+
 def test_status_excludes_profile_missing_its_key(tmp_path, monkeypatch):
     """自检里「有端点但缺自家 Key」不该算 ready，并列出缺的变量名。"""
     path = _write_config(tmp_path, {
