@@ -191,6 +191,56 @@ def _make_handler(state: PanelState, token: Optional[str],
                 self.path = suffix + (("?" + parsed.query) if parsed.query else "")
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/") or "/"
+            if path.startswith("/api/orchestration/"):
+                if not self._authorized():
+                    return self._error(401, "unauthorized", "需要 X-Panel-Token")
+                try:
+                    st = self._app_state(parsed)
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 4 and parts[2] and parts[3] in ("report", "artifact"):
+                        run_id, action = parts[2], parts[3]
+                        if action == "report":
+                            run = st.get_orchestration(run_id)
+                            if run is None:
+                                return self._error(404, "run_missing",
+                                                   f"没有这次编排：{run_id!r}")
+                            output = str(run.get("output") or "")
+                            if not output.strip():
+                                return self._error(404, "output_missing",
+                                                   "这次编排还没有可下载的输出")
+                            data = output.encode("utf-8")
+                            self.send_response(200)
+                            self._cors()
+                            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                            self.send_header("Content-Disposition",
+                                             f'attachment; filename="report-{run_id}.md"')
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            return self.wfile.write(data)
+                        q = parse_qs(parsed.query)
+                        art = st.orchestration_artifact_path(
+                            run_id, (q.get("index") or [""])[0])
+                        if art is None:
+                            return self._error(404, "artifact_missing",
+                                               "没有这个产出文件")
+                        data = art.read_bytes()
+                        mime = mimetypes.guess_type(str(art))[0] or "application/octet-stream"
+                        safe_name = art.name.replace('"', "").replace("\r", "").replace("\n", "")
+                        ascii_name = (safe_name.encode("ascii", "ignore").decode()
+                                      or f"artifact-{q.get('index', ['0'])[0]}{art.suffix}")
+                        self.send_response(200)
+                        self._cors()
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Disposition",
+                                         f"attachment; filename=\"{ascii_name}\"; "
+                                         f"filename*=UTF-8''{quote(safe_name)}")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        return self.wfile.write(data)
+                except KeyError as e:
+                    return self._error(404, "app_missing", str(e))
+                except Exception as e:
+                    return self._error(500, "server_error", f"{type(e).__name__}: {e}")
             if path in ("/", "/index.html"):
                 if workspace is not None:
                     q = parse_qs(parsed.query)
