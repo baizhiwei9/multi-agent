@@ -261,6 +261,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--overlay", default=None,
                    help="面板改动写到哪（默认 <profile>.overlay.json）")
     p.add_argument("--print-json", action="store_true", help="启动前先打印一次清单")
+    p.add_argument("--snapshot", default=None, metavar="OUT.html",
+                   help="生成自包含静态快照后退出（数据内联、只读、不需要端口）")
+    p.add_argument("--offline", action="store_true",
+                   help="生成快照时不连 Hub（运行态显示为未知）")
     p.add_argument("--token", default=None)
 
     p = sub.add_parser("modes", help="三种运行模式：plugin / standalone / panel")
@@ -435,6 +439,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if a.cmd == "panel":
+        if a.snapshot:
+            from .panel.snapshot import render_snapshot
+            res = render_snapshot(a.profile, a.snapshot, state_path=a.state,
+                                  overlay=a.overlay, offline=a.offline)
+            print(f"[panel] 快照已生成 {res['path']}（{res['bytes']} bytes）"
+                  + ("，离线" if res["offline"] else ""))
+            print("[panel] " + json.dumps(res["counts"], ensure_ascii=False))
+            return 0
         from .panel.server import PanelServer
         panel = PanelServer(a.profile, host=a.host, port=a.port, state_path=a.state,
                             overlay=a.overlay, token=a.token)

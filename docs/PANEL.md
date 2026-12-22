@@ -169,7 +169,23 @@ tasks:                       # 面板上的「一键派活」模板
 三份都能被 `load_profile()` 校验通过；`balance_ai` 故意留了一个未填模型名的 `judge` 档，
 `meeting` 的 `rule` 档也是空的，用来演示「模型空 = 不可派活」在面板上长什么样。
 
-## 9. 不做什么
+## 9. 静态快照（没有端口也能看）
+
+服务跑在沙箱 / 内网、外面连不上时，把页面导成单文件：
+
+```bash
+multi-agent panel --profile config/profiles/debate_stock.yaml \
+    --snapshot panel.html [--offline]
+```
+
+- **同一份模板**：复用服务端的 `PANEL_HTML`，不维护两套页面；
+- **数据内联**：清单写进 `window.__PANEL__`，打开即有数，不需要服务；
+- **只读**：`fetch` 被换成桩，认领/派活/建角色在这个文件里只提示「这是静态快照」，不改状态；
+- `--offline` 不探 Hub（不跑那 2.5 秒超时），运行态显示为未知；
+- `</script>` 会被转义成 `<\/script>`，描述里写标签不会把页面拆断；
+- 生成的文件不进仓库：它是某一时刻的存档，不是配置。
+
+## 10. 不做什么
 
 - 不做任务编排（那是 Coordinator 的活，见 `docs/ORCHESTRATION.md`）；
 - 不代替席位执行 handler，不碰模型调用；
