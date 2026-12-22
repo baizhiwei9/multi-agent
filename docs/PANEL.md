@@ -1,4 +1,4 @@
-# 管理面板规范（管理模式）
+# 面板规范（管理模式 / 公司视图）
 
 面板是**一个应用**，不是一堆命令的别名：起一个页面，人在这里看清「有多少 Agent、多少角色、
 多少技能、多少知识库、多少模型、谁挂着谁、谁能派活」，然后认领或派活。
@@ -9,6 +9,9 @@
 ```
 multi-agent panel --profile config/profiles/debate_stock.yaml
 # [panel] A股多空辩论（投研侦探团） · mode=panel on http://127.0.0.1:8899
+
+# 多个项目挂在同一张公司视图上
+multi-agent panel --workspace config/panel_workspace.yaml
 ```
 
 ## 1. 角色与归属：Agent = 小组，角色 = 员工
@@ -63,6 +66,10 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
 - **释放**：幂等，没占用也返回成功；
 - **派活**：先判可派活 → 再判 action 属于该角色 → 有 Hub 就提交，没 Hub 就进本地待认领队列
   （队列里带 `error`，不假装派成功）；
+- **指定 Agent**：Hub 只按 `labels` 路由，不认顶层 `agent_id`；面板把目标 Agent 写进
+  `labels.agent_id`（席位注册时同一个字段），所以「派给哪个 Agent」是真的生效，不只是显示；
+- **轮次**：一次派活自动带一个 `round`（可用 `params._round` 指定），
+  连同 `_app` 一起交给席位记账；这两个内部字段不会进 handler 的 `params`；
 - **建角色**：写 overlay 再重载 profile，profile 不合法时回滚 overlay 那一条。
 
 `agent.claim.enabled` 是给「空闲 Agent 自动认领」留的开关。当前版本只提供手动认领与派活，
@@ -140,16 +147,17 @@ tasks:                       # 面板上的「一键派活」模板
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/` | 页面 |
+| GET | `/` | 页面（公司视图为空壳；`?app=<id>` 看某个应用） |
 | GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings） |
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
+| GET | `/api/workspace` | 公司视图：所有应用 + 聚合计数 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
 | POST | `/api/dispatch` | `{role, action, params, agent}` 派活 |
 | POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?}` 建角色 |
 | POST | `/api/reload` | 重载 profile |
 
-带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`。
+带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`；浏览器也可用 `?token=…`。
 
 ## 7. overlay：面板改动不回写 YAML
 
@@ -181,11 +189,64 @@ multi-agent panel --profile config/profiles/debate_stock.yaml \
 - **同一份模板**：复用服务端的 `PANEL_HTML`，不维护两套页面；
 - **数据内联**：清单写进 `window.__PANEL__`，打开即有数，不需要服务；
 - **只读**：`fetch` 被换成桩，认领/派活/建角色在这个文件里只提示「这是静态快照」，不改状态；
-- `--offline` 不探 Hub（不跑那 2.5 秒超时），运行态显示为未知；
+- `--offline` 不探 Hub（不跑那 2.5 秒超时），运行态明确显示「离线 / 未知」，
+  不会被误读成「Hub 没配」；
 - `</script>` 会被转义成 `<\/script>`，描述里写标签不会把页面拆断；
 - 生成的文件不进仓库：它是某一时刻的存档，不是配置。
 
-## 10. 不做什么
+## 10. 公司视图：多个项目挂到同一张面板
+
+一个页面管多个项目/应用，就像一家公司下挂几个小组：
+
+```yaml
+# config/panel_workspace.yaml
+workspace: company
+title: 我的公司
+apps:
+  - id: debate_stock
+    title: A股多空辩论（投研侦探团）
+    profile: config/profiles/debate_stock.yaml
+    connector: hub
+  - id: balance_ai
+    profile: config/profiles/balance_ai.yaml
+    connector: hub
+```
+
+```bash
+multi-agent panel --workspace config/panel_workspace.yaml
+multi-agent panel --workspace config/panel_workspace.yaml \
+    --snapshot company.html --offline
+```
+
+### 10.1 应用 = profile + 连接器（不是给项目写子类）
+
+- **不选子类**：`examples/detective_panel`、`projects/trade/futures_balance.py` 继续是独立项目，
+  不继承面板、不反向依赖 UI，换项目不用改类继承链；
+- **不选项目内嵌**：面板只是读方；把 UI 塞进项目会让每个项目都背一份管理页面；
+- **选应用条目 + 连接器**：workspace 里一行就是一个应用，项目能力仍由它自己的 profile 描述；
+  连接器只回答「去哪里看这个应用的角色活动与费用」。当前通用连接器是 `hub`：
+  读该应用 profile 的 Hub 任务历史和 usage 账本。以后要接项目专有数据，
+  在连接器层加，不动项目代码，也不用复制页面。
+
+### 10.2 角色活动：这一轮每个角色做了什么
+
+- Hub 任务历史按 `capability` 映射回 profile 里的角色；页面「角色活动」列出
+  时间 / 角色 / 动作 / Agent / 状态 / 结果摘要 / 轮次；
+- 每个角色卡片也带自己的最近活动，不把「空闲」误当成「什么都没做过」；
+- 结果摘要只取 `text/summary/decision/...` 的前 180 字，不把整份报告塞进列表。
+
+### 10.3 这一轮费用：按角色与轮次汇总
+
+- AgentRuntime 处理任务时把 `task_id / agent_id / capability / action / round / app`
+  写进 `usage_context`；`llm.chat` 每次调用把上下文一起落到跨进程 usage 账本
+  （`$MULTI_AGENT_USAGE_DIR/usage-YYYY-MM-DD.jsonl`，默认 `~/.cache/multi-agent/usage`）；
+- 面板按 `capability` 与轮次聚合，复用 `UsageLedger` 的单价口径，给出：
+  最近一轮费用、窗口合计、按角色分项、按轮次列表；未回 usage 的调用只计次数，
+  未定价模型按 0 计并标出来；
+- 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个应用，
+  否则不归入，避免不同应用重复计费。
+
+## 11. 不做什么
 
 - 不做任务编排（那是 Coordinator 的活，见 `docs/ORCHESTRATION.md`）；
 - 不代替席位执行 handler，不碰模型调用；

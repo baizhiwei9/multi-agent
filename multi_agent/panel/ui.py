@@ -95,6 +95,15 @@ PANEL_HTML = r"""<!doctype html>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
 
+<h2>费用 <span class="count" id="costNote">按角色 / 轮次（一次派活）汇总，口径同 usage 账本</span></h2>
+<div class="box" id="cost"></div>
+
+<h2>角色活动 <span class="count" id="activityCount"></span></h2>
+<div class="box" style="padding:0;overflow:auto"><table id="activity">
+  <thead><tr><th>时间</th><th>角色</th><th>动作</th><th>Agent</th><th>状态</th>
+    <th>结果摘要</th><th>轮次</th></tr></thead>
+  <tbody></tbody></table></div>
+
 <h2>Agent 小组 <span class="count" id="agentsCount"></span></h2>
 <div class="grid" id="agents"></div>
 
@@ -159,6 +168,9 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast"></div>
 <script>
 let DATA = null, MODES = [];
+const PARAMS = new URLSearchParams(location.search);
+const APP = PARAMS.get("app") || "";
+const TOKEN = PARAMS.get("token") || "";
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -171,8 +183,10 @@ function toast(msg, bad) {
 }
 async function api(path, body) {
   const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},
-                      body: JSON.stringify(body)} : {};
-  const r = await fetch(path, opt);
+                      body: JSON.stringify(body)} : {headers: {}};
+  if (TOKEN) opt.headers["X-Panel-Token"] = TOKEN;
+  const url = APP ? path + (path.includes("?") ? "&" : "?") + "app=" + encodeURIComponent(APP) : path;
+  const r = await fetch(url, opt);
   const d = await r.json().catch(() => ({ok: false, error: "响应不是 JSON"}));
   if (!r.ok || d.ok === false) throw new Error(d.error || ("HTTP " + r.status));
   return d;
@@ -188,10 +202,11 @@ function renderHead(d) {
   $("src").textContent = p.source ? p.source.split("/").slice(-2).join("/") : "";
   $("desc").textContent = p.description || "";
   const hub = $("hub");
-  hub.textContent = !h.configured ? "Hub 未配置（只看组织关系）"
-    : (h.online ? `Hub 在线 · ${h.agents_alive} 个 Agent · ${h.tasks_running} 个任务在跑`
-                : "Hub 离线 · " + (h.error || ""));
-  hub.className = "badge " + (!h.configured ? "" : (h.online ? "ok" : "bad"));
+  hub.textContent = h.offline ? "快照离线 · 运行态未知"
+    : (!h.configured ? "Hub 未配置（只看组织关系）"
+      : (h.online ? `Hub 在线 · ${h.agents_alive} 个 Agent · ${h.tasks_running} 个任务在跑`
+                  : "Hub 离线 · " + (h.error || "")));
+  hub.className = "badge " + (h.offline || !h.configured ? "" : (h.online ? "ok" : "bad"));
   $("metrics").innerHTML =
     metric(c.agents, "Agent 小组") + metric(c.roles, "角色（员工）")
     + metric(`${c.deployable_roles}/${c.roles}`, "可派活角色",
@@ -280,6 +295,67 @@ function renderMounts(d) {
   }).join("") || '<tr><td colspan="6" class="muted">没有角色</td></tr>';
 }
 
+function fmtMoney(value, code) {
+  const c = code || "CNY";
+  return (c === "CNY" ? "¥" : c + " ") + Number(value || 0).toFixed(4);
+}
+function renderCost(d) {
+  const c = d.cost || {};
+  const box = $("cost");
+  if (!c.events) {
+    box.innerHTML = `<span class="muted">最近 ${esc(c.window_hours || 168)} 小时没有模型调用记录
+      （账本目录由 MULTI_AGENT_USAGE_DIR 决定；没回 usage 的调用不计钱）。</span>`;
+    return;
+  }
+  const lr = c.latest_round;
+  let html = `<div class="metrics">
+    ${lr ? metric(fmtMoney(lr.total, lr.currency), "最近一轮（" + (lr.round || "-") + "）", "ok") : ""}
+    ${metric(fmtMoney(c.total, c.currency), "近 " + c.window_hours + " 小时合计")}
+    ${metric(c.events, "调用记录")}
+    ${metric(c.metered + "/" + c.events, "有 usage")}
+    ${c.failed ? metric(c.failed, "失败调用", "bad") : ""}
+  </div>`;
+  if ((c.missing || []).length) {
+    html += `<div class="sub warn">未定价模型（按 0 计）：${c.missing.map(esc).join("、")}</div>`;
+  }
+  const rounds = (c.rounds || []).slice(0, 12);
+  if (rounds.length) {
+    html += `<div style="overflow:auto;margin-top:8px"><table>
+      <thead><tr><th>轮次</th><th>角色</th><th>调用</th><th>费用</th><th>未计量</th><th>时间</th></tr></thead>
+      <tbody>${rounds.map(r => `<tr>
+        <td class="mono">${esc(r.round)}</td>
+        <td>${(r.roles || []).map(x => `<span class="chip">${esc(x)}</span>`).join(" ") || "-"}</td>
+        <td>${esc(r.events)}</td>
+        <td><b>${esc(fmtMoney(r.total, r.currency))}</b></td>
+        <td>${esc(r.unmetered || 0)}</td>
+        <td class="muted">${esc(r.since || "")}</td></tr>`).join("")}</tbody></table></div>`;
+  }
+  const roles = c.roles || [];
+  if (roles.length) {
+    html += `<details style="margin-top:8px"><summary>按角色分项（${roles.length}）</summary>
+      <table><thead><tr><th>角色</th><th>调用</th><th>费用</th><th>模型</th></tr></thead>
+      <tbody>${roles.map(r => `<tr>
+        <td><b>${esc(r.role)}</b></td><td>${esc(r.calls)}</td>
+        <td>${esc(fmtMoney(r.total, c.currency))}</td>
+        <td class="muted">${esc((r.models || []).join("、"))}</td></tr>`).join("")}</tbody></table>
+    </details>`;
+  }
+  box.innerHTML = html;
+}
+function renderActivity(d) {
+  const rows = d.activity || [];
+  $("activityCount").textContent = rows.length + " 条";
+  $("activity").querySelector("tbody").innerHTML = rows.map(a => `<tr>
+    <td class="muted mono">${esc(a.created_iso || "")}</td>
+    <td><b>${esc(a.role || "-")}</b></td>
+    <td><code>${esc(a.action || "")}</code></td>
+    <td><code>${esc(a.agent_id || "")}</code></td>
+    <td>${esc(a.state || "")}</td>
+    <td class="muted">${esc(a.summary || a.error || "")}</td>
+    <td class="mono muted">${esc(a.round || "")}</td></tr>`).join("")
+    || '<tr><td colspan="7" class="muted">还没有角色活动记录（Hub 上有任务，或本面板派过活之后会出现在这里）</td></tr>';
+}
+
 function renderTables(d) {
   $("skillsCount").textContent = (d.skills || []).length + " 个";
   $("skills").querySelector("tbody").innerHTML = (d.skills || []).map(s => `<tr>
@@ -345,7 +421,8 @@ async function load() {
     const [d, o] = await Promise.all([api("/api/panel"), api("/api/overview")]);
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderAgents(d.agents || []); renderForms(d);
-    renderMounts(d); renderTables(d); renderModes();
+    renderMounts(d); renderCost(d); renderActivity(d);
+    renderTables(d); renderModes();
   } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
 }
 async function post(path, body) {

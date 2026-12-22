@@ -236,6 +236,9 @@ class AgentRuntime:
         action = msg.get("action", "")
         params = dict(msg.get("params") or {})
         harness_meta = params.pop("_harness", None)
+        # 面板派活时写进来的内部字段：不进 handler 参数，只用于记账归属。
+        round_id = str(params.pop("_round", "") or task_id)
+        app_id = str(params.pop("_app", "") or self.labels.get("app") or "")
         started = time.time()
         fn = self._handlers.get((capability, action))
         if fn is None:
@@ -255,9 +258,18 @@ class AgentRuntime:
             except Exception:  # noqa: BLE001 - 观测不能影响业务
                 h = None
         try:
-            value = fn(params, {"agent_id": self.agent_id, "task_id": task_id,
-                                "capability": capability, "action": action,
-                                "client": self.client})
+            try:
+                from .observability.usage_context import scope as _usage_scope
+                scope = _usage_scope(task_id=task_id, agent_id=self.agent_id,
+                                     capability=capability, action=action,
+                                     round=round_id, app=app_id)
+            except Exception:  # noqa: BLE001 - 记账上下文不能拦住任务本身
+                from contextlib import nullcontext
+                scope = nullcontext()
+            with scope:
+                value = fn(params, {"agent_id": self.agent_id, "task_id": task_id,
+                                    "capability": capability, "action": action,
+                                    "client": self.client})
             dur = int((time.time() - started) * 1000)
             if h:
                 # 先写 return 事件、再回执：Coordinator 看到任务终态就立刻 closeout，
