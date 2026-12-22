@@ -59,6 +59,9 @@ _PLUGIN_PAGES = [
     ("ak-harness", "AK Harness"),
 ]
 _PLUGIN_LABELS = dict(_PLUGIN_PAGES)
+_PLUGIN_PAGE_APPS = {
+    "creative-workbench": "creative_workbench",
+}
 
 
 def _render_plugin_page(panel: str, base_path: str, token_q: Optional[str],
@@ -66,6 +69,11 @@ def _render_plugin_page(panel: str, base_path: str, token_q: Optional[str],
     """园区面板里的插件页入口：复用 DSH 现有页面/API，不复制数据库。"""
     label = _PLUGIN_LABELS.get(panel, panel)
     src = dsh_base.rstrip("/") + "/?panel=" + quote(panel)
+    app = _PLUGIN_PAGE_APPS.get(panel)
+    if app:
+        src += "&park=1&park_app=" + quote(app)
+        if token_q:
+            src += "&park_token=" + quote(token_q)
     back = base_path + "/" + (("?token=" + quote(token_q)) if token_q else "")
     return (
         "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
@@ -80,7 +88,23 @@ def _render_plugin_page(panel: str, base_path: str, token_q: Optional[str],
         f"<a href='{html_lib.escape(src, quote=True)}' target='_blank' rel='noopener'>新窗口打开</a>"
         "<span style='color:#64748b'>复用现有插件页面/接口，与插件侧共用同一份项目数据</span></div>"
         f"<iframe src='{html_lib.escape(src, quote=True)}' title='{html_lib.escape(label, quote=True)}'"
-        " allow='clipboard-read; clipboard-write; fullscreen'></iframe></body></html>"
+        " allow='clipboard-read; clipboard-write; fullscreen'></iframe>"
+        f"<div id='akAssign' style='position:fixed;top:52px;right:14px;display:none;"
+        "background:#ecfdf5;border:1px solid #10b981;color:#065f46;padding:8px 12px;"
+        "border-radius:8px;font:13px system-ui;z-index:9999'></div>"
+        "<script>(function(){"
+        f"var base={json.dumps(base_path)};var token={json.dumps(token_q or '')};"
+        "window.addEventListener('message',function(ev){"
+        "if(ev.origin!==window.location.origin)return;"
+        "var d=ev.data||{};if(d.type!=='ak-agent-assigned')return;"
+        "var box=document.getElementById('akAssign');"
+        "var a=document.createElement('a');"
+        "a.href=base+'/?app='+encodeURIComponent(d.app||'')"
+        "+(token?'&token='+encodeURIComponent(token):'')"
+        "+(d.runId?'#'+encodeURIComponent(d.runId):'');"
+        "a.textContent='任务已派发给园区 Agent，查看任务进度';a.target='_blank';"
+        "a.style.color='#065f46';box.textContent='';box.appendChild(a);"
+        "box.style.display='block';});})();</script></body></html>"
     )
 
 
@@ -554,7 +578,8 @@ def _make_handler(state: PanelState, token: Optional[str],
                 st = self._app_state(parsed)
                 if path == "/api/assign":
                     res = st.assign_agent(str(body.get("goal") or ""),
-                                          str(body.get("preset") or ""))
+                                          str(body.get("preset") or ""),
+                                          str(body.get("cwd") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),

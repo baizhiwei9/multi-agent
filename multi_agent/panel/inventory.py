@@ -801,7 +801,7 @@ class PanelState:
                 "error": "" if (dsh_ok and datahub and ak_data) else "部分数据接口未接入",
                 "items": items}
 
-    def assign_agent(self, goal: str, preset: str = "") -> Dict[str, Any]:
+    def assign_agent(self, goal: str, preset: str = "", cwd: str = "") -> Dict[str, Any]:
         """把一句自然语言作为 Hub 任务发到本部门的 *agent/run 能力。"""
         goal = str(goal or "").strip()
         if not goal:
@@ -824,7 +824,8 @@ class PanelState:
                 "nodes": [{
                     "id": "agent",
                     "capability": capability, "action": "run",
-                    "params": {"goal": goal, "preset": str(preset or "")},
+                    "params": {"goal": goal, "preset": str(preset or ""),
+                               "cwd": str(cwd or "")},
                     "blocked_by": [],
                 }],
             }, ensure_ascii=False)}
