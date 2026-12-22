@@ -7,7 +7,7 @@ name = "multi-agent-hub"
 version = "1.0.0"
 description = "跨 Agent 通讯平台：HTTP/JSON Hub + 长轮询 Agent SDK（执行不经过大模型）"
 requires-python = ">=3.9"
-dependencies = []
+dependencies = ["pyyaml>=6"]
 
 [project.optional-dependencies]
 flow = ["pillow>=9"]

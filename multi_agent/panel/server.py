@@ -79,6 +79,8 @@ def _make_handler(state: PanelState, token: Optional[str]):
                 auth = self.headers.get("Authorization", "")
                 if auth.startswith("Bearer "):
                     supplied = auth[7:]
+            if not supplied:
+                supplied = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
             return supplied == token
 
         def _send(self, status: int, payload: Any = None) -> None:

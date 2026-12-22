@@ -159,6 +159,9 @@ PANEL_HTML = r"""<!doctype html>
 <div id="toast"></div>
 <script>
 let DATA = null, MODES = [];
+const PARAMS = new URLSearchParams(location.search);
+const APP = PARAMS.get("app") || "";
+const TOKEN = PARAMS.get("token") || "";
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -171,8 +174,10 @@ function toast(msg, bad) {
 }
 async function api(path, body) {
   const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},
-                      body: JSON.stringify(body)} : {};
-  const r = await fetch(path, opt);
+                      body: JSON.stringify(body)} : {headers: {}};
+  if (TOKEN) opt.headers["X-Panel-Token"] = TOKEN;
+  const url = APP ? path + (path.includes("?") ? "&" : "?") + "app=" + encodeURIComponent(APP) : path;
+  const r = await fetch(url, opt);
   const d = await r.json().catch(() => ({ok: false, error: "响应不是 JSON"}));
   if (!r.ok || d.ok === false) throw new Error(d.error || ("HTTP " + r.status));
   return d;
