@@ -118,7 +118,7 @@ PANEL_HTML = r"""<!doctype html>
   <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
 </div>
 
-<h2>Hub 连接 / Agent 出站接入 <span class="count">旧版固定团队模板：保存模板并生成 attach 命令，不会替你拉起 Agent</span></h2>
+<h2>Hub 连接 <span class="count">高级：旧版固定团队模板；新登记请用顶部「登记入口」</span></h2>
 <div class="box">
   <div class="form">
     <label style="flex:1;min-width:240px">Hub URL

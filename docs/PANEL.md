@@ -353,6 +353,16 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 
 页面顶部「接入与注册」是填 Hub 地址和注册团队/Agent 的窗口：
 
+园区首页顶部的「登记入口」现在分成两种：
+
+- **部门登记（整队 / 本机 Agent 资源）**：粘贴包含 `id`、`title`、`roles`（全部角色）
+  的部门清单，登记后自动从本机空闲 `resource-*` 资源池申请一台并绑定整个团队；
+  没有空闲资源时部门仍登记成功，但会明确提示资源申请失败；
+- **远程 Agent 登记**：远程 Agent 不能从面板直接拉起，必须在远程机器执行生成的
+  `shared.companies resource`（空闲资源）或 `serve --company <id>`（直接服务部门）命令，
+  让 Agent 主动连接 Hub；命令只在远程机器能访问 Hub 时可用，页面会提示 Hub 地址是否
+  为 `127.0.0.1` 本机回环。Hub token 走环境变量 `MULTI_AGENT_TOKEN`，不写入页面。
+
 - **Hub URL / Token**：填 `http://…` 或 `https://…`，点「接通 Hub」保存并探测。
   URL 写进 `<profile>.panel_state.json`；token 只留进程内存，重启后从
   `MULTI_AGENT_TOKEN`（或 profile 的 `hub.token_env`）读取，不回显、不落盘；

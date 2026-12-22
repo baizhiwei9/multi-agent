@@ -687,6 +687,7 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             "<b>切换公司/部门：</b> "
             f"{company_links} "
             f"<a href='{base}/api/workspace{('?token=' + _esc(token)) if token else ''}' target='_blank'>公共资源 JSON</a>"
+            f" · <a href='#registration'>登记入口</a>"
             "</div>")
     live = ws.get("live_agents") or []
     pool_rows = []
@@ -743,6 +744,74 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             "<span id='globalState' class='muted'></span></div>"
             "<pre id='globalResult' class='result mono' style='display:none'></pre>"
             "</section>")
+    hub_url = ""
+    for app in apps:
+        candidate = str((app.get("hub") or {}).get("url") or "")
+        if candidate:
+            hub_url = candidate
+            break
+    company_options = "".join(
+        f"<option value='{_esc(a.get('id'))}'>{_esc(a.get('title') or a.get('id'))}</option>"
+        for a in apps)
+    dept_example = json.dumps({
+        "id": "new_dept",
+        "title": "新部门",
+        "roles": [
+            {"name": "planner", "title": "规划", "actions": ["plan"], "model": "think"},
+            {"name": "logger", "title": "日志", "actions": ["record"], "model": "judge"},
+        ],
+    }, ensure_ascii=False)
+    hub_warning = ""
+    if not hub_url:
+        hub_warning = "当前还没有接通 Hub；远程 Agent 无法登记。"
+    elif "127.0.0.1" in hub_url or "localhost" in hub_url:
+        hub_warning = ("当前 Hub 地址是本机回环地址，远程机器访问不到；远程登记前需要把 Hub "
+                       "暴露成它可达的地址（公网隧道或内网可达端口），再填到下面。")
+    registration_html = ""
+    if links:
+        registration_html = f"""
+<h2 id="registration">登记入口 <span class="count">两种：部门整队登记 / 远程 Agent 登记</span></h2>
+<div class="reg-grid">
+  <section class="card" id="deptRegister">
+    <h2>部门登记 <span class="badge">整队入驻 · 本机 Agent 资源</span></h2>
+    <div class="muted">把一个部门的<strong>整个团队</strong>登记进园区：<code>roles</code> 里写全部角色（员工）。
+    登记后系统自动从本机空闲 Agent 资源池申请 1 台并绑定全部角色；不需要远程机器。</div>
+    <textarea id="deptManifest" rows="8" placeholder="{_esc(dept_example)}"></textarea>
+    <div style="margin:6px 0">
+      <label><input type="checkbox" id="deptAutoLease" checked> 登记成功后自动申请一台本机空闲 Agent 资源</label>
+    </div>
+    <button class="primary" onclick="registerDepartment()">登记整个部门</button>
+    <span class="muted" id="deptRegisterState"></span>
+    <div class="sub muted">字段：<code>id</code>、<code>title</code>、<code>roles</code>；每个角色至少
+    <code>name</code>/<code>actions</code>，可带 <code>title</code>、<code>model</code>。也可在 AK 侧用
+    <code>shared.companies move-in</code> 提交同一份部门清单。</div>
+  </section>
+  <section class="card" id="agentRegister">
+    <h2>远程 Agent 登记 <span class="badge">它在远程机器主动出站注册</span></h2>
+    <div class="muted">远程 Agent <strong>不是从这个面板拉进来</strong>，也不能靠填一个名字就上线：
+    要在 Agent 所在机器执行下面的登记命令，让它主动连接 Hub。注册成功后它会出现在「园区公共 Agent 资源」，
+    再由部门页点「申请空闲 Agent 资源」把它租走。</div>
+    <div class="reg-form">
+      <label>Agent ID<input id="remoteAgentId" value="remote-1"></label>
+      <label>登记方式<select id="remoteAgentMode" onchange="remoteModeChanged()">
+        <option value="resource">空闲资源（推荐）</option>
+        <option value="serve">直接服务一个部门</option>
+      </select></label>
+      <label id="remoteCompanyWrap" hidden>直接服务部门<select id="remoteCompany">{company_options}</select></label>
+      <label>槽位<input id="remoteAgentSlots" type="number" min="1" value="1"></label>
+      <label>远程可达 Hub 地址<input id="remoteHubUrl" value="{_esc(hub_url)}" placeholder="http://..."></label>
+    </div>
+    <button class="primary" onclick="genRemoteAgentCmd()">生成远程登记命令</button>
+    <button onclick="copyRemoteAgentCmd()">复制命令</button>
+    <span class="muted" id="remoteAgentState"></span>
+    <pre id="remoteAgentCmd" class="result mono">先填 Agent ID 和 Hub 地址，再点“生成远程登记命令”。</pre>
+    <div class="sub muted">远程机器需要装好 AK 仓库（在仓库根目录执行）并装好 multi-agent 依赖，且能访问上面的 Hub 地址。
+    命令里的 Hub token 用环境变量 <code>MULTI_AGENT_TOKEN</code> 传入，不要写明文。
+    远程资源登记后，部门页点「申请空闲 Agent 资源」即可租用。</div>
+    <div class="sub warn">{_esc(hub_warning)}</div>
+  </section>
+</div>
+"""
     offline_banner = ""
     if ws_info.get("offline"):
         offline_banner = ("<div class='banner'>静态快照（只读）· 生成时未连 Hub，"
@@ -758,6 +827,80 @@ async function api(path, body) {
   const r = await fetch((BASE || "") + path, {method: "POST", headers, body: JSON.stringify(body || {})});
   const t = await r.text();
   try { return JSON.parse(t); } catch (e) { return {ok: false, error: t}; }
+}
+const $ = id => document.getElementById(id);
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+async function registerDepartment() {
+  const state = $("deptRegisterState");
+  const raw = ($("deptManifest").value || "").trim();
+  if (!raw) { state.textContent = "先粘贴部门清单 JSON"; return; }
+  let manifest;
+  try { manifest = JSON.parse(raw); }
+  catch (e) { state.textContent = "部门清单不是合法 JSON：" + e.message; return; }
+  const companyId = String(manifest.id || manifest.company_id || "").trim();
+  if (!companyId) { state.textContent = "部门清单里需要 id（或 company_id）"; return; }
+  state.textContent = "登记中…";
+  try {
+    const r = await api("/api/workspace/companies/register", manifest);
+    if (!r.ok) throw new Error(r.error || "登记失败");
+    const id = (r.company && r.company.id) || companyId;
+    let note = "已登记：" + id;
+    if ($("deptAutoLease").checked) {
+      try {
+        const lease = await api("/api/workspace/resources/lease", {company_id: id});
+        note += lease.ok
+          ? "；已申请本机 Agent 资源：" + (lease.agent_id || "")
+          : "；部门已登记，但本机资源申请失败：" + (lease.error || "没有空闲资源");
+      } catch (e) {
+        note += "；部门已登记，但本机资源申请失败：" + e.message;
+      }
+    }
+    state.textContent = note;
+    alert(note);
+    location.reload();
+  } catch (e) {
+    state.textContent = "登记失败：" + e.message;
+    alert("部门登记失败：" + e.message);
+  }
+}
+function remoteModeChanged() {
+  const serve = $("remoteAgentMode").value === "serve";
+  $("remoteCompanyWrap").hidden = !serve;
+}
+function genRemoteAgentCmd() {
+  const state = $("remoteAgentState");
+  const id = ($("remoteAgentId").value || "").trim();
+  const hub = ($("remoteHubUrl").value || "").trim();
+  const mode = $("remoteAgentMode").value;
+  const slots = Math.max(1, parseInt($("remoteAgentSlots").value || "1", 10) || 1);
+  if (!id) { state.textContent = "先填 Agent ID"; return; }
+  if (!hub) { state.textContent = "先填远程可达的 Hub 地址"; return; }
+  if (mode === "serve" && !$("remoteCompany").value) {
+    state.textContent = "直接服务部门时需要选择部门"; return;
+  }
+  let cmd = "python -m shared.companies "
+    + (mode === "serve" ? "serve" : "resource")
+    + " --hub-url " + shellQuote(hub)
+    + " --hub-token \\"$MULTI_AGENT_TOKEN\\""
+    + " --agent-id " + shellQuote(id)
+    + " --slots " + slots
+    + " --concurrency " + slots;
+  if (mode === "serve") cmd += " --company " + shellQuote($("remoteCompany").value);
+  $("remoteAgentCmd").textContent = cmd;
+  state.textContent = "命令已生成；在远程机器执行后回到这里刷新资源池。";
+}
+async function copyRemoteAgentCmd() {
+  const state = $("remoteAgentState");
+  const text = $("remoteAgentCmd").textContent || "";
+  if (!text || text.indexOf("先填") === 0) { state.textContent = "先生成命令"; return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    state.textContent = "命令已复制";
+  } catch (e) {
+    prompt("复制下面的远程 Agent 登记命令：", text);
+  }
 }
 async function globalOrchestrate() {
   const goalEl = document.getElementById("globalGoal");
@@ -845,6 +988,12 @@ button:hover {{ border-color:var(--blue); }}
 textarea {{ width:100%; box-sizing:border-box; font:inherit; padding:8px;
             border:1px solid var(--line); border-radius:8px; background:var(--card);
             color:var(--fg); }}
+.reg-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; }}
+.reg-grid .card {{ margin:0; }}
+.reg-form {{ display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; margin:8px 0; }}
+.reg-form label {{ display:flex; flex-direction:column; gap:3px; font-size:12px; color:var(--muted); }}
+.reg-form input, .reg-form select {{ font:inherit; padding:4px 6px; border:1px solid var(--line);
+                                    border-radius:6px; background:var(--card); color:var(--fg); }}
 pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
               border-radius:8px; overflow:auto; white-space:pre-wrap; font-size:12px; }}
 .companynav {{ margin:8px 0 14px; }}
@@ -863,6 +1012,7 @@ pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
 </div>
 <div class="muted">{_esc(ws_info.get('description') or '')}</div>
 {nav_html}
+{registration_html}
 {entry_html}
 {body}
 {pool_html}
