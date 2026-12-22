@@ -41,6 +41,7 @@ ERROR_CODES = (
     "timeout",
     "handler_error",
     "canceled",
+    "agent_removed",
     "internal",
 )
 

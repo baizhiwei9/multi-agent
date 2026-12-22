@@ -19,6 +19,7 @@
     POST /api/hub         {url, token}         接入 Hub（URL 落盘，token 只在内存）
     POST /api/teams/register {team_id}         登记团队模板并返回各 Agent 的 attach 命令
     POST /api/teams/preset {team_id, agent_id, preset, command?} 保存 Agent 接入运行时/自定义命令
+    POST /api/agents/remove {agent_id, team_id?} 移除/解绑 Agent（Hub 拉黑 + 清本地记录）
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -268,6 +269,10 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/reload":
                     return self._send(200, st.reload())
+                if path == "/api/agents/remove":
+                    res = st.remove_agent(str(body.get("agent_id") or ""),
+                                          str(body.get("team_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/hub":
                     res = st.connect_hub(str(body.get("url") or ""),
                                          str(body.get("token") or ""))

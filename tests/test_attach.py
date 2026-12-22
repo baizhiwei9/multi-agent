@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from multi_agent.cli import main as cli_main
-from multi_agent.client import HubClient
+from multi_agent.client import HubClient, HubError
 from multi_agent.external import (CommandAgent, DEFAULT_CLAUDE_COMMAND,
                                   build_task_input, parse_command_output)
 from multi_agent.panel.inventory import HubProbe, PanelState
@@ -546,3 +546,49 @@ def test_panel_http_teams_preset_route(tmp_path):
         assert code == 404 and data["code"] == "agent_missing"
     finally:
         srv.stop()
+
+
+def test_revoke_stops_agent_and_reclaim_rebinds(server):
+    agent = CommandAgent(
+        server.url, "cc-revoke", [{"name": "r", "actions": ["a"]}],
+        [sys.executable, "-c", "print('ok')"], token=TOKEN, poll_wait=1)
+    agent.start()
+    try:
+        client = HubClient(server.url, token=TOKEN)
+        assert any(a["agent_id"] == "cc-revoke" for a in client.agents()["agents"])
+        result = server.hub.revoke_agent("cc-revoke")
+        assert result["agent_id"] == "cc-revoke"
+        deadline = time.time() + 5
+        while time.time() < deadline and not agent.runtime.stopped:
+            time.sleep(0.05)
+        assert agent.runtime.stopped is True
+        assert all(a["agent_id"] != "cc-revoke" for a in client.agents()["agents"])
+        with pytest.raises(HubError) as err:
+            client.register("cc-revoke", [{"name": "r", "actions": ["a"]}])
+        assert err.value.code == "agent_removed"
+        # 重新跑 attach：显式 reclaim 才能重新绑定同一 id
+        client.register("cc-revoke", [{"name": "r", "actions": ["a"]}],
+                        reclaim=True)
+        assert any(a["agent_id"] == "cc-revoke" for a in client.agents()["agents"])
+    finally:
+        agent.stop()
+
+
+def test_panel_remove_agent_revokes_hub_agent(tmp_path, server):
+    agent = CommandAgent(
+        server.url, "cc-rm", [{"name": "r", "actions": ["a"]}],
+        [sys.executable, "-c", "print('ok')"], token=TOKEN, poll_wait=1)
+    agent.start()
+    try:
+        src = tmp_path / "p.yaml"
+        src.write_text("profile: t\nmodels: {}\nagents: []\nroles: []\n",
+                       encoding="utf-8")
+        st = PanelState(str(src), state_path=str(tmp_path / "s.json"),
+                        hub=HubProbe(server.url, token=TOKEN))
+        res = st.remove_agent("cc-rm")
+        assert res["ok"] is True and res["hub"]["agent_id"] == "cc-rm"
+        assert all(a["agent_id"] != "cc-rm"
+                   for a in HubClient(server.url, token=TOKEN).agents()["agents"])
+        assert st.snapshot()["live_agents"] == []
+    finally:
+        agent.stop()

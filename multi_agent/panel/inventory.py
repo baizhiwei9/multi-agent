@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 from .costs import collect_cost
 from .profile import Profile, ProfileError, load_profile
@@ -153,6 +153,15 @@ class HubProbe:
             return list(self._get("/v1/agents").get("agents") or [])
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
+
+    def revoke(self, agent_id: str) -> Dict[str, Any]:
+        """从 Hub 移除并拉黑一个 Agent；面板删除绑定的后端动作。"""
+        if not self.configured or self.offline:
+            return {"ok": False, "code": "hub_unavailable",
+                    "error": "Hub 未接通，无法移除 Agent"}
+        path = "/v1/agents/" + quote(str(agent_id), safe="") + "/revoke"
+        res = self._post(path, {})
+        return res if isinstance(res, dict) else {"ok": True}
 
 
 class PanelState:
@@ -310,6 +319,31 @@ class PanelState:
                     "available_slots": int(a.get("available_slots") or 0),
                     "live_only": True,
                 })
+            live_agents = []
+            for a in hub.get("agents") or []:
+                aid = str(a.get("agent_id") or "")
+                if not aid:
+                    continue
+                model_names = list(a.get("models") or [])
+                if a.get("model") and str(a["model"]) not in model_names:
+                    model_names.insert(0, str(a["model"]))
+                prof_agent = prof.agents.get(aid)
+                live_agents.append({
+                    "id": aid,
+                    "title": prof_agent.title if prof_agent is not None else aid,
+                    "live_only": aid not in profile_ids,
+                    "manager": prof_agent.manager if prof_agent is not None else "",
+                    "roles": [str(r.get("name") or "") for r in (a.get("roles") or [])
+                              if str(r.get("name") or "")],
+                    "model": str(a.get("model") or ""),
+                    "model_kind": str(a.get("model_kind") or ""),
+                    "models": [{"key": m, "kind": str(a.get("model_kind") or ""),
+                                "model": m} for m in model_names],
+                    "slots": int(a.get("slots") or 0),
+                    "in_use": int(a.get("in_use") or 0),
+                    "available_slots": int(a.get("available_slots") or 0),
+                    "alive": bool(a.get("alive")),
+                })
             return {
                 "profile": {"name": prof.name, "title": prof.title, "mode": prof.mode,
                             "kind": prof.kind, "description": prof.description,
@@ -335,6 +369,7 @@ class PanelState:
                 "activity": activities[:200],
                 "latest_round_task": latest_root,
                 "idle_agents": idle_agents,
+                "live_agents": live_agents,
                 "catalog": catalog,
                 "dispatchable_actions": dispatchable_catalog(catalog),
                 "orchestrations": list(self._orchestrations.values())[-50:],
@@ -1476,3 +1511,50 @@ class PanelState:
                     "preset": agent.get("attach_preset", pid),
                     "attach_command": agent.get("attach_command", ""),
                     "note": f"{agent_id} 接入方式已保存为 {agent.get('attach_preset', pid)}"}
+
+    def remove_agent(self, agent_id: str, team_id: str = "") -> Dict[str, Any]:
+        """从面板移除/解绑一个 Agent：Hub 拉黑 + 清掉本地接入记录与认领。
+
+        远端 attach 进程会通过心跳/收件箱收到 agent_removed 并自行退出；
+        重新绑定同一 id 时，再次运行 attach 会带 reclaim 自动解除拉黑。
+        """
+        agent_id = str(agent_id or "").strip()
+        team_id = str(team_id or "").strip()
+        if not agent_id:
+            return {"ok": False, "code": "bad_request", "error": "需要 agent_id"}
+        with self._lock:
+            hub_res: Dict[str, Any] = {}
+            if self.hub.configured:
+                try:
+                    hub_res = self.hub.revoke(agent_id)
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "code": "hub_error",
+                            "error": f"Hub 移除失败：{type(e).__name__}: {e}"}
+                if not hub_res.get("ok", True):
+                    return {"ok": False, "code": "hub_error",
+                            "error": str(hub_res.get("error") or "Hub 拒绝移除")}
+            old_presets = {k: dict(v) for k, v in self._agent_presets.items()}
+            old_commands = {k: dict(v) for k, v in self._agent_commands.items()}
+            old_claims = dict(self._claims)
+            for tid in list(self._agent_presets):
+                self._agent_presets[tid].pop(agent_id, None)
+                if not self._agent_presets[tid]:
+                    self._agent_presets.pop(tid, None)
+            for tid in list(self._agent_commands):
+                self._agent_commands[tid].pop(agent_id, None)
+                if not self._agent_commands[tid]:
+                    self._agent_commands.pop(tid, None)
+            self._claims = {r: c for r, c in self._claims.items()
+                            if c.get("agent") != agent_id}
+            try:
+                self._save_state()
+            except OSError as e:
+                self._agent_presets = old_presets
+                self._agent_commands = old_commands
+                self._claims = old_claims
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"移除状态落盘失败：{e}"}
+            return {"ok": True, "agent_id": agent_id, "team_id": team_id,
+                    "hub": hub_res,
+                    "note": ("已从 Hub 移除；远端 attach 进程收到 agent_removed "
+                             "后会自行退出。重新绑定同一 id 时再跑 attach 即可。")}

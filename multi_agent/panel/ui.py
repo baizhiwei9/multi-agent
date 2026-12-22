@@ -113,6 +113,9 @@ PANEL_HTML = r"""<!doctype html>
   <div id="teams" class="grid" style="margin-top:8px"></div>
 </div>
 
+<h2>在线 Agent <span class="count">已连上 Hub 的 Agent（含未登记模板的 attach Agent）；可移除/解绑</span></h2>
+<div class="box" id="liveAgents"></div>
+
 <h2>费用 <span class="count" id="costNote">按角色 / 轮次（一次派活）汇总，口径同 usage 账本</span></h2>
 <div class="box" id="cost"></div>
 
@@ -489,6 +492,7 @@ function renderTeams(payload) {
         <select id="${esc(selectId)}" title="选择这个 Agent 的运行时"
           onchange="selectAttachPreset('${esc(t.id)}','${esc(a.id)}',this.value)">${presetOptions(a)}</select>
         <button onclick="copyAttach('${esc(t.id)}','${esc(a.id)}')">复制 attach 命令</button>
+        <button onclick="removeAgent('${esc(t.id)}','${esc(a.id)}')">移除</button>
       </div>
       <div id="${esc(customId)}" class="row" style="margin:0 0 6px 7px${a.attach_preset === "custom" ? "" : ";display:none"}">
         <input id="attachCustomInput_${esc(t.id)}_${esc(a.id)}" class="mono" style="flex:1;min-width:220px"
@@ -519,6 +523,40 @@ function renderTeams(payload) {
     </div>`;
   }).join("");
 }
+function renderLiveAgents(d) {
+  const box = $("liveAgents");
+  if (!box) return;
+  const agents = d.live_agents || [];
+  if (!agents.length) {
+    box.innerHTML = '<span class="muted">当前没有在线 Agent。在 Agent 机器上跑 attach 命令后会出现在这里。</span>';
+    return;
+  }
+  box.innerHTML = '<table><thead><tr><th>Agent</th><th>角色</th><th>模型</th>'
+    + '<th>槽位</th><th>状态</th><th></th></tr></thead><tbody>' +
+    agents.map(a => {
+      const st = a.alive
+        ? (a.available_slots > 0
+            ? `<span class="ok">在线 · 可用 ${esc(a.available_slots)}/${esc(a.slots)}</span>`
+            : `<span class="warn">在线 · 满载 ${esc(a.in_use)}/${esc(a.slots)}</span>`)
+        : '<span class="muted">不在线</span>';
+      const models = (a.models || []).map(m => m.key || m.model).filter(Boolean).join(" / ");
+      return `<tr>
+        <td><b>${esc(a.title || a.id)}</b> ${a.live_only ? '<span class="badge">未登记</span>' : ""}
+          <div class="muted mono">${esc(a.id)}</div></td>
+        <td>${(a.roles || []).map(r => `<span class="chip mono">${esc(r)}</span>`).join(" ") || "-"}</td>
+        <td class="muted">${esc(a.model || models || "-")}${a.model_kind ? " · " + esc(a.model_kind) : ""}</td>
+        <td>${esc(a.in_use)}/${esc(a.slots)}</td>
+        <td>${st}</td>
+        <td><button onclick="removeAgent('','${esc(a.id)}')">移除</button></td>
+      </tr>`;
+    }).join("") + '</tbody></table>';
+}
+
+function removeAgent(teamId, agentId) {
+  if (!confirm("解除 " + agentId + " 的绑定？会从 Hub 移除并让远端 attach 进程停止。")) return;
+  post("/api/agents/remove", {agent_id: agentId, team_id: teamId || ""});
+}
+
 function renderTeamDispatch(d) {
   const agents = d.agents || [], templates = d.templates || [], roles = d.roles || [];
   const idle = d.idle_agents || [];
@@ -737,6 +775,7 @@ async function load() {
     ]);
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderHubForm(d.hub || {}); renderTeams(t);
+    renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
     renderOrchestrations(d); renderTables(d); renderModes();

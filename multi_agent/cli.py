@@ -732,8 +732,10 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"command={agent.command}", flush=True)
         print(json.dumps(info, ensure_ascii=False), flush=True)
         try:
-            while True:
-                time.sleep(3600)
+            # 面板从 Hub 移除这个 Agent 后，心跳/收件箱会收到 agent_removed；
+            # runtime 停下时这里也退出，而不是占着进程假装还在线。
+            while not getattr(agent.runtime, "stopped", False):
+                time.sleep(1)
         except KeyboardInterrupt:
             pass
         finally:

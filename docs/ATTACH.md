@@ -59,6 +59,22 @@ multi-agent attach --hub http://127.0.0.1:8787 --id research-a \
   选择与自定义命令通过 `POST /api/teams/preset` 落盘；自定义命令含 `--token` 明文会被拒绝；
 - 面板只生成/保存命令，**不能替远端机器启动进程**；Agent 进程跑起来后在线状态才变绿。
 
+## 移除 / 解绑 Agent
+
+面板「在线 Agent」表（以及团队卡片里每个 Agent）都有「移除」：
+
+1. 面板调用 Hub `POST /v1/agents/<id>/revoke`：把 Agent 从注册表摘掉并拉黑，
+   它手上 `assigned` 的任务立刻记为 `failed`（错误码 `agent_removed`），不再等超时；
+2. 旧 attach 进程的下一次心跳/收件箱会拿到 `403 agent_removed`，`attach` 主循环
+   自动退出（**前提是远端进程还在跑**；不在线时只清 Hub/本地记录）；
+3. 面板同时清掉本地保存的 `team→agent` 接入预设、自定义命令、相关 claim；
+4. 同一个 `agent_id` 之后再次运行同一条 `attach` 会带 `reclaim` 注册，
+   自动解除拉黑，重新上线。如果旧进程还没退出就立刻重跑同一 id，可能出现短暂重叠；
+   建议确认旧 `attach` 已退出再重跑（或换一个 id）。
+
+接口：`POST /api/agents/remove {agent_id, team_id?}`；底层 Hub 接口
+`POST /v1/agents/<id>/revoke`。离线/没有 Hub 时面板只清本地接入记录。
+
 ## 代码位置与测试
 
 - `multi_agent/external.py`：`ATTACH_PRESETS`、`CommandAgent`、`DSHCommandAgent`、输出解析；

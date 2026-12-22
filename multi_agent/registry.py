@@ -26,6 +26,10 @@ class RegistryPersistError(RuntimeError):
     """注册表落盘失败。注册类变更必须让调用方知道，不能静默丢。"""
 
 
+class AgentRevokedError(RuntimeError):
+    """Agent 已被面板移除；旧进程的自动重连/心跳不再放行。"""
+
+
 @dataclass
 class AgentRecord:
     agent_id: str
@@ -75,6 +79,7 @@ class Registry:
     def __init__(self, ttl_s: float = DEFAULT_TTL_S, persist_path: Optional[str] = None):
         self._default_ttl = _clamp_ttl(ttl_s)
         self._agents: Dict[str, AgentRecord] = {}
+        self._revoked: Set[str] = set()
         self._lock = threading.RLock()
         self._rr: Dict[Tuple[str, str], int] = {}
         self._persist = Path(persist_path) if persist_path else None
@@ -85,6 +90,11 @@ class Registry:
     # ---------- 写 ----------
     def register(self, manifest: Dict[str, Any]) -> AgentRecord:
         agent_id = manifest["agent_id"].strip()
+        if agent_id in self._revoked:
+            if not manifest.get("reclaim"):
+                raise AgentRevokedError(
+                    f"Agent {agent_id!r} 已被移除；重新 attach 需显式 reclaim")
+            self._revoked.discard(agent_id)
         ttl = _clamp_ttl(manifest.get("ttl_s", self._default_ttl))
         with self._lock:
             old = self._agents.get(agent_id)
@@ -146,6 +156,42 @@ class Registry:
                     raise
             return old is not None
 
+    def revoke(self, agent_id: str) -> bool:
+        """移除并拉黑：先摘掉在线记录，之后的自动重连会被拒绝。"""
+        agent_id = str(agent_id or "").strip()
+        if not agent_id:
+            return False
+        with self._lock:
+            old_agents = dict(self._agents)
+            old_revoked = set(self._revoked)
+            removed = self._agents.pop(agent_id, None) is not None
+            self._revoked.add(agent_id)
+            try:
+                self._save_locked()
+            except RegistryPersistError:
+                self._agents = old_agents
+                self._revoked = old_revoked
+                raise
+            return removed
+
+    def unrevoke(self, agent_id: str) -> bool:
+        agent_id = str(agent_id or "").strip()
+        with self._lock:
+            existed = agent_id in self._revoked
+            if not existed:
+                return False
+            self._revoked.discard(agent_id)
+            try:
+                self._save_locked()
+            except RegistryPersistError:
+                self._revoked.add(agent_id)
+                raise
+            return existed
+
+    def is_revoked(self, agent_id: str) -> bool:
+        with self._lock:
+            return str(agent_id or "").strip() in self._revoked
+
     def sweep(self) -> List[str]:
         """清掉过期 Agent，返回被清掉的 id。"""
         now = time.time()
@@ -205,7 +251,9 @@ class Registry:
     def _save_locked(self) -> None:
         if not self._persist:
             return
-        data = {"version": 1, "agents": [rec.as_dict() for rec in self._agents.values()]}
+        data = {"version": 1,
+                "agents": [rec.as_dict() for rec in self._agents.values()],
+                "revoked": sorted(self._revoked)}
         tmp = self._persist.with_suffix(self._persist.suffix + ".tmp")
         last: Optional[Exception] = None
         for _ in range(2):
@@ -227,6 +275,8 @@ class Registry:
         except (OSError, ValueError):
             return
         now = time.time()
+        self._revoked = {str(x) for x in (data.get("revoked") or [])
+                         if str(x).strip()}
         for item in data.get("agents", []):
             try:
                 rec = AgentRecord(

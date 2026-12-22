@@ -372,6 +372,34 @@ class Hub:
             pass
         return report
 
+    def revoke_agent(self, agent_id: str) -> Dict[str, Any]:
+        """移除并拉黑一个 Agent；它手里 assigned 的任务立刻失败并唤醒等待者。"""
+        agent_id = str(agent_id or "").strip()
+        removed = self.registry.revoke(agent_id) if agent_id else False
+        with self._cv:
+            self._cv.notify_all()
+        failed = []
+        if agent_id:
+            for task in self.store.non_terminal(limit=1000):
+                if (task.get("state") != "assigned"
+                        or str(task.get("agent_id") or "") != agent_id):
+                    continue
+                snap, changed = self.store.update_if(
+                    task["id"],
+                    {"state": "assigned", "agent_id": agent_id,
+                     "attempts": task.get("attempts") or 0},
+                    state="failed",
+                    error={"code": "agent_removed",
+                           "message": f"Agent {agent_id} 已被移除"})
+                if changed and snap is not None:
+                    failed.append(task["id"])
+                    self._purge_inbox(task["id"])
+                    ev = self._waiters.get(task["id"])
+                    if ev:
+                        ev.set()
+        return {"revoked": bool(removed), "agent_id": agent_id,
+                "failed_tasks": failed}
+
     def agent_dicts(self) -> List[Dict[str, Any]]:
         """存活 Agent 列表，附带实时槽位占用与可用量。"""
         now = time.time()
@@ -409,6 +437,8 @@ class Hub:
         """取队列头的一条消息；到 deadline 返回 None。"""
         with self._cv:
             while True:
+                if self.registry.is_revoked(agent_id):
+                    return None
                 q = self._inbox.get(agent_id)
                 if q:
                     return q.popleft()

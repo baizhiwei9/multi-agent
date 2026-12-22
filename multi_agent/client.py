@@ -64,13 +64,15 @@ class HubClient:
                  ttl_s: float = 60, model: str = "", model_kind: str = "",
                  models: Optional[List[str]] = None,
                  slots: Optional[int] = None,
-                 meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                 meta: Optional[Dict[str, Any]] = None,
+                 reclaim: bool = False) -> Dict[str, Any]:
         msg = protocol.envelope("register", agent_id=agent_id, roles=roles,
                                 endpoint=endpoint, labels=labels or {}, ttl_s=ttl_s,
                                 model=model, model_kind=model_kind,
                                 models=list(models or []),
                                 slots=int(slots or 1),
-                                meta=dict(meta or {}))
+                                meta=dict(meta or {}),
+                                reclaim=bool(reclaim))
         return self._request("POST", "/v1/register", msg)
 
     def heartbeat(self, agent_id: str) -> Dict[str, Any]:
@@ -177,6 +179,11 @@ class AgentRuntime:
         self._started = False
         self.last_error: Optional[str] = None
 
+    @property
+    def stopped(self) -> bool:
+        """被面板移除 / 本地停止后为 True；attach 主循环据此退出。"""
+        return self._stop.is_set()
+
     # ---------- 注册动作 ----------
     def add_handler(self, capability: str, action: str, fn: Handler) -> "AgentRuntime":
         self._handlers[(capability, action)] = fn
@@ -204,7 +211,7 @@ class AgentRuntime:
         manifest = self.manifest()
         if not manifest:
             raise RuntimeError("没有注册任何 handler：角色动作表为空")
-        resp = self._register_with_retry(manifest)
+        resp = self._register_with_retry(manifest, reclaim=True)
         self._started = True
         self._threads.append(threading.Thread(target=self._heartbeat_loop,
                                               name=f"hb-{self.agent_id}", daemon=True))
@@ -226,7 +233,8 @@ class AgentRuntime:
             pass
         self._started = False
 
-    def _register_with_retry(self, manifest: List[Dict[str, Any]], attempts: int = 5) -> Dict[str, Any]:
+    def _register_with_retry(self, manifest: List[Dict[str, Any]], attempts: int = 5,
+                             reclaim: bool = False) -> Dict[str, Any]:
         last = None
         for i in range(attempts):
             try:
@@ -235,8 +243,10 @@ class AgentRuntime:
                     endpoint=self.endpoint, labels=self.labels,
                     ttl_s=self.ttl_s, model=self.model,
                     model_kind=self.model_kind, models=self.models,
-                    slots=self.slots, meta=self.meta)
+                    slots=self.slots, meta=self.meta, reclaim=reclaim)
             except HubError as e:
+                if e.code == "agent_removed":
+                    raise
                 last = e
                 time.sleep(min(5, 0.5 * (2 ** i)))
         raise HubError(f"注册失败（{attempts} 次）：{last}")
@@ -247,11 +257,17 @@ class AgentRuntime:
                 self.client.heartbeat(self.agent_id)
             except HubError as e:
                 self.last_error = str(e)
+                if e.code == "agent_removed":
+                    self._stop.set()
+                    return
                 if e.status == 404:
                     try:
                         self._register_with_retry(self.manifest())
                     except HubError as e2:
                         self.last_error = str(e2)
+                        if e2.code == "agent_removed":
+                            self._stop.set()
+                            return
                 # 网络抖动就等下一拍，不退出
 
     # ---------- 执行 ----------
@@ -261,6 +277,9 @@ class AgentRuntime:
                 msg = self.client.inbox(self.agent_id, wait=self.poll_wait)
             except HubError as e:
                 self.last_error = str(e)
+                if e.code == "agent_removed":
+                    self._stop.set()
+                    return
                 self._stop.wait(2)
                 continue
             if not msg:

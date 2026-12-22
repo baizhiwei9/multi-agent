@@ -203,10 +203,10 @@ def test_dispatch_exception_marks_task_failed():
     """调度线程里抛异常，任务也必须落 failed，不能永远停在 queued。"""
     hub = _hub_with_agents("a1")
 
-    def exploding_next(*args, **kwargs):
+    def exploding_pick(*args, **kwargs):
         raise RuntimeError("boom")
 
-    hub.registry.next = exploding_next
+    hub._pick_agent = exploding_pick
     task = hub.submit(capability="demo", action="echo", params={}, timeout_s=1)
     snap = hub.wait(task["id"], timeout=5)
     assert snap["state"] == "failed"

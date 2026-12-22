@@ -197,6 +197,8 @@ def test_direct_dispatch_to_live_only_agent_and_idle_report(tmp_path):
     snap = st.snapshot()
     assert any(a["id"] == "b1" and a.get("live_only")
                for a in snap["idle_agents"])
+    assert any(a["id"] == "b1" and a.get("live_only")
+               for a in snap["live_agents"])
     bad = st.dispatch("outside", "ping", {}, model_kind="think")
     assert bad["ok"] is False and bad["code"] == "model_kind_mismatch"
 
