@@ -15,10 +15,12 @@
 """
 from __future__ import annotations
 
+import functools
 import html
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +35,19 @@ from .inventory import HubProbe, PanelState
 from .profile import ProfileError, load_profile
 
 RESOURCE_ROLE = "park/resource"
+
+
+def _synchronized(method):
+    """WorkspaceState 级可重入锁：保护 apps/state 与租约选择，避免并发半更新。"""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        with lock:
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 class WorkspaceError(ValueError):
@@ -139,6 +154,8 @@ class WorkspaceState:
         self.offline = bool(offline)
         self._server_develop_manager = None
         self._server_develop_lock = threading.RLock()
+        self._lock = threading.RLock()
+        self._resource_leases: Dict[str, Dict[str, Any]] = {}
         self.apps: Dict[str, PanelState] = {}
         for app in self.workspace.apps:
             hub = HubProbe("", offline=True) if offline else None
@@ -147,12 +164,14 @@ class WorkspaceState:
         self._load_companies()
         self._app_meta = {a.id: a for a in self.workspace.apps}
 
+    @_synchronized
     def app(self, app_id: str) -> Optional[PanelState]:
         return self.apps.get(app_id)
 
     def default_app_id(self) -> str:
         return self.workspace.apps[0].id
 
+    @_synchronized
     def _load_companies(self) -> None:
         """读 companies_dir 里由「部门入驻」登记的 profile；同 id 时动态部门覆盖静态配置。"""
         if not self.companies_dir.is_dir():
@@ -164,6 +183,7 @@ class WorkspaceState:
                 continue
             self._install_app(prof, path)
 
+    @_synchronized
     def _install_app(self, prof: Any, path: Path) -> None:
         spec = AppSpec(id=prof.name, title=prof.title or prof.name,
                        profile_path=str(path), connector="hub",
@@ -194,6 +214,7 @@ class WorkspaceState:
                 return url
         return os.environ.get("MULTI_AGENT_HUB_URL", "")
 
+    @_synchronized
     def register_company(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
         """「部门入驻」：把 AK/项目提供的部门清单写成无固定 Agent 的 profile。
 
@@ -322,6 +343,7 @@ class WorkspaceState:
             "hub_url": str((prof.hub or {}).get("url") or ""),
         }, "created": True}
 
+    @_synchronized
     def remove_agent(self, agent_id: str) -> Dict[str, Any]:
         """从园区公共资源移除 Agent：每个公司/部门清本地绑定，Hub 只会真正撤销一次。"""
         agent_id = str(agent_id or "").strip()
@@ -339,12 +361,14 @@ class WorkspaceState:
                     "results": results}
         return {"ok": True, "agent_id": agent_id, "results": results}
 
+    @_synchronized
     def _hub_for_resources(self) -> Optional[HubProbe]:
         for st in self.apps.values():
             if getattr(st.hub, "configured", False):
                 return st.hub
         return None
 
+    @_synchronized
     def _resources(self) -> List[Dict[str, Any]]:
         rows = []
         for agent in (self.snapshot().get("live_agents") or []):
@@ -352,12 +376,21 @@ class WorkspaceState:
                 rows.append(agent)
         return rows
 
+    @_synchronized
+    def _prune_resource_leases_locked(self) -> None:
+        now = time.time()
+        for aid, row in list(self._resource_leases.items()):
+            if float(row.get("expires") or 0) <= now:
+                self._resource_leases.pop(aid, None)
+
+    @_synchronized
     def lease_resource(self, company_id: str, agent_id: str = "") -> Dict[str, Any]:
         """公司/部门申请一台空闲 Agent；系统默认绑定该公司的全部角色。"""
         company_id = str(company_id or "").strip()
         if company_id not in self.apps:
             return {"ok": False, "code": "company_missing",
                     "error": f"没有这个公司/部门：{company_id!r}"}
+        self._prune_resource_leases_locked()
         resources = self._resources()
         if not resources:
             return {"ok": False, "code": "no_resource",
@@ -368,6 +401,12 @@ class WorkspaceState:
             if target is None:
                 return {"ok": False, "code": "resource_missing",
                         "error": f"没有这个 Agent 资源：{agent_id!r}"}
+            if not target.get("alive"):
+                return {"ok": False, "code": "resource_unavailable",
+                        "error": f"Agent {agent_id} 不在线，不能申请"}
+            if agent_id in self._resource_leases:
+                return {"ok": False, "code": "resource_busy",
+                        "error": f"Agent {agent_id} 已被预留，正在等待接入"}
             if target.get("companies"):
                 return {"ok": False, "code": "resource_busy",
                         "error": f"Agent {agent_id} 仍绑定 {target.get('companies')}，"
@@ -375,9 +414,13 @@ class WorkspaceState:
             if int(target.get("in_use") or 0) > 0:
                 return {"ok": False, "code": "resource_busy",
                         "error": f"Agent {agent_id} 还有任务在占用，不能申请"}
+            if "available_slots" in target and int(target.get("available_slots") or 0) <= 0:
+                return {"ok": False, "code": "resource_busy",
+                        "error": f"Agent {agent_id} 没有可用槽位，不能申请"}
         else:
             idle = [a for a in resources
-                    if a.get("alive") and not a.get("companies")
+                    if a.get("alive") and str(a.get("id") or "") not in self._resource_leases
+                    and not a.get("companies")
                     and int(a.get("in_use") or 0) == 0
                     and int(a.get("available_slots") or 0) > 0]
             if not idle:
@@ -388,15 +431,21 @@ class WorkspaceState:
         hub = self._hub_for_resources()
         if hub is None:
             return {"ok": False, "code": "hub_missing", "error": "没有接通 Hub"}
+        # 先在本地预留，异步 Hub lease 尚未反映到 snapshot 前，并发申请不会选中同一台。
+        reservation = {"company_id": company_id, "expires": time.time() + 30.0}
+        self._resource_leases[target_id] = reservation
         try:
             task = hub.submit(RESOURCE_ROLE, "lease",
                               {"company_id": company_id}, agent_id=target_id)
         except Exception as e:  # noqa: BLE001
+            if self._resource_leases.get(target_id) is reservation:
+                self._resource_leases.pop(target_id, None)
             return {"ok": False, "code": "lease_failed",
                     "error": f"申请失败：{type(e).__name__}: {e}"}
         return {"ok": True, "agent_id": target_id, "company_id": company_id,
                 "task": task, "note": "已申请空闲 Agent；系统会绑定该公司的全部角色"}
 
+    @_synchronized
     def release_resource(self, agent_id: str, company_id: str = "") -> Dict[str, Any]:
         """资源占用全部释放后，把整台 Agent 还回园区空闲池。"""
         agent_id = str(agent_id or "").strip()
@@ -425,9 +474,11 @@ class WorkspaceState:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "code": "release_failed",
                     "error": f"释放失败：{type(e).__name__}: {e}"}
+        self._resource_leases.pop(agent_id, None)
         return {"ok": True, "agent_id": agent_id, "task": task,
                 "note": "释放命令已发给 Agent；它会解除公司角色并回空闲池"}
 
+    @_synchronized
     def _companies_summary(self) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for app in self.workspace.apps:
@@ -456,6 +507,7 @@ class WorkspaceState:
             })
         return rows
 
+    @_synchronized
     def orchestrate_global(self, goal: str, params: Optional[Dict[str, Any]] = None,
                            planner=None, company_planner=None, *, wait: bool = False,
                            poll_interval: float = 0.15, timeout_s: float = 120.0,
@@ -548,6 +600,7 @@ class WorkspaceState:
             "result": result,
         }
 
+    @_synchronized
     def snapshot(self) -> Dict[str, Any]:
         apps: List[Dict[str, Any]] = []
         totals = {"agents": 0, "roles": 0, "deployable_roles": 0, "tasks": 0}

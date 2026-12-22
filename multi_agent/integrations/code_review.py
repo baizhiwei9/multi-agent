@@ -287,7 +287,14 @@ def collect_changes(root: Path, mode: str = "workspace", base: str = "",
         if not _valid_commit(root, ref):
             return [], "bad_ref"
         return parse_diff(_git(root, "show", "--format=", "-U3", ref)), ""
-    files = parse_diff(_git(root, "diff", "-U3", "HEAD"))
+    if base:
+        # workspace + base：相对固定基线比较工作区（含已提交检查点与未提交改动），
+        # 避免返工 checkpoint 提交后评审/发布只看最后一轮增量。
+        if not _valid_commit(root, base):
+            return [], "bad_ref"
+        files = parse_diff(_git(root, "diff", "-U3", base))
+    else:
+        files = parse_diff(_git(root, "diff", "-U3", "HEAD"))
     untracked: List[str] = []
     for line in _git(root, "status", "--porcelain").splitlines():
         if not line.startswith("?? "):
@@ -1083,6 +1090,9 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     dropped = list(dropped) + proof_dropped
     for f in unverified:                    # 字段齐但没重跑：保留可读，不进 verdict
         f["soft"] = True
+    # unverified 也要进入 anchored/返回结果，否则 --llm 但未 --rerun-proof 时
+    # 所有语义发现会被静默丢掉；soft=True 仍然保证不计入 verdict。
+    findings = findings + unverified
     anchored = [anchor(f, diffs[f["path"]], root) for f in findings
                 if f.get("path") in diffs and f.get("origin") != "llm"]
     anchored += [anchor(f, diffs[f["path"]], root) for f in findings

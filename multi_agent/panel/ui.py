@@ -258,6 +258,9 @@ let TEAMS = [];
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// 用于 HTML 内联事件处理器里的 JS 字符串参数：JSON 编码后再做 HTML 属性转义，
+// 浏览器先解 HTML 实体再交给 JS 解析，避免 esc 把单引号变成 &#39; 后被还原造成注入。
+const jsq = s => esc(JSON.stringify(String(s == null ? "" : s)));
 function toast(msg, bad) {
   const el = $("toast");
   el.textContent = msg;
@@ -268,7 +271,7 @@ function toast(msg, bad) {
 function goHome() {
   location.href = (BASE || "") + "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
 }
-async function api(path, body) {
+async function api(path, body, opts) {
   const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},
                       body: JSON.stringify(body)} : {headers: {}};
   if (TOKEN) opt.headers["X-Panel-Token"] = TOKEN;
@@ -276,7 +279,10 @@ async function api(path, body) {
   if (BASE) url = BASE + url;
   const r = await fetch(url, opt);
   const d = await r.json().catch(() => ({ok: false, error: "响应不是 JSON"}));
-  if (!r.ok || d.ok === false) throw new Error(d.error || ("HTTP " + r.status));
+  const allowNotOk = !!(opts && opts.allowNotOk);
+  if (!r.ok || (d.ok === false && !allowNotOk)) {
+    throw new Error(d.error || ("HTTP " + r.status));
+  }
   return d;
 }
 
@@ -327,9 +333,9 @@ function roleRow(r, agentId) {
     ${d.ok ? "" : `<span class="bad" title="${esc(d.reason)}">不可派活</span>`}
     <span style="flex:1"></span>
     ${r.state === "idle"
-      ? `<button ${d.ok ? "" : "disabled"} onclick="claimRole('${esc(r.name)}','${esc(agentId)}')">认领</button>`
-      : `<button onclick="releaseRole('${esc(r.name)}')">释放</button>`}
-    <button ${d.ok ? "" : "disabled"} onclick="quickDispatch('${esc(r.name)}')">派活</button>
+      ? `<button ${d.ok ? "" : "disabled"} onclick="claimRole(${jsq(r.name)},${jsq(agentId)})">认领</button>`
+      : `<button onclick="releaseRole(${jsq(r.name)})">释放</button>`}
+    <button ${d.ok ? "" : "disabled"} onclick="quickDispatch(${jsq(r.name)})">派活</button>
   </div>`;
 }
 function renderAgents(agents) {
@@ -500,7 +506,7 @@ function renderActivity(d) {
     <td>${esc(a.state || "")}</td>
     <td class="muted">${esc(a.summary || a.error || "")}</td>
     <td class="mono muted">${esc(a.round || "")}</td>
-    <td>${a.id ? `<button onclick="openTask('${esc(a.id)}')">DAG</button>` : ""}</td></tr>`).join("")
+    <td>${a.id ? `<button onclick="openTask(${jsq(a.id)})">DAG</button>` : ""}</td></tr>`).join("")
     || '<tr><td colspan="8" class="muted">还没有角色活动记录（Hub 上有任务，或本面板派过活之后会出现在这里）</td></tr>';
 }
 
@@ -550,15 +556,15 @@ function renderTeams(payload) {
         ${st}
         <span style="flex:1"></span>
         <select id="${esc(selectId)}" title="选择这个 Agent 的运行时"
-          onchange="selectAttachPreset('${esc(t.id)}','${esc(a.id)}',this.value)">${presetOptions(a)}</select>
-        <button onclick="copyAttach('${esc(t.id)}','${esc(a.id)}')">复制 attach 命令</button>
-        <button onclick="removeAgent('${esc(t.id)}','${esc(a.id)}')">移除</button>
+          onchange="selectAttachPreset(${jsq(t.id)},${jsq(a.id)},this.value)">${presetOptions(a)}</select>
+        <button onclick="copyAttach(${jsq(t.id)},${jsq(a.id)})">复制 attach 命令</button>
+        <button onclick="removeAgent(${jsq(t.id)},${jsq(a.id)})">移除</button>
       </div>
       <div id="${esc(customId)}" class="row" style="margin:0 0 6px 7px${a.attach_preset === "custom" ? "" : ";display:none"}">
         <input id="attachCustomInput_${esc(t.id)}_${esc(a.id)}" class="mono" style="flex:1;min-width:220px"
           placeholder="自定义命令，如 my-agent run --json（stdin 传任务；可用 {prompt} 占位）"
           value="${esc(a.custom_command || "")}">
-        <button onclick="saveCustomCommand('${esc(t.id)}','${esc(a.id)}')">保存自定义命令</button>
+        <button onclick="saveCustomCommand(${jsq(t.id)},${jsq(a.id)})">保存自定义命令</button>
       </div>
       <details style="margin:0 0 6px 7px"><summary>接入命令（${esc(a.id)} · ${esc(a.attach_preset || "claude")}）</summary>
         <textarea id="${esc(cmdId)}" readonly rows="2" class="mono" style="min-height:auto;margin-top:4px">${esc(a.attach_command || "")}</textarea>
@@ -572,7 +578,7 @@ function renderTeams(payload) {
         ${t.registered ? '<span class="badge ok">已登记</span>' : '<span class="badge">未登记</span>'}
         <span class="badge ${t.online_agents ? "ok" : ""}">在线 ${esc(t.online_agents)}/${esc(t.total_agents)}</span>
         <span style="flex:1"></span>
-        <button class="primary" onclick="registerTeam('${esc(t.id)}')">${t.registered ? "重新生成 attach 命令" : "保存模板并生成 attach 命令"}</button>
+        <button class="primary" onclick="registerTeam(${jsq(t.id)})">${t.registered ? "重新生成 attach 命令" : "保存模板并生成 attach 命令"}</button>
       </h3>
       <div class="sub">${esc(t.description || "")}</div>
       <div class="sub muted">角色 ${esc((t.roles || []).length)} · 任务模板 ${esc((t.tasks || []).length)} ·
@@ -607,7 +613,7 @@ function renderLiveAgents(d) {
         <td class="muted">${esc(a.model || models || "-")}${a.model_kind ? " · " + esc(a.model_kind) : ""}</td>
         <td>${esc(a.in_use)}/${esc(a.slots)}</td>
         <td>${st}</td>
-        <td><button onclick="removeAgent('','${esc(a.id)}')">移除</button></td>
+        <td><button onclick="removeAgent('',${jsq(a.id)})">移除</button></td>
       </tr>`;
     }).join("") + '</tbody></table>';
 }
@@ -649,7 +655,7 @@ function renderTeamDispatch(d) {
         <span class="chip mono">${esc(t.capability)}/${esc(t.action)}</span>
         ${t.model_kind ? `<span class="chip">要求${esc(t.model_kind === "think" ? "思考" : "判别")}</span>` : ""}
         <span style="flex:1"></span>
-        <button class="primary" onclick="dispatchTemplate('${esc(a.id)}','${esc(t.id)}')">派给这个团队</button>
+        <button class="primary" onclick="dispatchTemplate(${jsq(a.id)},${jsq(t.id)})">派给这个团队</button>
       </div>`).join("") || '<span class="muted">没有匹配经理角色的任务模板；可在下方按角色派活</span>'}</div>
     </div>`;
   }).join("") + '</div>';
@@ -737,7 +743,7 @@ function renderRunning(d) {
   }
   if (tasks.length) {
     const rows = tasks.slice(0, 8).map(a => `<tr>
-      <td class="mono"><a href="javascript:void(0)" onclick="openTask('${esc(a.id)}')">${esc(a.id)}</a></td>
+      <td class="mono"><a href="javascript:void(0)" onclick="openTask(${jsq(a.id)})">${esc(a.id)}</a></td>
       <td><code>${esc(a.role || "")}/${esc(a.action || "")}</code></td>
       <td><code>${esc(a.agent_id || "")}</code></td>
       <td>${esc(a.state || "")}</td>
@@ -873,12 +879,12 @@ function renderTables(d) {
 
   $("tasksCount").textContent = (d.tasks || []).length + " 条";
   $("tasks").querySelector("tbody").innerHTML = (d.tasks || []).slice().reverse().map(t => `<tr>
-    <td class="mono"><a href="javascript:void(0)" onclick="openTask('${esc(t.hub_task || t.id)}')">${esc(t.id)}</a></td>
+    <td class="mono"><a href="javascript:void(0)" onclick="openTask(${jsq(t.hub_task || t.id)})">${esc(t.id)}</a></td>
     <td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
     <td><code>${esc(t.agent_id || "")}</code></td><td>${esc(t.state)}</td>
     <td class="muted">${esc(t.model ? t.model.model : "")}</td>
     <td class="bad">${esc(t.error || "")}</td>
-    <td><button onclick="openTask('${esc(t.hub_task || t.id)}')">DAG</button></td></tr>`).join("")
+    <td><button onclick="openTask(${jsq(t.hub_task || t.id)})">DAG</button></td></tr>`).join("")
     || '<tr><td colspan="7" class="muted">还没有派过活</td></tr>';
 }
 
@@ -897,7 +903,8 @@ async function load() {
     const [d, o, t, diag] = await Promise.all([
       api("/api/panel"), api("/api/overview"),
       api("/api/teams").catch(() => ({ok: true, teams: []})),
-      api("/api/diagnostics").catch(() => null),
+      api("/api/diagnostics", null, {allowNotOk: true})
+        .catch(e => ({ok: false, error: e.message, items: []})),
     ]);
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderDataInterface(diag); renderHubForm(d.hub || {}); renderTeams(t);
@@ -947,7 +954,7 @@ function showTaskLink(task) {
   const box = $("lastSubmit");
   if (!box || !task) return;
   const graphId = task.hub_task || task.id || "";
-  box.innerHTML = `最近提交：<a href="javascript:void(0)" onclick="openTask('${esc(graphId)}')">${esc(task.id || graphId)}</a> · 打开 DAG 看待执行内容`;
+  box.innerHTML = `最近提交：<a href="javascript:void(0)" onclick="openTask(${jsq(graphId)})">${esc(task.id || graphId)}</a> · 打开 DAG 看待执行内容`;
 }
 async function quickAssign() {
   const goal = $("quickGoal").value.trim();
@@ -1040,12 +1047,8 @@ function selectedAttachCommand(teamId, agentId) {
   const sel = $("attachPreset_" + teamId + "_" + agentId);
   const preset = sel ? sel.value : (agent.attach_preset || "claude");
   if (preset === "custom") {
-    const inp = $("attachCustomInput_" + teamId + "_" + agentId);
-    if (inp && inp.value.trim()) {
-      const cmd = inp.value.trim();
-      return "multi-agent attach --preset custom " + cmd +
-        (cmd.includes("--token") ? "" : ' --token "$MULTI_AGENT_TOKEN"');
-    }
+    // 服务端 attach_commands.custom 已带 --hub/--id/--role/--command 与 token 引用；
+    // 前端不能把自定义命令直接拼在 --preset custom 后面（会被当成位置参数）。
     return (agent.attach_commands && agent.attach_commands.custom) || "";
   }
   return (agent.attach_commands && agent.attach_commands[preset]) || agent.attach_command || "";
@@ -1061,6 +1064,9 @@ async function selectAttachPreset(teamId, agentId, preset) {
   try {
     const r = await api("/api/teams/preset", {team_id: teamId, agent_id: agentId, preset});
     if (r.agent && r.agent.attach_commands) agent.attach_commands = r.agent.attach_commands;
+    if (r.agent && Object.prototype.hasOwnProperty.call(r.agent, "custom_command")) {
+      agent.custom_command = r.agent.custom_command || "";
+    }
     if (ta) ta.value = selectedAttachCommand(teamId, agentId);
   } catch (e) { toast("保存接入方式失败：" + e.message, true); }
 }

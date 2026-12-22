@@ -118,8 +118,13 @@ class Hub:
             if task is None:
                 raise KeyError(task_id)
             fp = _result_fp(task_id, agent_id, ok, result, error)
-            rid = f"result:{task_id}:{task.get('agent_id') or agent_id}:{task['attempts']}"
+            # 回执 id 必须包含结果提交者（以及当前任务归属/attempt）：
+            # A 的迟到结果不能复用 B 成功 applied 回执的 key，否则会覆盖审计证据。
+            rid = (f"result:{task_id}:{agent_id}:"
+                   f"{task.get('agent_id') or ''}:{task['attempts']}")
             if task["state"] in TERMINAL_STATES:
+                # 终态迟到结果单独落 key，不能覆盖同一提交者已 applied 的回执。
+                rid = rid + ":terminal"
                 self.store.record_receipt(
                     method="result", request_id=rid, payload_hash=fp,
                     status="ignored_terminal",
@@ -269,10 +274,7 @@ class Hub:
                                         exclude=tried, labels=task["labels"])
         if not candidates:
             return None
-        load: Dict[str, int] = {}
-        for t in self.store.non_terminal(limit=1000):
-            if t["state"] == "assigned" and t.get("agent_id"):
-                load[t["agent_id"]] = load.get(t["agent_id"], 0) + 1
+        load: Dict[str, int] = self.store.assigned_load()
         def key(rec):
             used = load.get(rec.agent_id, 0)
             slots = max(1, int(rec.slots or 1))
@@ -298,24 +300,28 @@ class Hub:
         if ev:
             ev.set()
 
-    def recover(self, max_dispatch: int = 50) -> int:
+    def recover(self, max_dispatch: int = 50, allow_reexecute: bool = False) -> int:
         """Hub 重启后恢复未完成任务；返回实际重派条数（向后兼容）。"""
-        return int(self.recover_report(max_dispatch=max_dispatch)["requeued"])
+        return int(self.recover_report(
+            max_dispatch=max_dispatch, allow_reexecute=allow_reexecute)["requeued"])
 
-    def recover_report(self, max_dispatch: int = 50) -> Dict[str, Any]:
+    def recover_report(self, max_dispatch: int = 50,
+                       allow_reexecute: bool = False) -> Dict[str, Any]:
         """Hub 重启恢复并留下持久回执。
 
         每条任务都会给出 disposition，区分「肯定没跑过」与「可能已经执行过」：
         - queued 且从未 assigned 过 → definitely_not_run；重派。
-        - queued 但历史上有 assigned/超时 → possibly_executed；仍重派（沿用旧语义），
-          但回执明确标记可能二次执行，调用方可据此人工复核。
-        - assigned 且 updated 在 2×timeout_s 内 → possibly_executed；重派。
+        - queued 但历史上有 assigned/超时 → possibly_executed；默认只收口标记
+          （failed + recover_possibly_executed），不盲目重派；显式
+          ``allow_reexecute=True`` 才重派。
+        - assigned 且 updated 在 2×timeout_s 内 → possibly_executed；同样默认不收口重派，
+          ``allow_reexecute=True`` 才重派。
         - assigned 且超过 2×timeout_s → possibly_executed_not_retried；判 timeout，
           **不重派**——旧 handler 可能已有副作用，重跑等于二次执行。
         """
         rows: List[Dict[str, Any]] = []
         n = 0
-        for task in self.store.non_terminal():
+        for task in self.store.non_terminal_all():
             with self._lock:
                 if task["id"] in self._waiters:
                     continue
@@ -341,6 +347,18 @@ class Hub:
             else:
                 disposition = ("possibly_executed"
                                if "assigned" in prior_events else "definitely_not_run")
+            if disposition == "possibly_executed" and not allow_reexecute:
+                marked, changed = self.store.update_if(
+                    task["id"], {"state": task["state"]},
+                    state="failed",
+                    error={"code": "recover_possibly_executed",
+                           "message": "Hub 重启时任务可能已执行过，默认不重派；"
+                                      "确认无副作用后可用 allow_reexecute=True 重跑"})
+                rows.append({"task_id": task["id"], "state": task["state"],
+                             "disposition": disposition, "requeued": False,
+                             "reason": "requires_allow_reexecute",
+                             "marked": "failed" if changed else "state_changed_concurrently"})
+                continue
             if n >= max(0, int(max_dispatch)):
                 rows.append({"task_id": task["id"], "state": task["state"],
                              "disposition": disposition, "requeued": False,
@@ -380,10 +398,7 @@ class Hub:
             self._cv.notify_all()
         failed = []
         if agent_id:
-            for task in self.store.non_terminal(limit=1000):
-                if (task.get("state") != "assigned"
-                        or str(task.get("agent_id") or "") != agent_id):
-                    continue
+            for task in self.store.assigned_for_agent(agent_id):
                 snap, changed = self.store.update_if(
                     task["id"],
                     {"state": "assigned", "agent_id": agent_id,
@@ -403,10 +418,7 @@ class Hub:
     def agent_dicts(self) -> List[Dict[str, Any]]:
         """存活 Agent 列表，附带实时槽位占用与可用量。"""
         now = time.time()
-        used: Dict[str, int] = {}
-        for t in self.store.non_terminal(limit=1000):
-            if t["state"] == "assigned" and t.get("agent_id"):
-                used[t["agent_id"]] = used.get(t["agent_id"], 0) + 1
+        used: Dict[str, int] = self.store.assigned_load()
         out = []
         for rec in self.registry.list():
             d = rec.as_dict(now)

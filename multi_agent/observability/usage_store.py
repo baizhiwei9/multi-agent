@@ -5,7 +5,8 @@
 
     $MULTI_AGENT_USAGE_DIR/usage-YYYY-MM-DD.jsonl
 
-默认写到 ``~/.cache/multi-agent/usage/``。每次 ``llm/chat`` 通过
+默认写到 ``~/.cache/multi-agent/usage/``（可用 ``MULTI_AGENT_USAGE_DIR`` 覆盖）。
+每次 ``llm/chat`` 通过
 ``observability.cost.UsageLedger`` 的同口径记一行（``prompt_head`` /
 ``response_head`` 不落盘，避免把新闻正文、密钥或用户输入写进账本）。
 
@@ -47,17 +48,8 @@ def usage_dir() -> Path:
     raw = os.environ.get("MULTI_AGENT_USAGE_DIR")
     if raw:
         return Path(raw).expanduser()
-    # 面板与 AK worker 是不同进程、不同 cwd，但必须读同一本账。默认优先放在
-    # 框架 checkout 的同级工作区（$WORKSPACE/.multi-agent/usage）：
-    # 1) 沙箱只允许写工作区，写 $HOME/.cache 会静默失败（worker 花费全丢）；
-    # 2) 由模块路径推导，不依赖 cwd，面板/worker 会落到同一个目录。
-    try:
-        repo_root = Path(__file__).resolve().parents[2]
-        workspace = repo_root.parent
-        if workspace.is_dir():
-            return workspace / ".multi-agent" / "usage"
-    except (IndexError, OSError):
-        pass
+    # 与 docs/COST.md、docs/PANEL.md 保持一致：默认 ~/.cache/multi-agent/usage/。
+    # 需要跨进程/沙箱共享账本时显式注入 MULTI_AGENT_USAGE_DIR，不擅自改默认位置。
     return Path.home() / ".cache" / "multi-agent" / "usage"
 
 

@@ -295,7 +295,8 @@ out = adj.verdict(plan["causes"], evidence_by_cause)
 - **恢复判定**：`Hub.recover_report(max_dispatch=...)` 返回 `recovery_id` 与逐任务
   `disposition`：
   - `definitely_not_run`（从未派过）可安全重派；
-  - `possibly_executed`（派过又回到队列）只收口/标记，不盲目重派（除非显式允许）；
+  - `possibly_executed`（派过又回到队列，或重启时 assigned 尚未超时）只收口/标记，
+    不盲目重派；显式传 `allow_reexecute=True` 才重排队（默认 `False`）；
   - `possibly_executed_not_retried`（assigned 超 2×timeout 判超时回收）；
   - `max_dispatch_reached`（预算用尽，留待下次）；
   `Hub.recover()` 保持兼容，返回重派数量；

@@ -348,7 +348,9 @@ class DSHChatSession:
         if self.dsh_home:
             env["DSH_HOME"] = self.dsh_home
         if self.permission_mode:
-            env.setdefault("DSH_PERMISSION_MODE", str(self.permission_mode))
+            env["DSH_PERMISSION_MODE"] = str(self.permission_mode)
+        else:
+            env.pop("DSH_PERMISSION_MODE", None)
         return env
 
     def _command(self) -> List[str]:
@@ -530,7 +532,9 @@ class DSHSubagentRunner:
         if self.dsh_home:
             env["DSH_HOME"] = self.dsh_home
         if self.permission_mode:
-            env.setdefault("DSH_PERMISSION_MODE", str(self.permission_mode))
+            env["DSH_PERMISSION_MODE"] = str(self.permission_mode)
+        else:
+            env.pop("DSH_PERMISSION_MODE", None)
         return env
 
     def run(self, agent: str, prompt: str, *,

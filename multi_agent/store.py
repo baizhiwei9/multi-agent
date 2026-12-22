@@ -294,6 +294,41 @@ class TaskStore:
             ).fetchall()
         return [_row_to_task(r) for r in rows]
 
+    def non_terminal_all(self) -> List[Dict[str, Any]]:
+        """全部未完成任务（分页扫描，避免恢复时被单次 LIMIT 截断）。"""
+        out: List[Dict[str, Any]] = []
+        offset = 0
+        page = 500
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT * FROM tasks WHERE state IN ('queued','assigned') "
+                    "ORDER BY created LIMIT ? OFFSET ?", (page, offset)).fetchall()
+            if not rows:
+                break
+            out.extend(_row_to_task(r) for r in rows)
+            if len(rows) < page:
+                break
+            offset += page
+        return out
+
+    def assigned_load(self) -> Dict[str, int]:
+        """按 agent_id 聚合 assigned 任务数，供槽位负载统计（不受 LIMIT 截断）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT agent_id, COUNT(*) n FROM tasks "
+                "WHERE state='assigned' AND agent_id IS NOT NULL AND agent_id!='' "
+                "GROUP BY agent_id").fetchall()
+        return {str(r["agent_id"]): int(r["n"]) for r in rows}
+
+    def assigned_for_agent(self, agent_id: str) -> List[Dict[str, Any]]:
+        """某个 Agent 名下处于 assigned 的全部任务（移除 Agent 时精确收尾）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE state='assigned' AND agent_id=? "
+                "ORDER BY created", (str(agent_id or ""),)).fetchall()
+        return [_row_to_task(r) for r in rows]
+
     def count_by_state(self) -> Dict[str, int]:
         with self._lock:
             rows = self._conn.execute("SELECT state, COUNT(*) n FROM tasks GROUP BY state").fetchall()

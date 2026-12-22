@@ -90,13 +90,12 @@ class Registry:
     # ---------- 写 ----------
     def register(self, manifest: Dict[str, Any]) -> AgentRecord:
         agent_id = manifest["agent_id"].strip()
-        if agent_id in self._revoked:
-            if not manifest.get("reclaim"):
-                raise AgentRevokedError(
-                    f"Agent {agent_id!r} 已被移除；重新 attach 需显式 reclaim")
-            self._revoked.discard(agent_id)
         ttl = _clamp_ttl(manifest.get("ttl_s", self._default_ttl))
         with self._lock:
+            was_revoked = agent_id in self._revoked
+            if was_revoked and not manifest.get("reclaim"):
+                raise AgentRevokedError(
+                    f"Agent {agent_id!r} 已被移除；重新 attach 需显式 reclaim")
             old = self._agents.get(agent_id)
             roles = []
             for role in manifest.get("roles") or []:
@@ -120,14 +119,19 @@ class Registry:
                                 or manifest.get("capacity") or 1)),
             )
             self._agents[agent_id] = rec
+            if was_revoked:
+                self._revoked.discard(agent_id)
             try:
                 self._save_locked()
             except RegistryPersistError:
-                # 落盘失败就回滚内存，不能让调用方以为注册成功、重启后却消失
+                # 落盘失败就回滚内存（含 reclaim 摘除的黑名单），不能让调用方
+                # 以为注册成功、重启后却消失或黑名单状态丢失。
                 if old is not None:
                     self._agents[agent_id] = old
                 else:
                     self._agents.pop(agent_id, None)
+                if was_revoked:
+                    self._revoked.add(agent_id)
                 raise
             return rec
 
