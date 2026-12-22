@@ -87,6 +87,30 @@ roles:
     assert set(entry["live"]["live_agent_ids"]) == {"shared-1", "shared-2"}
 
 
+def test_park_catalog_does_not_absorb_other_parks_live_roles(tmp_path):
+    src = tmp_path / "park.yaml"
+    src.write_text("""
+profile: park
+title: 测试园区
+kind: park
+models:
+  deep: {kind: think, model: m1}
+default_model: deep
+roles:
+  - {name: "park/r1", actions: [scan]}
+""", encoding="utf-8")
+    prof = load_profile(str(src))
+    live = [_live("shared-1", slots=2, in_use=0)]
+    live[0]["roles"] = [
+        {"name": "park/r1", "actions": ["scan"]},
+        {"name": "other/r2", "actions": ["scan"]},
+    ]
+    cat = build_catalog(prof, live)
+    names = {c["role"] for c in cat}
+    assert "park/r1" in names
+    assert "other/r2" not in names
+
+
 class RecordingHub:
     configured = True
 
