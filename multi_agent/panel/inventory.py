@@ -35,7 +35,7 @@ from ..observability.usage_context import scope as usage_scope
 from ..observability import usage_store
 
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
-ORCH_TASK_TIMEOUT_S = 300.0
+ORCH_TASK_TIMEOUT_S = 1800.0
 DSH_AGENT_BASE = os.environ.get("DSH_AGENT_BASE", "http://127.0.0.1:3080").rstrip("/")
 DSH_AGENT_PRESETS = {
     "research_lab": "research-harness",
@@ -767,25 +767,33 @@ class PanelState:
     def data_interface(self) -> Dict[str, Any]:
         """启动/刷新时给页面看的本机数据接口状态。"""
         import urllib.request
+        capability = f"{self.profile.name}/agent"
+        live = self.hub.agents() if self.hub.configured else []
+        hub_agents = [str(a.get("agent_id") or "") for a in (live or [])
+                      if a.get("alive")
+                      and any(str(r.get("name") or "") == capability
+                              and "run" in (r.get("actions") or [])
+                              for r in (a.get("roles") or []))]
+        info: Dict[str, Any] = {}
         try:
             with urllib.request.urlopen(DSH_AGENT_BASE + "/akagent/status",
                                         timeout=3) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "dsh_agent": False, "datahub": "", "ak_data": "",
-                    "presets": [], "error": f"DSH Agent 接口不可达：{type(e).__name__}: {e}",
-                    "items": [{"name": "DSH Agent 接口", "ok": False,
-                               "detail": f"{type(e).__name__}: {e}"}]}
+            info = {"_error": f"{type(e).__name__}: {e}"}
         datahub = str(info.get("datahub") or "")
         ak_data = str(info.get("ak_data") or "")
-        dsh_ok = bool(info.get("dsh_agent"))
+        dsh_ok = bool(hub_agents)
         items = [
-            {"name": "DSH Agent 接口", "ok": dsh_ok,
-             "detail": "已接入" if dsh_ok else "未接入"},
+            {"name": "DSH Agent / Hub", "ok": dsh_ok,
+             "detail": (f"在线 Agent 支持 {capability}/run：{', '.join(hub_agents[:3])}"
+                        if dsh_ok else
+                        (f"没有在线 Agent 支持 {capability}/run"
+                         + (f"；本机状态接口：{info.get('_error')}" if info.get('_error') else "")))},
             {"name": "DataHub", "ok": bool(datahub),
-             "detail": datahub or "未发现 datahub-multi-tier"},
+             "detail": datahub or (info.get("_error") or "未发现 datahub-multi-tier")},
             {"name": "AK Data", "ok": bool(ak_data),
-             "detail": ak_data or "未发现 ak-data"},
+             "detail": ak_data or (info.get("_error") or "未发现 ak-data")},
         ]
         return {"ok": bool(dsh_ok and datahub and ak_data),
                 "dsh_agent": dsh_ok, "datahub": datahub, "ak_data": ak_data,
@@ -794,115 +802,51 @@ class PanelState:
                 "items": items}
 
     def assign_agent(self, goal: str, preset: str = "") -> Dict[str, Any]:
-        """把一句自然语言原样交给 DSH 的公司/部门 Agent 预设执行。"""
+        """把一句自然语言作为 Hub 任务发到本部门的 *agent/run 能力。"""
         goal = str(goal or "").strip()
         if not goal:
             return {"ok": False, "code": "bad_request", "error": "需要 goal"}
-        preset = str(preset or DSH_AGENT_PRESETS.get(self.profile.name, "")).strip()
-        round_id = "round-agent-" + uuid.uuid4().hex[:10]
-        run_id = "orch-" + uuid.uuid4().hex[:10]
-        task_id = "dsh-" + run_id
-        plan = {"goal": goal, "nodes": [{
-            "id": "agent", "question": "由 DSH 公司/部门 Agent 执行用户目标",
-            "produces": "agent_result", "capability": "dsh/agent",
-            "action": "run", "params": {"goal": goal, "preset": preset},
-            "blocked_by": [],
-        }]}
-        run = {
-            "id": run_id, "goal": goal, "mode": "agent",
-            "state": "running", "created": _now(), "updated": _now(),
-            "round": round_id, "plan": plan,
-            "verified": {"waves": [["agent"]], "errors": []},
-            "plan_source": "dsh_agent", "plan_degraded": False, "plan_reason": "",
-            "waves": [["agent"]],
-            "nodes": {"agent": {
-                "id": "agent", "question": "由 DSH 公司/部门 Agent 执行用户目标",
-                "produces": "agent_result", "capability": "dsh/agent",
-                "action": "run", "params": {"goal": goal, "preset": preset},
-                "depends_on": [], "state": "running", "task_id": task_id,
-                "local_task_id": "", "agent_id": "dsh:" + (preset or "default"),
-                "result": None, "summary": "", "error": "",
-                "idempotency_key": run_id + ":agent",
-            }},
-            "output": "", "merge": None, "error": "",
-            "idempotency_key": "", "persistence_error": "",
-        }
-        with self._lock:
-            self._orchestrations[run_id] = run
-            try:
-                self._save_state()
-            except OSError as e:
-                return {"ok": False, "code": "state_persist_failed",
-                        "error": f"编排状态落盘失败：{e}"}
-        threading.Thread(target=self._run_dsh_agent, args=(run_id,),
-                         name=f"panel-dsh-{run_id}", daemon=True).start()
-        return {"ok": True, "mode": "agent", "run": copy.deepcopy(run)}
+        capability = f"{self.profile.name}/agent"
+        live = self.hub.agents() if self.hub.configured else []
+        alive = [a for a in (live or []) if a.get("alive")
+                 and any(str(r.get("name") or "") == capability
+                         and "run" in (r.get("actions") or [])
+                         for r in (a.get("roles") or []))]
+        if not alive:
+            return {"ok": False, "code": "agent_offline",
+                    "error": (f"没有在线 Agent 支持 {capability}/run；"
+                              "启动本部门 worker，或用远程 Agent 登记一个同名能力")}
 
-    def _run_dsh_agent(self, run_id: str) -> None:
-        import urllib.request
-        with self._lock:
-            run = self._orchestrations.get(run_id) or {}
-            goal = str(run.get("goal") or "")
-            node = (run.get("nodes") or {}).get("agent") or {}
-            task_id = str(node.get("task_id") or "")
-            round_id = str(run.get("round") or "")
-        started = _now()
-        try:
-            body = json.dumps({"preset": (node.get("params") or {}).get("preset") or "",
-                               "task": goal}).encode("utf-8")
-            req = urllib.request.Request(
-                DSH_AGENT_BASE + "/akagent/run", data=body, method="POST",
-                headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(
-                    req, timeout=float(os.environ.get("DSH_AGENT_TIMEOUT_S", "900"))) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            if not payload.get("ok"):
-                raise RuntimeError(str(payload.get("error") or "DSH Agent 执行失败"))
-            output = str(payload.get("output") or "")
-            usage = dict(payload.get("usage") or {})
-            model = str(payload.get("model") or "")
-            session_id = str(payload.get("session_id") or "")
-            if any(k in usage for k in ("prompt_tokens", "completion_tokens")):
-                try:
-                    usage_store.record({
-                        "model": model, "caller": "dsh.agent",
-                        "profile": "dsh-agent", "capability": "dsh.agent",
-                        "action": "run", "ok": True, "degraded": False,
-                        "task_id": task_id, "agent_id": node.get("agent_id") or "dsh-agent",
-                        "round": round_id, "app": self.profile.name,
-                        "usage": usage, "elapsed_s": _now() - started,
-                    })
-                except Exception:
-                    pass
+        def planner(prompt: str, system: str) -> Dict[str, Any]:
+            del prompt, system
+            return {"ok": True, "text": json.dumps({
+                "goal": goal,
+                "nodes": [{
+                    "id": "agent",
+                    "capability": capability, "action": "run",
+                    "params": {"goal": goal, "preset": str(preset or "")},
+                    "blocked_by": [],
+                }],
+            }, ensure_ascii=False)}
+
+        res = self.orchestrate(goal, planner=planner, wait=False,
+                               timeout_s=ORCH_TASK_TIMEOUT_S)
+        rid = str((res.get("run") or {}).get("id") or "")
+        if res.get("ok") and rid:
             with self._lock:
-                cur = self._orchestrations.get(run_id)
-                if cur is None:
-                    return
-                cur_node = cur["nodes"]["agent"]
-                cur_node["state"] = "succeeded"
-                cur_node["result"] = {"text": output, "session_id": session_id,
-                                      "preset": payload.get("preset") or "",
-                                      "usage": usage}
-                cur_node["summary"] = _result_summary({"text": output})
-                cur_node["finished"] = _now()
-                cur["output"] = output
-                cur["merge"] = {"source": "dsh_agent", "degraded": False, "reason": ""}
-                cur["state"] = "succeeded"
-                cur["updated"] = _now()
-            self._save_orchestration(run_id)
-        except Exception as e:  # noqa: BLE001
-            with self._lock:
-                cur = self._orchestrations.get(run_id)
-                if cur is None:
-                    return
-                cur_node = cur["nodes"]["agent"]
-                cur_node["state"] = "failed"
-                cur_node["error"] = f"{type(e).__name__}: {e}"
-                cur_node["finished"] = _now()
-                cur["state"] = "failed"
-                cur["error"] = cur_node["error"]
-                cur["updated"] = _now()
-            self._save_orchestration(run_id)
+                run = self._orchestrations.get(rid)
+                if run is not None:
+                    run["plan_source"] = "dsh_agent"
+                    run["mode"] = "agent"
+                    try:
+                        self._save_state()
+                    except OSError:
+                        pass
+            res["mode"] = "agent"
+            fresh = self.get_orchestration(rid)
+            if fresh is not None:
+                res["run"] = fresh
+        return res
 
     def orchestration_artifact_path(self, run_id: str,
                                     index: Any) -> Optional[Path]:
@@ -1729,6 +1673,7 @@ class PanelState:
                                 node["finished"] = _now()
                                 changed = True
                             pending.pop(nid, None)
+                            self._record_agent_task_usage(run_id, node, task)
                         else:
                             with self._lock:
                                 node = self._orchestrations[run_id]["nodes"][nid]
@@ -1793,6 +1738,34 @@ class PanelState:
                     run["error"] = f"编排执行异常：{type(e).__name__}: {e}"
                     run["updated"] = _now()
             self._save_orchestration(run_id)
+
+    def _record_agent_task_usage(self, run_id: str, node: Dict[str, Any],
+                                 task: Dict[str, Any]) -> None:
+        """外部 Agent 任务把 token usage 放在结果里；Panel 统一记回本轮账本。"""
+        if not str(node.get("capability") or "").endswith("/agent"):
+            return
+        result = task.get("result")
+        if not isinstance(result, dict):
+            return
+        usage = result.get("usage")
+        if not isinstance(usage, dict) or not usage:
+            return
+        model = str(result.get("model") or "")
+        if not model:
+            return
+        run = self._orchestrations.get(run_id) or {}
+        try:
+            usage_store.record({
+                "model": model, "caller": "dsh.agent", "profile": "dsh-agent",
+                "capability": str(node.get("capability") or ""),
+                "action": str(node.get("action") or ""), "ok": True,
+                "degraded": False, "task_id": str(task.get("id") or ""),
+                "agent_id": str(task.get("agent_id") or ""),
+                "round": str(run.get("round") or ""),
+                "app": self.profile.name, "usage": dict(usage),
+            })
+        except Exception:
+            pass
 
     def _submit_orch_node(self, run_id: str, nid: str,
                           user_params: Dict[str, Any], round_id: str) -> None:

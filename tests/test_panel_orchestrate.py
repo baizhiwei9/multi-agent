@@ -370,6 +370,18 @@ def test_merge_results_llm_and_fallback():
     assert "a ·" in bad["output"] and "b ·" in bad["output"]
 
 
+def test_merge_results_passes_external_agent_final_output():
+    plan = _plan(_node("agent", "research_lab/agent", "run"))
+    rows = {"agent": {"state": "succeeded",
+                      "result": {"final_output": "OK"}}}
+
+    def fail(prompt, system):
+        raise AssertionError("外部 Agent 最终文本不应再经过归并模型")
+
+    out = merge_results("目标", plan, rows, merger=fail)
+    assert out["source"] == "agent" and out["output"] == "OK"
+
+
 def test_merge_results_prefers_report_node_markdown():
     plan = _plan(_node("report", "chain_scope/chain_report", "build"))
     rows = {"report": {

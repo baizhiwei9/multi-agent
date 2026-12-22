@@ -111,7 +111,7 @@ PANEL_HTML = r"""<!doctype html>
     <button class="primary" onclick="quickAssign()">安排</button>
     <span class="muted" id="quickState"></span>
   </div>
-  <div class="sub muted">这里原样交给本部门原生 DSH Agent 执行（和聊天窗口同一套指令/技能/工具）；
+  <div class="sub muted">这里原样通过 Hub 协议发给本部门 Agent（和聊天窗口同一套原生 DSH 指令/技能/工具）；
     需要看逐节点 DAG 时用下方“编排执行”。</div>
   <div style="margin-top:8px">
     <button onclick="requestResource()">申请空闲 Agent 资源</button>
