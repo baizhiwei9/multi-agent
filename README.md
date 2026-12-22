@@ -470,16 +470,24 @@ multi-agent project show game-server
 园区管理台里的 **Server Develop** 页把开发、代码评审、发布测试和返工串成一条循环：
 
 ```
-页面输入需求 ─► DSH harness 会话开发（隔离副本）─► code-review ─► test-gate
-                     ▲                                          │
-                     └──── review/test 未通过：回传发现继续修 ───┘
-                                                                │ 全部 pass
-                                                                ▼
-                                     release/（patch + 报告 + manifest）
+页面输入需求 ─► DSH 开发经理 Supervisor（评估复杂度）
+                    │ 1..10 个 DSH 原生 subagent 并行开发
+                    ├── subagent × N ─► Supervisor 汇总
+                    │
+                    └──► code-review ─► test-gate（发现回传同一 Supervisor 会话）
+                                           │ 全部 pass
+                                           ▼
+                        release/（patch + 报告 + manifest + zip + DAG 调用图）
 ```
 
-- 开发默认走同一个 DSH SDK 会话跨轮续聊；评审复用 `code-review`、测试复用 `test-gate`
-  的确定性实现，`suspect`/`fail`/测试失败/没有可用测试都不会被当成通过；
+- 开发默认走同一个 DSH Supervisor 会话跨轮续聊：Supervisor 按任务复杂度决定开
+  1–10 个开发子 Agent，用 DSH 原生 `subagent` 工具并行派工，再汇总；子 Agent
+  必须由 DSH 真正开出，不是 Supervisor 一个人写完后假装。评审复用 `code-review`、
+  测试复用 `test-gate` 的确定性实现，`suspect`/`fail`/测试失败/没有可用测试都不会
+  被当成通过；
+- 页面展示 **DAG 调用图**：用户需求 → Supervisor 拆单 → 实际开发子 Agent → Supervisor
+  汇总 → 评审/测试 → 门禁 → 下一轮/发布；图也写入 `call_graph.json/.md` 和
+  `pipeline_map.png`（Pillow 可用时）；
 - 源仓库先复制到隔离副本再开发；通过后生成可下载的发布压缩包（`app/` 完整仓库 +
   补丁 + 报告 + 测试证据 + 使用说明），不自动部署线上；exe/APK 需要项目自己的构建
   工具链接入；
@@ -694,6 +702,7 @@ multi_agent/
                 Claude Code subagent 适配（claude_subagents，见 docs/CLAUDE_SUBAGENTS.md）、
                 DeepSeek Harness subagent 适配（dsh_subagents，见 docs/DSH_SUBAGENTS.md）、
                 Server Develop 循环（server_develop：开发→评审→测试→打回→发布）
+                + DAG 调用图（server_develop_graph：Supervisor/子 Agent/评审/测试/发布）
   projects/     项目扩展层：base / news / reporter + futures_balance / stock_matt /
                 example_min / game_server
 config/

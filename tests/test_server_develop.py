@@ -11,7 +11,9 @@ import zipfile
 from pathlib import Path
 
 from multi_agent.integrations import server_develop_tools as TOOLS
-from multi_agent.integrations.server_develop import run_server_develop
+from multi_agent.integrations.server_develop import DSHDeveloper, run_server_develop
+from multi_agent.integrations.server_develop_graph import (build_call_graph,
+                                                           write_call_graph)
 from multi_agent.panel.server import PanelServer
 from multi_agent.panel.server_develop import ServerDevelopManager
 
@@ -78,6 +80,7 @@ def test_demo_run_publishes_patch_after_review_and_test(tmp_path):
         assert "patch.diff" in names
         assert "release_report.md" in names
         assert "code_review.json" in names
+        assert "call_graph.json" in names and "call_graph.md" in names
         assert "manifest.json" in names
         assert "SERVER_DEVELOP_USAGE.md" in names
         assert not any(name.startswith("app/.git/") for name in names)
@@ -90,7 +93,9 @@ def test_demo_run_publishes_patch_after_review_and_test(tmp_path):
     assert "/v1/player/logout" not in source
     manifest = json.loads(Path(release["manifest"]).read_text(encoding="utf-8"))
     assert manifest["review_verdict"] == "pass"
+    assert manifest["developer_agents"] == 0
     assert all(item["sha256"] for item in manifest["files"])
+    assert result["call_graph"]["nodes"]
 
 
 class _ReworkDeveloper:
@@ -156,6 +161,153 @@ def test_rework_loop_sends_findings_back_and_publishes_only_after_pass(tmp_path)
     # 两轮用的是同一个开发者/session（不新建会话）
     assert first["dev"]["session_id"] == second["dev"]["session_id"] == "fake-session"
     assert Path(result["release"]["manifest"]).is_file()
+
+
+class _FakeChatSession:
+    def __init__(self, **kwargs):
+        del kwargs
+        self.session_id = "root-session"
+        self.prompts = []
+        self.responses = []
+        self._closed = False
+
+    def start(self):
+        return self
+
+    def prompt(self, text, timeout_s=None):
+        del timeout_s
+        self.prompts.append(text)
+        if self.responses:
+            return self.responses.pop(0)
+        return {"ok": False, "error": "no_scripted_response", "text": ""}
+
+    def close(self):
+        self._closed = True
+        return 0
+
+
+def _fake_session_factory(monkeypatch, responses):
+    sessions = []
+
+    def factory(**kwargs):
+        session = _FakeChatSession(**kwargs)
+        session.responses = list(responses)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(
+        "multi_agent.integrations.dsh_subagents.DSHChatSession", factory)
+    return sessions
+
+
+def _supervisor_result(*, children=2, okay=True):
+    started = [{"parentSessionId": "root-session",
+                "childSessionId": f"child-{i}"} for i in range(1, children + 1)]
+    finished = [{"childSessionId": f"child-{i}", "status": "ok",
+                 "summary": f"child {i} done"} for i in range(1, children + 1)]
+    return {"ok": okay, "text": "supervisor summary", "session_id": "root-session",
+            "duration_ms": 10,
+            "subagents": {"started": started, "finished": finished}}
+
+
+def test_dsh_supervisor_must_delegate_to_native_subagents(tmp_path, monkeypatch):
+    sessions = _fake_session_factory(monkeypatch, [_supervisor_result(children=2)])
+    dev = DSHDeveloper(str(tmp_path))
+    out = dev.fix(requirement="复杂需求", feedback="", round_no=1, max_rounds=2)
+    assert out["ok"] is True
+    assert out["direct_developer_agents"] == 2
+    assert out["root_session_id"] == "root-session"
+    assert "subagent" in sessions[0].prompts[0]
+    assert "复杂度" in sessions[0].prompts[0]
+    dev.close()
+
+
+def test_dsh_supervisor_corrects_round_without_delegation(tmp_path, monkeypatch):
+    empty = {"ok": True, "text": "did it myself", "session_id": "root-session",
+             "duration_ms": 5, "subagents": {"started": [], "finished": []}}
+    sessions = _fake_session_factory(
+        monkeypatch, [empty, _supervisor_result(children=1)])
+    dev = DSHDeveloper(str(tmp_path))
+    out = dev.fix(requirement="复杂需求", feedback="", round_no=1, max_rounds=2)
+    assert out["ok"] is True and out["direct_developer_agents"] == 1
+    assert len(sessions[0].prompts) == 2
+    assert "没有调用" in sessions[0].prompts[1]
+    assert "subagent" in sessions[0].prompts[1]
+    dev.close()
+
+
+def test_dsh_supervisor_fails_if_no_subagents_after_correction(tmp_path, monkeypatch):
+    empty = {"ok": True, "text": "still solo", "session_id": "root-session",
+             "duration_ms": 5, "subagents": {"started": [], "finished": []}}
+    _fake_session_factory(monkeypatch, [empty, empty])
+    dev = DSHDeveloper(str(tmp_path))
+    out = dev.fix(requirement="复杂需求", feedback="", round_no=1, max_rounds=2)
+    assert out["ok"] is False
+    assert out["error"] == "supervisor_no_subagents"
+    dev.close()
+
+
+def test_call_graph_shows_supervisor_children_rework_and_publish():
+    run = {
+        "id": "run-1", "requirement": "多 Agent 开发", "status": "published",
+        "ok": True, "developer_kind": "dsh", "session_id": "root-session",
+        "max_rounds": 3,
+        "rounds": [
+            {"round": 1, "passed": False, "decision": "rework",
+             "dev": {"ok": True, "method": "dsh", "session_id": "root-session",
+                     "root_session_id": "root-session",
+                     "changed_files": [{"path": "a.py"}], "summary": "sup1",
+                     "subagents": {"started": [
+                         {"parentSessionId": "root-session", "childSessionId": "c1"},
+                         {"parentSessionId": "root-session", "childSessionId": "c2"}],
+                         "finished": [
+                         {"childSessionId": "c1", "status": "ok", "summary": "d1"},
+                         {"childSessionId": "c2", "status": "ok", "summary": "d2"}]}},
+             "review": {"verdict": "fail", "counts": {"error": 1}, "findings": []},
+             "test": {"verdict": "fail", "passed": 0, "failed": 1, "errors": 0}},
+            {"round": 2, "passed": True, "decision": "pass",
+             "dev": {"ok": True, "method": "dsh", "session_id": "root-session",
+                     "root_session_id": "root-session",
+                     "changed_files": [{"path": "a.py"}], "summary": "sup2",
+                     "subagents": {"started": [
+                         {"parentSessionId": "root-session", "childSessionId": "c3"}],
+                         "finished": [
+                         {"childSessionId": "c3", "status": "ok", "summary": "d3"}]}},
+             "review": {"verdict": "pass", "counts": {"error": 0}, "findings": []},
+             "test": {"verdict": "pass", "passed": 1, "failed": 0, "errors": 0}},
+        ],
+        "release": {"archive": "x.zip"},
+    }
+    graph = build_call_graph(run)
+    assert graph["developer_agents"] == 3
+    assert graph["agents_by_round"] == {"1": 2, "2": 1}
+    ids = {n["id"] for n in graph["nodes"]}
+    assert {"r1:supervisor:plan", "r1:supervisor:aggregate", "r1:review",
+            "r1:test", "r1:gate", "r2:supervisor:plan", "publish"} <= ids
+    edges = {(e["from"], e["to"], e["label"]) for e in graph["edges"]}
+    assert ("r1:gate", "r2:supervisor:plan", "打回修复") in edges
+    assert ("r2:gate", "publish", "通过") in edges
+    assert sum(1 for n in graph["nodes"] if n["kind"] == "developer") == 3
+    assert all("level" in n for n in graph["nodes"])
+    assert any(e["label"] == "汇总" for e in graph["edges"])
+
+
+def test_call_graph_artifacts_written(tmp_path):
+    run = {"id": "r", "requirement": "x", "status": "published", "ok": True,
+           "rounds": [{"round": 1, "passed": True, "decision": "pass",
+                       "dev": {"ok": True, "method": "demo",
+                               "changed_files": [{"path": "a"}],
+                               "summary": "demo", "subagents": {}},
+                       "review": {"verdict": "pass", "findings": []},
+                       "test": {"verdict": "pass", "passed": 1, "failed": 0,
+                                "errors": 0}}],
+           "release": {}}
+    info = write_call_graph(run, str(tmp_path))
+    assert Path(info["json"]).is_file()
+    assert Path(info["md"]).is_file()
+    data = json.loads(Path(info["json"]).read_text(encoding="utf-8"))
+    assert data["developer_agents"] == 0
+    assert "publish" in {n["id"] for n in data["nodes"]}
 
 
 def test_no_changes_fails_without_publish(tmp_path):
@@ -313,7 +465,8 @@ server_develop:
                     srv.url + "/api/server-develop/run/" + run_id, timeout=5) as r:  # noqa: S310
                 got = json.loads(r.read().decode())
             final = got["run"]
-            if final.get("status") not in ("queued", "preparing", "running", "reworking"):
+            if final.get("status") not in ("queued", "preparing", "running",
+                                           "reworking", "publishing"):
                 break
         assert final and final["status"] == "published"
         assert final["rounds"][0]["passed"] is True
@@ -326,7 +479,9 @@ server_develop:
             payload = dl.read()
         assert payload[:2] == b"PK"
         with zipfile.ZipFile(io.BytesIO(payload)) as zf:
-            assert "app/server.py" in zf.namelist()
+            names = zf.namelist()
+            assert "app/server.py" in names
+            assert "call_graph.json" in names
         with urllib.request.urlopen(srv.url + "/api/server-develop/runs",
                                     timeout=5) as r:  # noqa: S310
             runs = json.loads(r.read().decode())["runs"]

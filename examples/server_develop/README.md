@@ -1,9 +1,10 @@
 # Server Develop：开发 → 代码评审 → 测试 → 打回 → 发布
 
 这条示例接在 multi-agent 的**园区管理面板**里：在页面输入开发需求，DSH harness
-在隔离副本里开发；开发完成后真实调用 `code-review`（变更集评审）与 `test-gate`
-（发布前测试）。有问题就把发现回传给**同一个 harness 会话**继续修，直到评审和
-测试都通过，最后生成补丁、报告、manifest 和可下载压缩包的发布包。
+的开发经理 Supervisor 先评估复杂度，按复杂度用 DSH 原生 `subagent` 工具开
+1–10 个开发子 Agent 并行开发，再汇总；随后真实调用 `code-review`（变更集评审）
+与 `test-gate`（发布前测试）。有问题就把发现回传给**同一个 Supervisor 会话**
+继续修，直到评审和测试都通过，最后生成带 DAG 调用图的发布包。
 
 页面在启动前还会做**前置检查**：按需求/仓库判断需要的外部工具（例如 exe 需要
 PyInstaller，APK 需要 JDK/Gradle/Android SDK），逐项显示是否已安装；缺失时提示
@@ -39,6 +40,8 @@ python examples/server_develop/run_demo.py --dsh \
 - `release/`：通过后的 `patch.diff`、`release_report.md`、`manifest.json`
   以及最后一轮评审/测试证据；同时生成 `server-develop-*.zip`，`app/` 目录就是
   开发后的完整仓库，解压即可使用（页面也有“下载压缩包”按钮）。
+- `call_graph.json` / `call_graph.md`：Supervisor → 实际开发子 Agent → 汇总 →
+  评审/测试/门禁/发布的 DAG 调用图；`pipeline_map.png` 是同一张图的现成框架图。
 
 ## 判定
 

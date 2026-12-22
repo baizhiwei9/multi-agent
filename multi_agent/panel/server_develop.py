@@ -103,7 +103,8 @@ class ServerDevelopManager:
             if not isinstance(run, dict) or not run.get("id"):
                 continue
             # 上一个进程中断时留下的 running 记录不能假装还在跑。
-            if run.get("status") in ("queued", "preparing", "running", "reworking"):
+            if run.get("status") in ("queued", "preparing", "running",
+                                     "reworking", "publishing"):
                 run["status"] = "failed"
                 run["phase"] = "done"
                 if not run.get("error"):
@@ -145,7 +146,8 @@ class ServerDevelopManager:
             "model": f"{self.provider} / {self.model}",
             "demo_available": bool(self.demo_ticket and self.demo_ticket.is_file()),
             "demo_requirement": demo_requirement,
-            "hint": "开发在隔离副本里进行；评审/测试通过后生成可下载的 zip（app/ 为完整仓库）。"
+            "hint": "开发由 Supervisor 按复杂度拆给多个 DSH 原生子 Agent，汇总后再跑评审/测试；"
+                    "在隔离副本里进行，通过后生成可下载 zip（app/ 为完整仓库）。"
                     "不会自动部署线上；exe/APK 需要目标仓库自己的构建工具链。",
         }
 
@@ -491,6 +493,78 @@ async function installMissing() {
     buttons.forEach((b) => { b.disabled = false; });
   }
 }
+
+function renderCallGraph(graph) {
+  graph = graph || {};
+  const nodes = graph.nodes || [];
+  if (!nodes.length) return '<div class="muted">暂无调用图</div>';
+  const edges = graph.edges || [];
+  const levels = {};
+  nodes.forEach((n) => {
+    const lvl = Number(n.level || 0);
+    (levels[lvl] = levels[lvl] || []).push(n);
+  });
+  const levelKeys = Object.keys(levels).map(Number).sort((a, b) => a - b);
+  const NW = 210, NH = 58, GX = 64, GY = 18, PAD = 16;
+  const maxCol = Math.max.apply(null, levelKeys.map((k) => levels[k].length).concat([1]));
+  const width = PAD * 2 + levelKeys.length * NW
+    + Math.max(0, levelKeys.length - 1) * GX;
+  const height = PAD * 2 + maxCol * NH + Math.max(0, maxCol - 1) * GY;
+  const pos = {};
+  levelKeys.forEach((lvl, ci) => {
+    levels[lvl].forEach((n, ri) => {
+      pos[n.id] = { x: PAD + ci * (NW + GX), y: PAD + ri * (NH + GY) };
+    });
+  });
+  const style = {
+    ok: ["#dcfce7", "#16a34a"],
+    fail: ["#fee2e2", "#dc2626"],
+    warn: ["#fef3c7", "#d97706"],
+    running: ["#dbeafe", "#2563eb"],
+    unknown: ["#f1f5f9", "#94a3b8"],
+  };
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">`;
+  svg += '<defs><marker id="dagArrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"/></marker></defs>';
+  edges.forEach((e) => {
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) return;
+    const x1 = a.x + NW / 2, y1 = a.y + NH;
+    const x2 = b.x + NW / 2, y2 = b.y;
+    const midY = y1 + Math.max(8, (y2 - y1) / 2);
+    svg += `<path d="M ${x1} ${y1} V ${midY} H ${x2} V ${y2 - 2}" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#dagArrow)"><title>${esc(e.label || "")}</title></path>`;
+  });
+  nodes.forEach((n) => {
+    const p = pos[n.id];
+    if (!p) return;
+    const colors = style[n.state] || style.unknown;
+    const label = String(n.label || n.id);
+    const text = label.length > 26 ? label.slice(0, 25) + "…" : label;
+    svg += `<g><title>${esc((n.kind || "") + " " + (n.detail || ""))}</title>`;
+    svg += `<rect x="${p.x}" y="${p.y}" width="${NW}" height="${NH}" rx="8" fill="${colors[0]}" stroke="${colors[1]}" stroke-width="1.5"/>`;
+    svg += `<text x="${p.x + 10}" y="${p.y + 22}" font-size="12" fill="#0f172a">${esc(text)}</text>`;
+    svg += `<text x="${p.x + 10}" y="${p.y + 40}" font-size="10.5" fill="#475569">${esc((n.kind || "") + (n.action ? " · " + n.action : ""))}</text>`;
+    svg += '</g>';
+  });
+  svg += '</svg>';
+  return svg;
+}
+
+function renderAgentDetails(graph) {
+  const nodes = ((graph || {}).nodes || []).filter(
+    (n) => n.kind === "developer" || n.kind === "subagent");
+  if (!nodes.length) return "";
+  const rows = nodes.map((n) => {
+    const cls = n.state === "ok" ? "ok" : (n.state === "fail" ? "bad" : "warn");
+    const stateText = n.state === "ok" ? "完成" : (n.state === "fail" ? "失败"
+      : (n.state === "running" ? "进行中" : "未知"));
+    return `<tr><td>${esc(n.label || n.id)}</td>
+      <td><span class="badge ${cls}">${esc(stateText)}</span></td>
+      <td>${esc(n.detail || "")}</td></tr>`;
+  }).join("");
+  return `<details style="margin-top:6px"><summary>开发子 Agent 明细（${nodes.length}）</summary>
+    <div style="overflow:auto"><table><thead><tr><th>子 Agent</th><th>状态</th>
+    <th>完成总结</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
 '''
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -558,14 +632,15 @@ pre {{ margin:8px 0 0; padding:9px; border:1px solid var(--line); border-radius:
 <body>
 <div class="top">
   <h1>Server Develop</h1>
-  <span class="badge">开发 → 代码评审 → 发布测试 → 打回修复 → 发布包</span>
+  <span class="badge">Supervisor → 子 Agent 并行开发 → 汇总 → 评审/测试 → 发布</span>
   <span style="flex:1"></span>
   <a class="navlink" href="{back}">← 返回园区管理台</a>
   <button onclick="location.reload()">刷新</button>
 </div>
-<div class="muted">在输入框里写开发需求；DSH harness 在隔离副本里开发，随后调用
-  <code>code-review</code> 与 <code>test-gate</code>。有问题会回传发现并让<strong>同一个 harness 会话</strong>
-  继续修，全部通过后生成可下载的发布压缩包。</div>
+<div class="muted">在输入框里写开发需求；DSH 开发经理（Supervisor）先按复杂度决定开 1–10 个
+  <strong>原生 subagent 开发子 Agent</strong> 并行开发，再汇总结果。随后调用
+  <code>code-review</code> 与 <code>test-gate</code>；有问题回传给同一个 Supervisor
+  会话继续修，全部通过后生成可下载的发布压缩包。</div>
 <div class="hint" id="cfgHint"></div>
 <section class="card">
   <h2>新开发需求</h2>
@@ -607,7 +682,8 @@ let runs = [];
 let selectedId = null;
 let selectedRun = null;
 let pollTimer = null;
-const TIMEOUTS = new Set(["queued", "preparing", "running", "reworking"]);
+const TIMEOUTS = new Set(["queued", "preparing", "running", "reworking",
+                          "publishing"]);
 
 function esc(value) {{
   return String(value === null || value === undefined ? "" : value)
@@ -630,6 +706,7 @@ async function postJson(path, body) {{
 }}
 function statusLabel(status) {{
   return ({{queued:"排队", preparing:"准备仓库", running:"进行中", reworking:"打回修复",
+           publishing:"生成发布包",
            published:"已发布", failed:"未通过", error:"失败", interrupted:"已中断"}})[status] || status || "-";
 }}
 function fmtBytes(n) {{
@@ -641,7 +718,7 @@ function fmtBytes(n) {{
 function statusClass(status) {{
   if (status === "published") return "ok";
   if (status === "failed" || status === "error") return "bad";
-  if (status === "reworking") return "warn";
+  if (status === "reworking" || status === "publishing") return "warn";
   return "";
 }}
 function renderList() {{
@@ -692,10 +769,12 @@ function renderRun() {{
   if (!run) {{ box.innerHTML = '<div class="muted">选择左侧一条记录查看详情。</div>'; return; }}
   const rounds = (run.rounds || []).map((r) => {{
     const dev = r.dev || {{}};
+    const directAgents = Number(dev.direct_developer_agents || 0);
     const changed = (dev.changed_files || []).map((f) => `<code>${{esc(f.path)}}</code>`).join(" ") || "-";
     return `<div class="round ${{r.passed ? "passed" : "failed"}}">
       <h3>第 ${{esc(r.round)}} 轮
         <span class="badge ${{r.passed ? "ok" : "bad"}}">${{r.passed ? "通过" : esc(r.decision || "未通过")}}</span>
+        ${{directAgents ? `<span class="badge">开发子 Agent ${{esc(directAgents)}}</span>` : ""}}
       </h3>
       <div class="kv">
         <span class="muted">开发</span><span>${{esc(dev.summary || dev.error || "-")}}</span>
@@ -735,11 +814,21 @@ function renderRun() {{
     </div>
     <div class="kv">
       <span class="muted">来源仓库</span><span class="mono">${{esc(run.source_repo || "")}}</span>
-      <span class="muted">开发方式</span><span>${{esc(run.developer_kind || "")}}${{run.demo ? "（示例补丁）" : "（同一 DSH 会话跨轮续聊）"}}</span>
+      <span class="muted">开发方式</span><span>${{esc(run.developer_kind || "")}}${{run.demo ? "（示例补丁）" : "（Supervisor 会话 + 原生 subagent）"}}</span>
       <span class="muted">DSH 会话</span><span class="mono">${{esc(run.session_id || "-")}}</span>
       <span class="muted">轮次</span><span>${{esc(run.current_round || (run.rounds || []).length || 0)}} / ${{esc(run.max_rounds || "")}}</span>
       <span class="muted">阶段</span><span>${{esc(run.phase || "-")}}</span>
     </div>
+    ${{run.call_graph ? `<section class="section">
+      <h2>DAG 调用图
+        <span class="badge">Supervisor → 开发子 Agent → 汇总 → 评审/测试</span>
+        <span class="badge ok">开发子 Agent ${{esc(run.call_graph.developer_agents || 0)}}</span>
+      </h2>
+      <div style="overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px;background:var(--card)">
+        ${{renderCallGraph(run.call_graph)}}
+      </div>
+      ${{renderAgentDetails(run.call_graph)}}
+    </section>` : ""}}
     ${{run.error ? `<div class="bad">${{esc(run.error)}}</div>` : ""}}
     ${{rounds || '<div class="muted">还没有轮次结果。</div>'}}
     ${{releaseHtml}}

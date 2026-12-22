@@ -64,8 +64,11 @@ out = runner.run(
 
 `DSHChatSession` 保留同一个 DSH SDK 进程和 `sessionId`，可以多次 `prompt()`，
 把上一轮评审/测试发现作为下一轮输入继续修。它不是每轮新建子会话；`prompt()` 返回
-`{ok, text, error?, detail?, session_id, turn, duration_ms}`。Server Develop 页面
-（以及 `run_demo.py --dsh`）用它在同一 harness 会话里完成「开发 → 打回 → 再修」。
+`{ok, text, error?, detail?, session_id, turn, duration_ms, subagents}`；其中
+`subagents.started/finished` 来自 DSH SDK 的原生 `subagent.started/finished` 通知
+（父子 `parentSessionId/childSessionId`、子 Agent 状态与末尾总结），可以据此画
+Supervisor → 子 Agent 的 DAG。Server Develop 页面（以及 `run_demo.py --dsh`）用它在
+同一 Supervisor 会话里完成「开发 → 打回 → 再修」。
 
 ```python
 from multi_agent.integrations.dsh_subagents import DSHChatSession

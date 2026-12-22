@@ -342,15 +342,21 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 输入开发需求后启动一条按轮次循环的流程：
 
 ```
-需求 ─► DSH harness 会话开发（隔离副本）─► code-review ─► test-gate
-          ▲                                              │
-          └──────────── review/test 未通过：回传发现 ─────┘
-                                                         │ 全部通过
-                                                         ▼
-                                  release/（patch + 报告 + manifest）
+需求 ─► DSH 开发经理 Supervisor（隔离副本）
+          │  评估复杂度 → 1..10 个开发子 Agent
+          ├── subagent × N（DSH 原生、文件范围不重叠）─► Supervisor 汇总
+          │
+          └──► code-review ─► test-gate（评审/测试发现回传同一 Supervisor 会话）
+                                  │ 全部通过
+                                  ▼
+             release/（patch + 报告 + manifest + zip + DAG 调用图）
 ```
 
-- **开发**：默认用同一个 DSH SDK 会话（`DSHChatSession`）跨轮续聊，不是每轮新建会话；
+- **多 Agent 开发**：`DSHDeveloper` 绑定同一个 DSH Supervisor 会话跨轮续聊。Supervisor
+  先评估复杂度，按简单/中等/复杂/非常复杂决定 1 / 2–3 / 4–6 / 7–10 个开发子 Agent，
+  通过 DSH 原生 **`subagent` 工具**并行派工；子 Agent 的文件/模块范围必须互不重叠，
+  完成后由 Supervisor 汇总。若 Supervisor 忘了调用 `subagent`，系统会纠一次；仍没有
+  子 Agent 时该轮直接失败（不会伪装成多 Agent 开发）；
   `workspace.server_develop` 可配 `enabled`、`repo_root`、`demo_ticket`、`work_root`、
   `max_rounds`、`stage`、`provider/model`、`permission_mode`、`timeout_s`；
 - **隔离**：源仓库先复制到 `<work_root>/<run_id>/repo` 并建 git 基线，开发/评审/测试都
@@ -373,12 +379,19 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   达到轮次上限仍未通过会标记 `failed` 且不生成发布包；通过后生成
   `release/patch.diff`、`release_report.md`、`manifest.json` 及最后一轮评审/测试证据，
   并打成 `server-develop-<run_id>.zip`：`app/` 是开发后的完整仓库，根目录放补丁、
-  报告、测试证据、manifest 与 `SERVER_DEVELOP_USAGE.md`。页面有“下载压缩包”按钮，
+  报告、测试证据、DAG 调用图、manifest 与 `SERVER_DEVELOP_USAGE.md`。页面有“下载压缩包”按钮，
   对应 `GET /api/server-develop/download/<run_id>`。发布包可直接下载解压使用；
   它不会自动部署线上，也不会凭空生成 exe/APK（需要目标项目自己的构建工具链接入）；
+- **DAG 调用图**：每个子 Agent 来自真实的 DSH `subagent.started/finished` 通知，
+  不是事后手画；图节点包括用户需求、Supervisor 拆单/汇总、开发子 Agent、
+  code-review、test-gate、门禁（通过/打回）、下一轮 Supervisor 和发布包。
+  页面内联 SVG 展示，同时写 `call_graph.json` / `call_graph.md`，并用现有
+  `observability.pipeline_map` 画 `pipeline_map.png`（Pillow 可用时）；
+  每个节点的状态与子 Agent 数量都来自本轮真实结果；
 - **示例**：`examples/server_develop/` 有最小服务端仓库、测试和示例补丁；
   页面「跑示例（离线补丁）」或 `python examples/server_develop/run_demo.py` 可离线走完
-  同一条链路，真实调用评审与测试；`run_demo.py --dsh` 则交给真实 DSH 会话开发。
+  同一条链路，真实调用评审与测试；`run_demo.py --dsh` 则交给真实 DSH Supervisor
+  拆子 Agent 开发（需要本机 dsh + 模型）。
 - **接口**：`POST /api/server-develop/start` 异步启动；`GET /api/server-develop/runs`
   与 `/api/server-develop/run/<id>` 供页面轮询；`GET /server-develop` 返回页面。
   `server_develop: false` 可整体关闭该页与导航入口。

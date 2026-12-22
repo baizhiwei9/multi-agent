@@ -236,6 +236,57 @@ def _assistant_result(events: Iterable[Mapping[str, Any]],
     return last_text, reason
 
 
+def _content_text(content: Any) -> str:
+    """把 assistant content blocks 里的文本拼起来；图片等其它块忽略。"""
+    if isinstance(content, str):
+        return content
+    parts: List[str] = []
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+    return "".join(parts)
+
+
+def _subagent_events(events: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+    """从本轮 SDK 通知里提取 DSH 原生 subagent 的 started/finished 事件。
+
+    SDK 只对进程内的 local subagent 发这两个通知；``parentSessionId`` 可能是
+    supervisor 根会话，也可能是另一个子 Agent（嵌套）。保留完整父子关系，
+    调用方可以据此画 DAG。
+    """
+    started: List[Dict[str, Any]] = []
+    finished: List[Dict[str, Any]] = []
+    for message in events:
+        method = message.get("method")
+        if method not in ("subagent.started", "subagent.finished"):
+            continue
+        params = message.get("params") or {}
+        if not isinstance(params, dict):
+            continue
+        if method == "subagent.started":
+            started.append({
+                "parentSessionId": str(params.get("parentSessionId") or ""),
+                "childSessionId": str(params.get("childSessionId") or ""),
+            })
+        else:
+            summary = _content_text(params.get("lastAssistantMessage") or [])
+            finished.append({
+                "provider": str(params.get("provider") or ""),
+                "agentId": str(params.get("agentId") or ""),
+                "parentSessionId": str(params.get("parentSessionId") or ""),
+                "childSessionId": str(params.get("childSessionId") or ""),
+                "status": str(params.get("status") or ""),
+                "stopReason": params.get("stopReason"),
+                "summary": _tail(summary, 1000),
+            })
+    return {"started": started, "finished": finished}
+
+
 class DSHChatSession:
     """一个可多轮续聊的 DSH SDK 会话（同一进程/同一 sessionId）。
 
@@ -342,16 +393,19 @@ class DSHChatSession:
         """
         if not isinstance(text, str) or not text.strip():
             return {"ok": False, "error": "empty_prompt", "text": "",
-                    "session_id": self.session_id, "turn": self._turns}
+                    "session_id": self.session_id, "turn": self._turns,
+                    "subagents": {"started": [], "finished": []}}
         if self._closed:
             return {"ok": False, "error": "closed", "text": "",
-                    "session_id": self.session_id, "turn": self._turns}
+                    "session_id": self.session_id, "turn": self._turns,
+                    "subagents": {"started": [], "finished": []}}
         if self._process is None:
             try:
                 self.start()
             except Exception as exc:  # noqa: BLE001 - 启动失败要能显示给页面
                 return {"ok": False, "error": "dsh_not_started", "detail": str(exc),
-                        "text": "", "session_id": self.session_id, "turn": self._turns}
+                        "text": "", "session_id": self.session_id, "turn": self._turns,
+                        "subagents": {"started": [], "finished": []}}
         timeout = self.timeout_s if timeout_s is None else max(0.1, float(timeout_s))
         self._turns += 1
         started = time.time()
@@ -366,31 +420,37 @@ class DSHChatSession:
             return {"ok": False, "error": "timeout", "text": "",
                     "detail": f"超过 {timeout}s", "session_id": self.session_id,
                     "turn": self._turns,
+                    "subagents": {"started": [], "finished": []},
                     "duration_ms": int((time.time() - started) * 1000)}
         except _RpcError as exc:
             return {"ok": False, "error": "dsh_error", "text": "",
                     "detail": str(exc), "session_id": self.session_id,
                     "turn": self._turns,
+                    "subagents": {"started": [], "finished": []},
                     "duration_ms": int((time.time() - started) * 1000)}
         except (OSError, ValueError) as exc:
             return {"ok": False, "error": "dsh_error", "text": "",
                     "detail": f"{type(exc).__name__}: {exc}",
                     "session_id": self.session_id, "turn": self._turns,
+                    "subagents": {"started": [], "finished": []},
                     "duration_ms": int((time.time() - started) * 1000)}
         events = self._process.notifications[before:]
         text_out, reason = _assistant_result(events, self.session_id)
+        subagents = _subagent_events(events)
         duration = int((time.time() - started) * 1000)
         if reason is not None and reason.get("kind") != "completed":
             return {"ok": False, "error": "turn_failed", "text": text_out,
                     "detail": reason, "session_id": self.session_id,
-                    "turn": self._turns, "duration_ms": duration}
+                    "turn": self._turns, "duration_ms": duration,
+                    "subagents": subagents}
         if not text_out.strip():
             return {"ok": False, "error": "empty_output", "text": "",
                     "detail": "本轮结束但没有 assistant 文本",
                     "session_id": self.session_id, "turn": self._turns,
-                    "duration_ms": duration}
+                    "duration_ms": duration, "subagents": subagents}
         return {"ok": True, "text": text_out, "session_id": self.session_id,
-                "turn": self._turns, "duration_ms": duration}
+                "turn": self._turns, "duration_ms": duration,
+                "subagents": subagents}
 
     def close(self, timeout: float = 5.0) -> int:
         if self._closed:

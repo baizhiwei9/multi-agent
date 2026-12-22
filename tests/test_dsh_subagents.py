@@ -101,6 +101,17 @@ for line in sys.stdin:
                 "saw_role_prompt": "DeepSeek Harness 子代理" in prompt,
             }, ensure_ascii=False)
         reason = {"kind": "error"} if mode == "turn_failed" else {"kind": "completed"}
+        if mode == "subagents":
+            for idx in (1, 2):
+                child = f"child-{idx}"
+                send({"jsonrpc": "2.0", "method": "subagent.started", "params": {
+                    "parentSessionId": session_id, "childSessionId": child}})
+                send({"jsonrpc": "2.0", "method": "subagent.finished", "params": {
+                    "provider": "spawn", "agentId": child,
+                    "parentSessionId": session_id, "childSessionId": child,
+                    "status": "ok", "stopReason": {"kind": "completed"},
+                    "lastAssistantMessage": [
+                        {"type": "text", "text": f"child {idx} done"}]}})
         send({"jsonrpc": "2.0", "method": "session.event", "params": {
             "sessionId": session_id, "event": {
                 "type": "assistant/message", "seq": 1, "time": 0, "data": {
@@ -168,6 +179,26 @@ def test_runner_roundtrip_uses_sdk_protocol(tmp_path):
     text = prompt["contentBlocks"][0]["text"]
     assert "## 当前任务" in text
     assert recs[0]["cwd"] == str(tmp_path)
+
+
+def test_chat_session_returns_native_subagent_events(tmp_path):
+    script = _fake_dsh(tmp_path)
+    session = ds.DSHChatSession(
+        command=[sys.executable, str(script)], profile=None,
+        cwd=str(tmp_path), timeout_s=5,
+        env={"FAKE_DSH_MODE": "subagents"})
+    session.start()
+    try:
+        out = session.prompt("请作为开发经理使用 subagent 工具开发")
+    finally:
+        session.close()
+    assert out["ok"] is True
+    subs = out["subagents"]
+    assert {x["childSessionId"] for x in subs["started"]} == {"child-1", "child-2"}
+    assert {x["parentSessionId"] for x in subs["started"]} == {session.session_id}
+    assert {x["childSessionId"] for x in subs["finished"]} == {"child-1", "child-2"}
+    assert {x["summary"] for x in subs["finished"]} == {"child 1 done", "child 2 done"}
+    assert all(x["status"] == "ok" for x in subs["finished"])
 
 
 def test_runner_fenced_and_invalid_json(tmp_path):

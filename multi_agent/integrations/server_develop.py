@@ -1,12 +1,15 @@
-"""Server Develop：输入需求 → DSH harness 开发 → 代码评审 + 发布前测试 →
-有问题打回同一个 harness 会话继续修 → 通过后生成发布包。
+"""Server Develop：输入需求 → DSH 开发经理（Supervisor）拆给多个原生子 Agent 开发
+→ 汇总 → 代码评审 + 发布前测试 → 有问题打回同一个 Supervisor 会话继续修 →
+通过后生成带 DAG 调用图的发布包。
 
 和 game_server 发布链的分工
 --------------------------
 ``game_server_release`` 是工单驱动的固定 DAG（开发报告 → 拆包 → 开发 → 审计 →
 风控 → 报告）；这里是一条**按轮次循环**的开发流程：
 
-    需求 ──▶ dev（DSH 会话）──▶ reviewer/review ──▶ tester/plan|run|report
+    需求 ──▶ Supervisor（DSH 会话）──▶ subagent × 1..10（复杂度决定）──▶ 汇总
+                  │
+                  └──────────────▶ reviewer/review ──▶ tester/plan|run|report
                   ▲                                      │
                   └────── review/test 有问题再打回 ───────┘
                                                          │ 全部通过
@@ -40,6 +43,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 from . import code_review as REVIEW
 from . import game_server_dev as DEV
 from . import release_test as TEST
+from . import server_develop_graph as GRAPH
 
 #: 迭代轮次上限的硬边界（页面/接口也按这个范围校验）
 MIN_ROUNDS = 1
@@ -50,17 +54,41 @@ SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", "out",
              ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"}
 SKIP_FILE_PATTERNS = (".env", ".env.", "id_rsa", "id_ed25519", ".pem", ".key")
 
-DEVELOPER_SYSTEM = """# Server Develop
+SUPERVISOR_SYSTEM = """# Server Develop · 开发经理（Supervisor）
 
-你是一个服务端开发工程师。你收到的仓库已经在隔离副本里，当前工作目录就是仓库根。
-请直接按需求修改代码，不要先问澄清问题；如果需求无法实现，明确说明原因并保持
-仓库不变。约束：
+你是开发经理（Supervisor）。当前工作目录是仓库根，仓库已经复制到隔离副本。
+你的职责不是自己一个人把全部代码写完，而是拆单、并行派给开发子 Agent，最后汇总：
 
-- 只修改当前工作目录里的文件，不要改仓库外的路径；
-- 不要执行 git commit / git tag / git push；把改动留在工作区交给系统评审；
+1. 先读需求和仓库，评估复杂度，再决定开发子 Agent 的数量：
+   - 单文件 / 小改动：1 个；
+   - 2–3 个模块：2–3 个；
+   - 多模块 / 多文件且可并行：4–6 个；
+   - 跨子系统 / 非常复杂：7–10 个（最多 10 个）。
+   数量按复杂度决定，不要为了凑数硬拆；但涉及多个模块/文件时不能只由你一个人写。
+2. 使用 DSH 原生 `subagent` 工具（不是 `subagent_fork`，除非确实要继承上下文）
+   并行创建这些开发子 Agent。每个子 Agent 的提示词必须写清：
+   - 负责的文件/模块范围；
+   - 要实现或修复的内容、验收点；
+   - 禁止修改的范围。
+   不同子 Agent 的文件范围必须互不重叠。
+3. 子 Agent 只改各自范围，不要 git commit / tag / push。你负责拆单、检查结果、
+   处理冲突和遗漏，必要时补充派活或重试。
+4. 等所有子 Agent 完成后，你必须汇总：
+   - 复杂度判断；
+   - 实际开了几个子 Agent；每个负责什么、改了什么；
+   - 是否全部完成、哪些失败或未覆盖；
+   - 合并后的剩余风险。
+5. 最终代码评审和发布前测试由系统统一执行；你不需要自己运行 pytest，
+   但可以读文件、检查代码。
+6. 不要只输出计划：现在直接调用 `subagent` 工具并等待结果，最后给汇总。
+
+约束：
+
+- 只修改当前工作目录内的文件，不要改仓库外路径；
+- 不要 git commit / git tag / git push；
 - 保留已有测试，不要为了通过而删除、跳过或弱化测试；
-- 需求没有要求时不要引入新依赖、不要打印密钥或令牌；
-- 完成后用 2–5 行中文总结你改了什么、还留下什么风险。
+- 不要伪造子 Agent 的完成结果；失败/未完成的要如实说明；
+- 需求没有要求时不要引入新依赖、不要打印密钥或令牌。
 """
 
 
@@ -71,6 +99,14 @@ def _now_iso() -> str:
 def _short(value: Any, limit: int = 4000) -> str:
     text = value if isinstance(value, str) else str(value or "")
     return text if len(text) <= limit else text[:limit] + f"\n…（截断，共 {len(text)} 字符）"
+
+
+def _first_summary_line(value: Any, limit: int = 80) -> str:
+    for line in str(value or "").splitlines():
+        text = line.strip().lstrip("#").strip()
+        if text:
+            return text[:limit]
+    return "-"
 
 
 def _sha256_file(path: Path) -> str:
@@ -245,7 +281,7 @@ def _feedback(round_no: int, review: Dict[str, Any], test: Dict[str, Any]) -> st
 
 
 class DSHDeveloper:
-    """用同一个 DSH 会话多轮开发的默认实现。"""
+    """用同一个 DSH Supervisor 会话多轮派工/开发的默认实现。"""
 
     kind = "dsh"
 
@@ -273,21 +309,71 @@ class DSHDeveloper:
             max_rounds: int) -> Dict[str, Any]:
         del max_rounds
         if round_no == 1:
-            prompt = (f"{DEVELOPER_SYSTEM}\n\n## 用户需求\n{requirement}\n\n"
-                      "现在开始开发。")
+            prompt = (f"{SUPERVISOR_SYSTEM}\n\n## 用户需求\n{requirement}\n\n"
+                      "当前是第 1 轮开发。请先评估复杂度，决定子 Agent 数量，"
+                      "调用 `subagent` 工具并行开发，最后汇总。")
         else:
-            prompt = (f"## 用户需求（保持不变）\n{requirement}\n\n"
+            prompt = (f"{SUPERVISOR_SYSTEM}\n\n"
+                      f"## 用户需求（保持不变）\n{requirement}\n\n"
                       f"## 系统回传的评审/测试结果\n{feedback}\n\n"
-                      "请继续在同一个仓库修复上述问题。")
+                      "请继续作为同一个开发经理：重新判断需要补充/调整的子 Agent，"
+                      "调用 `subagent` 工具修复问题，并汇总。")
         out = self.session.prompt(prompt, timeout_s=self.timeout_s)
+        subagents = out.get("subagents") if isinstance(out.get("subagents"), dict) else {
+            "started": [], "finished": []}
         if not out.get("ok"):
             return {"ok": False, "error": str(out.get("error") or "dsh_failed"),
                     "detail": out.get("detail"),
                     "session_id": out.get("session_id") or self.session.session_id,
-                    "summary": _short(out.get("text") or "", 1000)}
+                    "root_session_id": self.session.session_id,
+                    "summary": _short(out.get("text") or "", 1000),
+                    "subagents": subagents}
+
+        def direct_started(events: Dict[str, Any]) -> List[Dict[str, Any]]:
+            return [item for item in (events.get("started") or [])
+                    if isinstance(item, dict)
+                    and item.get("parentSessionId") == self.session.session_id]
+
+        direct = direct_started(subagents)
+        if not direct:
+            # 模型有时会自己直接写完。这里必须纠正一次：开发经理要调用 DSH 原生
+            # subagent 工具把工作拆给子 Agent，而不是退化成单机开发。
+            correction = (
+                "【开发经理流程检查】你刚才没有调用 `subagent` 工具。"
+                "这不符合流程：必须把开发任务分给至少 1 个开发子 Agent"
+                "（复杂任务按复杂度决定 1–10 个），再自己检查和汇总。"
+                "请现在继续操作同一个仓库：先评估，调用 `subagent` 工具并行开发，"
+                "等待子 Agent 完成后汇总；不要自己一个人直接把全部代码写完。"
+            )
+            out2 = self.session.prompt(correction, timeout_s=self.timeout_s)
+            sub2 = out2.get("subagents") if isinstance(out2.get("subagents"), dict) else {
+                "started": [], "finished": []}
+            subagents = {
+                "started": list(subagents.get("started") or []) + list(sub2.get("started") or []),
+                "finished": list(subagents.get("finished") or []) + list(sub2.get("finished") or []),
+            }
+            if not out2.get("ok"):
+                return {"ok": False, "error": str(out2.get("error") or "dsh_failed"),
+                        "detail": out2.get("detail"),
+                        "session_id": out2.get("session_id") or self.session.session_id,
+                        "root_session_id": self.session.session_id,
+                        "summary": _short(out2.get("text") or out.get("text") or "", 1000),
+                        "subagents": subagents, "correction_failed": True}
+            out = out2
+            direct = direct_started(subagents)
+        if not direct:
+            return {"ok": False, "error": "supervisor_no_subagents",
+                    "detail": "开发经理没有调用 subagent 工具，未形成多 Agent 开发",
+                    "session_id": out.get("session_id") or self.session.session_id,
+                    "root_session_id": self.session.session_id,
+                    "summary": _short(out.get("text") or "", 4000),
+                    "subagents": subagents}
         return {"ok": True, "summary": _short(out.get("text") or "", 4000),
                 "session_id": out.get("session_id") or self.session.session_id,
-                "duration_ms": out.get("duration_ms")}
+                "root_session_id": self.session.session_id,
+                "duration_ms": out.get("duration_ms"),
+                "subagents": subagents,
+                "direct_developer_agents": len(direct)}
 
     def close(self) -> None:
         try:
@@ -372,6 +458,7 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
             copied.append(str(dst))
     review = last_round.get("review") or {}
     test = last_round.get("test") or {}
+    graph = run.get("call_graph") or {}
     lines = [
         "# Server Develop 发布报告", "",
         f"- 需求：{run.get('requirement')}",
@@ -379,6 +466,9 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
         f"- 开发方式：`{run.get('developer_kind')}`"
         + (f"（session `{run.get('session_id')}`）" if run.get("session_id") else ""),
         f"- 轮次：{len(run.get('rounds') or [])} / {run.get('max_rounds')}",
+        f"- 开发子 Agent：{graph.get('developer_agents', 0)} 个"
+        f"（每轮：{json.dumps(graph.get('agents_by_round') or {}, ensure_ascii=False)}）",
+        "- DAG 调用图：`call_graph.json` / `call_graph.md` / `pipeline_map.png`",
         f"- 代码评审：`{review.get('verdict')}`，发现 "
         f"{review.get('total_findings', len(review.get('findings') or []))} 条",
         f"- 发布前测试：`{test.get('verdict')}`，"
@@ -392,9 +482,13 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
     for r in run.get("rounds") or []:
         rv = r.get("review") or {}
         ts = r.get("test") or {}
-        lines.append(f"| {r.get('round')} | {(r.get('dev') or {}).get('summary', '').splitlines()[0][:60] if (r.get('dev') or {}).get('summary') else '-'} "
+        lines.append(f"| {r.get('round')} | "
+                     f"{_first_summary_line((r.get('dev') or {}).get('summary'))} "
                      f"| {rv.get('verdict', '-')} | {ts.get('verdict', '-')} "
                      f"| {'通过' if r.get('passed') else '打回'} |")
+    final_dev = (run.get("rounds") or [{}])[-1].get("dev") or {}
+    lines += ["", "## Supervisor 汇总", "",
+              str(final_dev.get("summary") or final_dev.get("error") or "-")]
     findings = review.get("findings") or []
     if findings:
         lines += ["", "## 最后一轮评审发现", ""]
@@ -409,7 +503,16 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
             lines.append(f"- `{f.get('test')}`：{_short(f.get('reason') or '', 200)}")
     report_path = release / "release_report.md"
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    files = [patch_path, report_path] + [Path(p) for p in copied]
+    graph_copied: List[str] = []
+    for name in ("call_graph.json", "call_graph.md",
+                 "pipeline_map.png", "pipeline_map.json"):
+        src = out_dir / name
+        if src.is_file():
+            dst = release / name
+            shutil.copy2(src, dst)
+            graph_copied.append(str(dst))
+    files = [patch_path, report_path] + [Path(p) for p in copied] + [
+        Path(p) for p in graph_copied]
     manifest = {
         "kind": "server-develop-release",
         "created_at": _now_iso(),
@@ -420,6 +523,8 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
         "test_verdict": test.get("verdict"),
         "developer_kind": run.get("developer_kind"),
         "session_id": run.get("session_id"),
+        "developer_agents": graph.get("developer_agents", 0),
+        "agents_by_round": graph.get("agents_by_round") or {},
         "files": [{"path": p.name, "bytes": p.stat().st_size,
                    "sha256": _sha256_file(p)} for p in files if p.is_file()],
     }
@@ -453,6 +558,12 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
         "archive": str(archive_path), "archive_name": archive_name,
         "archive_bytes": archive_path.stat().st_size,
         "archive_sha256": _sha256_file(archive_path),
+        "call_graph": str(release / "call_graph.json")
+        if (release / "call_graph.json").is_file() else "",
+        "call_graph_md": str(release / "call_graph.md")
+        if (release / "call_graph.md").is_file() else "",
+        "pipeline_map": str(release / "pipeline_map.png")
+        if (release / "pipeline_map.png").is_file() else "",
         "report_markdown": _short("\n".join(lines), 12000),
         "files": [str(p) for p in files],
     }
@@ -465,6 +576,7 @@ def _bundle_usage(run: Dict[str, Any], review: Dict[str, Any],
         "# Server Develop 交付包", "",
         f"- 需求：{run.get('requirement')}",
         f"- 结论：评审 `{review.get('verdict')}`，发布前测试 `{test.get('verdict')}`",
+        f"- 开发子 Agent：{(run.get('call_graph') or {}).get('developer_agents', 0)} 个",
         f"- 开发方式：`{run.get('developer_kind')}`"
         + (f"（session `{run.get('session_id')}`）" if run.get("session_id") else ""),
         f"- 轮次：{len(run.get('rounds') or [])} / {run.get('max_rounds')}",
@@ -475,6 +587,9 @@ def _bundle_usage(run: Dict[str, Any], review: Dict[str, Any],
         "- `release_report.md`：发布报告；",
         "- `code_review.json`：最后一轮代码评审证据；",
         "- `release_test_report.md` / `.html` / `_summary.json`：发布前测试报告；",
+        "- `call_graph.json` / `call_graph.md`：Supervisor → 开发子 Agent → 汇总 → "
+        "评审/测试/发布的 DAG 调用图；",
+        "- `pipeline_map.png` / `pipeline_map.json`：调用框架图（Pillow 可用时生成）；",
         "- `manifest.json`：补丁/报告/证据文件的 sha256 清单；",
         "- 本文件：使用说明。", "",
         "## 怎么用", "",
@@ -530,6 +645,11 @@ def run_server_develop(
     }
 
     def emit() -> None:
+        try:
+            run["call_graph"] = GRAPH.build_call_graph(run)
+            run["developer_agents"] = run["call_graph"].get("developer_agents", 0)
+        except Exception:  # noqa: BLE001 - 图构建失败不能打断开发
+            pass
         if on_update is not None:
             try:
                 on_update(json.loads(json.dumps(run, ensure_ascii=False)))
@@ -548,6 +668,7 @@ def run_server_develop(
     run.update({"status": "running", "phase": "starting"})
     emit()
     developer: Any = None
+    graph_written = False
     try:
         if demo_edits is not None:
             developer = TicketDeveloper(demo_edits, repo_root=str(work_repo),
@@ -589,6 +710,12 @@ def run_server_develop(
                 "detail": dev_res.get("detail"),
                 "session_id": str(dev_res.get("session_id")
                                   or run.get("session_id") or ""),
+                "root_session_id": str(dev_res.get("root_session_id")
+                                       or run.get("session_id") or ""),
+                "subagents": dev_res.get("subagents") or {
+                    "started": [], "finished": []},
+                "direct_developer_agents": int(
+                    dev_res.get("direct_developer_agents") or 0),
                 "changed_files": changes,
                 "method": run.get("developer_kind"),
             }
@@ -634,23 +761,46 @@ def run_server_develop(
             run["phase"] = "rework"
             emit()
         if passed:
+            run.update({"ok": True, "status": "publishing", "phase": "publish"})
+            graph_info = GRAPH.write_call_graph(run, str(out))
+            run["graph_artifacts"] = {k: v for k, v in graph_info.items()
+                                      if k != "graph"}
+            run["call_graph"] = graph_info["graph"]
+            graph_written = True
+            emit()
+            # 图文件已经就绪，_publish 会把它们一起放进发布包。
+            graph_written = False
             release = _publish(work_repo, out, run)
             run.update({"ok": True, "status": "published", "phase": "done",
                         "release": release})
+            graph_written = True
         else:
             if not run.get("error"):
                 run["error"] = ("评审/测试在 %d 轮内仍未通过" % max_rounds)
             run.update({"status": "failed", "phase": "done",
                         "ok": False})
+            graph_info = GRAPH.write_call_graph(run, str(out))
+            run["graph_artifacts"] = {k: v for k, v in graph_info.items()
+                                      if k != "graph"}
+            run["call_graph"] = graph_info["graph"]
+            graph_written = True
     except Exception as exc:  # noqa: BLE001 - 流程异常要落成页面可见的错误
         run.update({"status": "error", "phase": "error",
-                    "error": f"{type(exc).__name__}: {exc}"})
+                    "ok": False, "error": f"{type(exc).__name__}: {exc}"})
     finally:
         if developer is not None and hasattr(developer, "close"):
             try:
                 developer.close()
             except Exception:  # noqa: BLE001
                 pass
+    if not graph_written:
+        try:
+            graph_info = GRAPH.write_call_graph(run, str(out))
+            run["graph_artifacts"] = {k: v for k, v in graph_info.items()
+                                      if k != "graph"}
+            run["call_graph"] = graph_info["graph"]
+        except Exception:  # noqa: BLE001 - 图失败不能覆盖原始错误
+            pass
     run["finished_at"] = _now_iso()
     run["elapsed_s"] = round(time.time() - started, 2)
     if not run.get("ok") and not run.get("error"):
