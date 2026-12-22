@@ -183,6 +183,7 @@ def test_task_graph_uses_parent_edges_and_round(tmp_path):
     assert {n["id"] for n in graph["nodes"]} == {"t1", "t2"}
     assert graph["edges"] == [{"from": "t1", "to": "t2"}]
     assert any(n["root"] for n in graph["nodes"])
+    assert st.snapshot()["latest_round_task"] == "t1"
 
 
 def test_task_graph_returns_local_graph_for_unsubmitted_task(tmp_path):

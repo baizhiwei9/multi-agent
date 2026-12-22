@@ -88,6 +88,7 @@ PANEL_HTML = r"""<!doctype html>
   <span class="badge" id="hub">Hub 未配置</span>
   <span class="badge" id="src"></span>
   <span style="flex:1"></span>
+  <button class="primary" onclick="openLatestDag()">看最近一轮 DAG</button>
   <button onclick="load()">刷新</button>
   <button onclick="reloadProfile()">重载 profile</button>
 </div>
@@ -596,6 +597,11 @@ function createRole() {
                       title: $("rTitle").value});
 }
 const reloadProfile = () => post("/api/reload", {});
+function openLatestDag() {
+  const id = (DATA && DATA.latest_round_task) || "";
+  if (!id) return toast("还没有带轮次的 Hub 任务；先派一轮活", true);
+  openTask(id);
+}
 load();
 setInterval(() => { if (document.visibilityState === "visible") load(); }, 15000);
 </script>
