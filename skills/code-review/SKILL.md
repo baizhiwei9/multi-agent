@@ -12,6 +12,32 @@ tags: review, release, gate, code, changeset
 - Hub 上执行：`reviewer/plan` → `foreach review_group` → `reviewer/merge`。
 - 命令行 / CI：`python -m multi_agent.integrations.code_review`。
 
+## 先问用户：要不要开大模型增强
+
+收到「审一下代码」时先用一个选择问用户，不默认开：
+
+- **只用确定性规则**（0 token，默认）：结构红线、注释审计、语法/密钥，给行号、可复算。
+- **开大模型增强**（吃 token）：语义评审；每条结论必须带 `proof.command` + `proof.output`，
+  没证据的直接丢弃。要计入 verdict 还得加 `--rerun-proof`。
+
+```bash
+# 默认：确定性层
+python -m multi_agent.integrations.code_review --repo . --from origin/main --to HEAD
+
+# 开增强（语义结论标 soft，不改 verdict）
+python -m multi_agent.integrations.code_review --repo . --from origin/main --to HEAD --llm
+
+# 开增强且重跑证据（对得上才计入 verdict）
+python -m multi_agent.integrations.code_review --repo . --from origin/main --to HEAD --llm --rerun-proof
+
+# 显式关（CI 用）
+python -m multi_agent.integrations.code_review --repo . --from origin/main --to HEAD --no-llm
+```
+
+终端里不加模式参数会打印 `[1] 确定性 / [2] 大模型增强` 让用户选，回车默认 1；
+非交互环境默认关，可用 `MULTI_AGENT_REVIEW_LLM=on|off|ask` 固定。
+模型没配好时直接报错退出（码 2），不会悄悄退回确定性检查。
+
 ## 必须做的步骤
 
 1. 明确窗口：`workspace`（未提交改动）、`range`（base..head）、`commit`（单个提交）或
@@ -39,6 +65,26 @@ tags: review, release, gate, code, changeset
    - 检查 `complete`、`failed_groups`、`missing_groups`；出现 `review_incomplete`
      不得当作通过；
    - 每条 finding 按 `where` / `existing_code` 落到新增行再修。
+
+## 语义评审的证据门槛（llm_review）
+
+默认 0 token 只有确定性检查。要接语义评审，finding 必须带 `proof.command` + `proof.output`，
+否则在 `review_group` / `merge` 阶段直接丢弃；默认不重跑，结论标 `soft` 不进 verdict；
+发布闸门用 `--rerun-proof` 重跑后才算 `verified`。完整协议见
+[`references/llm-review-protocol.md`](references/llm-review-protocol.md)（口径引自 pstack
+的 `/interrogate`，MIT，见 `docs/THIRD_PARTY_NOTICES.md`）。
+
+`stats.proof` 给出 `{rerun, verified, unverified, dropped}`；`notes` 里有一行证据门槛汇总。
+
+## 结构红线与注释审计（确定性）
+
+- `file_crosses_1000`：本次改动把文件推过 1000 行（拆之前不再长）。
+- `branch_pileup`：同一处新增 ≥3 个分支且没有新增函数（特例塞进老路径）。
+- `thin_wrapper`：只做转发的薄包装。
+- `suppression_no_reason`：`# noqa` / `# type: ignore` / `eslint-disable` 没写错误码也没写理由。
+- `long_justification`：超长辩解注释（能写成结构约束就别写散文）。
+
+口径分别引自 pstack 的 `thermo-nuclear-code-quality-review` 与 `comment-sicko`（MIT）。
 
 ## 绑定 Claude Code subagent（可选）
 

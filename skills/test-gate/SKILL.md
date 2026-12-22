@@ -42,6 +42,9 @@ python -m multi_agent.integrations.release_test \
 
 - 退出码：`0` 通过 / `1` 未通过 / `2` 参数、规则或依赖错——CI 只认这个数。
 - 报告：`release_test_report.md`（人读）、`.html`（自包含）、`_summary.json`（给 gate 用）。
+- 三态证据裁决：`pass → VERIFIED`、`fail → NOT VERIFIED`、`empty` / 分片不完整 → `INCONCLUSIVE`；
+  写在 `evidence_state` 和报告首部。**退出码不变**（0/1/2），只多一层“证据到不到底”的语义。
+  口径引自 pstack 的 `/verify-this`（MIT，见 `docs/THIRD_PARTY_NOTICES.md`）。
 - 空仓在 release 阶段不算通过（verdict=empty）；gate 收到 fail 直接 block，empty/缺失只 warn。
 
 ## 项目自己的规则
