@@ -644,14 +644,20 @@ function renderOrchestrations(d) {
   }
   box.innerHTML = runs.slice(0, 8).map(r => {
     const nodes = r.nodes || {};
+    const byTask = (r.cost && r.cost.by_task) || {};
     const nodeRows = (r.plan && r.plan.nodes || []).map(n => {
       const s = nodes[n.id] || {};
+      const nc = byTask[s.task_id] || null;
+      const ncText = nc ? ` · ${fmtMoney(nc.total, (r.cost && r.cost.currency) || "CNY")}` : "";
       return `<tr><td class="mono">${esc(n.id)}</td>
         <td><code>${esc(n.capability || "")}/${esc(n.action || "")}</code></td>
-        <td>${esc(s.state || "pending")}${s.error ? ` · <span class="bad">${esc(s.error).slice(0, 60)}</span>` : ""}</td></tr>`;
+        <td>${esc(s.state || "pending")}${ncText}${s.error ? ` · <span class="bad">${esc(s.error).slice(0, 60)}</span>` : ""}</td></tr>`;
     }).join("");
     const merged = r.merge || {};
     const src = r.mode === "template" ? "模板直派" : (r.plan_source || "");
+    const logArt = (r.artifacts || []).find(a => a.name === "execution-log.md");
+    const logLink = logArt && logArt.href
+      ? `<a class="navlink" href="${esc(panelHref(logArt.href))}" target="_blank">执行日志</a>` : "";
     const artifactLinks = (r.artifacts || []).map(a => {
       const href = panelHref(a.href || "");
       if (!href) return "";
@@ -661,6 +667,8 @@ function renderOrchestrations(d) {
       <h3>${esc(r.goal || r.id)} <code class="muted">${esc(r.id)}</code>
         <span class="chip">${esc(r.state || "")}</span>
         <span class="chip">${esc(src)}</span>
+        ${r.cost ? `<span class="chip">本轮 ${esc(fmtMoney(r.cost.total, r.cost.currency || "CNY"))}</span>` : ""}
+        ${logLink}
         ${r.plan_degraded ? `<span class="warn">降级：${esc(r.plan_reason || "")}</span>` : ""}
       </h3>
       <div class="muted mono">round ${esc(r.round || "")} · ${esc(r.created ? new Date(r.created * 1000).toLocaleString() : "")}
@@ -668,6 +676,7 @@ function renderOrchestrations(d) {
       ${r.persistence_error ? `<div class="bad">状态落盘失败：${esc(r.persistence_error)}</div>` : ""}
       ${nodeRows ? `<table style="margin-top:6px"><thead><tr><th>节点</th><th>能力/动作</th><th>状态</th></tr></thead><tbody>${nodeRows}</tbody></table>` : ""}
       ${r.output ? `<details style="margin-top:6px" open><summary>归并结果（${esc(merged.source || "")}）</summary><pre style="white-space:pre-wrap">${esc(r.output)}</pre></details>` : ""}
+      ${r.execution_log ? `<details style="margin-top:6px"><summary>执行日志</summary><pre style="white-space:pre-wrap">${esc(r.execution_log)}</pre></details>` : ""}
       ${artifactLinks ? `<div class="sub" style="margin-top:6px">输出文件：${artifactLinks}</div>` : ""}
     </div>`;
   }).join("");
@@ -782,6 +791,7 @@ function renderDag(g) {
         ${n.root ? '<span class="chip">根</span>' : ""}</div>
       <div class="muted mono">${esc(n.id)} · ${esc(n.agent_id || "未分配")}</div>
       <div>${esc(n.state)} · ${esc(n.updated_iso || n.created_iso || "")}</div>
+      ${n.cost ? `<div class="muted">费用 ${esc(fmtMoney(n.cost.total, g.currency || "CNY"))}</div>` : ""}
       ${n.error ? `<div class="bad" title="${esc(n.error)}">${esc(n.error).slice(0, 80)}</div>`
         : (n.summary ? `<div class="muted">${esc(n.summary).slice(0, 80)}</div>` : "")}
     </div>`;

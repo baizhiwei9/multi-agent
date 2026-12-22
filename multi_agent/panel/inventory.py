@@ -31,6 +31,7 @@ from .profile import Profile, ProfileError, load_profile
 from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
                           split_goal)
 from .teams import discover_teams, sibling_profile_paths
+from ..observability.usage_context import scope as usage_scope
 
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
 ORCH_TASK_TIMEOUT_S = 300.0
@@ -235,6 +236,9 @@ def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
     if tail == "chain_orchestrator" and action == "plan":
         if chain and not params.get("chain"):
             params["chain"] = chain
+        # 原生 ChainScope.run 会在开跑前调用 _enrich（DataHub / AK Data）；
+        # 面板直接派角色时补这个开关，避免绕过默认补数。
+        params.setdefault("auto_enrich", True)
         return
 
     layers = {
@@ -249,6 +253,11 @@ def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
         params["layer"] = layers[tail]
         if scope is not None:
             params.setdefault("plan", scope)
+            evidence = scope.get("evidence") if isinstance(scope, dict) else None
+            if isinstance(evidence, dict):
+                facts = evidence.get(f"{layers[tail]}_facts")
+                if isinstance(facts, dict) and facts:
+                    params["facts"] = facts
         return
 
     if tail == "calendar" and action == "scan":
@@ -268,6 +277,9 @@ def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
             params.setdefault("chain", chain)
         if scope is not None:
             params.setdefault("plan", scope)
+        evidence = scope.get("evidence") if isinstance(scope, dict) else None
+        if isinstance(evidence, dict) and evidence.get("companies"):
+            params.setdefault("companies", evidence["companies"])
         for dep_id in node.get("depends_on") or []:
             dep = nodes.get(str(dep_id)) or {}
             dep_tail = _cap_tail(dep.get("capability"))
@@ -295,7 +307,7 @@ def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
 class HubProbe:
     """只读探针：拿在线 Agent 与在跑任务。连不上就把 `online=False` 交给上层显示。"""
 
-    def __init__(self, url: str = "", token: str = "", timeout: float = 2.5,
+    def __init__(self, url: str = "", token: str = "", timeout: float = 10.0,
                  offline: bool = False):
         self.url = (url or "").rstrip("/")
         self.token = token or ""
@@ -604,7 +616,7 @@ class PanelState:
                 "live_agents": live_agents,
                 "catalog": catalog,
                 "dispatchable_actions": dispatchable_catalog(catalog),
-                "orchestrations": self._orchestration_views(),
+                "orchestrations": self._orchestration_views(cost),
                 "registered_teams": list(self._registered_teams),
                 "state": {"ok": not bool(self._state_error),
                           "error": self._state_error,
@@ -633,6 +645,9 @@ class PanelState:
             rows.append({"name": "report.md", "label": "下载报告",
                          "kind": "markdown", "size": len(output.encode()),
                          "href": f"/api/orchestration/{quote(rid)}/report?app={app}"})
+        rows.append({"name": "execution-log.md", "label": "下载执行日志",
+                     "kind": "markdown", "size": 0,
+                     "href": f"/api/orchestration/{quote(rid)}/log?app={app}"})
         for index, (nid, key, path) in enumerate(
                 self._orchestration_artifact_files(run)):
             try:
@@ -646,11 +661,78 @@ class PanelState:
                                   f"?app={app}&index={index}")})
         return rows
 
-    def _orchestration_views(self) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _cost_text(cost: Optional[Dict[str, Any]]) -> str:
+        if not cost:
+            return "暂无"
+        currency = str(cost.get("currency") or "CNY")
+        symbol = "¥" if currency == "CNY" else currency + " "
+        total = float(cost.get("total") or 0.0)
+        calls = int(cost.get("calls") or 0)
+        text = f"{symbol}{total:.4f}（{calls} 次调用）"
+        if cost.get("missing"):
+            text += " · 未定价：" + "、".join(str(x) for x in cost["missing"][:5])
+        return text
+
+    def _format_execution_log(self, run: Dict[str, Any],
+                              round_cost: Optional[Dict[str, Any]] = None) -> str:
+        nodes = run.get("nodes") or {}
+        by_task = (round_cost or {}).get("by_task") or {}
+        lines = [
+            f"# 执行日志 · {run.get('id') or ''}",
+            "",
+            f"- 目标：{run.get('goal') or ''}",
+            f"- 状态：{run.get('state') or ''}",
+            f"- 轮次：{run.get('round') or ''}",
+            f"- 规划来源：{run.get('plan_source') or ''}"
+            + (f"（降级：{run.get('plan_reason')}）" if run.get("plan_degraded") else ""),
+            f"- 创建：{_iso(run.get('created'))} · 更新：{_iso(run.get('updated'))}",
+            f"- 本轮费用：{self._cost_text(round_cost)}",
+        ]
+        if run.get("error"):
+            lines.append(f"- 错误：{run.get('error')}")
+        lines += ["", "## 节点执行"]
+        for nid, node in nodes.items():
+            cost = by_task.get(str(node.get("task_id") or ""))
+            lines.append(
+                f"### {nid} · {node.get('capability') or ''}/{node.get('action') or ''}")
+            lines.append(
+                f"- 状态：{node.get('state') or ''} · Agent：{node.get('agent_id') or '-'}"
+                f" · 任务：{node.get('task_id') or '-'}")
+            lines.append(
+                f"- 开始：{_iso(node.get('started'))} · 结束：{_iso(node.get('finished'))}")
+            lines.append(f"- 费用：{self._cost_text(cost)}")
+            params = {k: v for k, v in (node.get("params") or {}).items()
+                      if not str(k).startswith("_")}
+            if params:
+                raw = json.dumps(params, ensure_ascii=False, default=str)
+                lines.append("- 参数：" + raw[:600] + ("…" if len(raw) > 600 else ""))
+            if node.get("summary"):
+                lines.append("- 结果：" + str(node.get("summary"))[:600])
+            if node.get("error"):
+                lines.append("- 异常：" + str(node.get("error"))[:600])
+            lines.append("")
+        merge = run.get("merge") or {}
+        lines += ["## 收口",
+                  f"- 归并来源：{merge.get('source') or '-'}",
+                  f"- 降级：{merge.get('degraded')}"]
+        if merge.get("reason"):
+            lines.append(f"- 原因：{merge.get('reason')}")
+        if run.get("output"):
+            lines += ["", "## 输出", str(run.get("output"))]
+        return "\n".join(lines).strip() + "\n"
+
+    def _orchestration_views(self,
+                             global_cost: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        rounds = {str(r.get("round")): r for r in
+                  ((global_cost or {}).get("rounds") or [])}
         views: List[Dict[str, Any]] = []
         for run in list(self._orchestrations.values())[-50:]:
             view = dict(run)
             view["artifacts"] = self._orchestration_artifacts(run)
+            round_cost = rounds.get(str(run.get("round")))
+            view["cost"] = round_cost
+            view["execution_log"] = self._format_execution_log(run, round_cost)
             views.append(view)
         return views
 
@@ -658,6 +740,18 @@ class PanelState:
         with self._lock:
             run = self._orchestrations.get(str(run_id))
             return copy.deepcopy(run) if run else None
+
+    def orchestration_log(self, run_id: str) -> Optional[str]:
+        with self._lock:
+            run = self._orchestrations.get(str(run_id))
+            if run is None:
+                return None
+            run = copy.deepcopy(run)
+        cost = collect_cost(app_name=self.profile.name,
+                            roles=self.profile.roles.keys())
+        round_cost = next((r for r in cost.get("rounds") or []
+                           if str(r.get("round")) == str(run.get("round"))), None)
+        return self._format_execution_log(run, round_cost)
 
     def orchestration_artifact_path(self, run_id: str,
                                     index: Any) -> Optional[Path]:
@@ -763,6 +857,9 @@ class PanelState:
                                 roles=self.profile.roles.keys(), task_ids=task_ids)
             round_cost = next((r for r in cost.get("rounds") or []
                                if str(r.get("round")) == round_id), None)
+            by_task = (round_cost or {}).get("by_task") or {}
+            for kind_node in nodes:
+                kind_node["cost"] = by_task.get(str(kind_node.get("id") or ""))
             return {"ok": True, "task_id": target_id, "round": round_id,
                     "nodes": nodes, "edges": edges, "cost": round_cost,
                     "currency": cost.get("currency") or "CNY",
@@ -1299,17 +1396,20 @@ class PanelState:
 
         if not goal:
             return {"ok": False, "code": "bad_request", "error": "需要 goal 或 template_id"}
+        round_id = str(params.get("_round") or ("round-orch-" + uuid.uuid4().hex[:10]))
+        run_id = "orch-" + uuid.uuid4().hex[:10]
         with self._lock:
             live = self.hub.agents() if self.hub.configured else None
             catalog = build_catalog(self.profile, live or [])
-        split = split_goal(goal, catalog, planner)
+        with usage_scope(app=self.profile.name, round=round_id,
+                         task_id="planner-" + run_id,
+                         capability="panel.planner", action="orchestrate"):
+            split = split_goal(goal, catalog, planner)
         if not split.get("ok"):
             return split
 
         plan = split["plan"]
         verified = split["verified"]
-        round_id = str(params.get("_round") or ("round-orch-" + uuid.uuid4().hex[:10]))
-        run_id = "orch-" + uuid.uuid4().hex[:10]
         nodes: Dict[str, Dict[str, Any]] = {}
         for node in plan.get("nodes") or []:
             nid = str(node["id"])
@@ -1401,11 +1501,18 @@ class PanelState:
                 waves = [list(w) for w in run.get("waves") or []]
                 goal = run.get("goal") or ""
                 round_id = run.get("round") or ""
-            try:
-                hub_snap = self.hub.snapshot()
-            except Exception as e:  # noqa: BLE001
-                hub_snap = {"configured": self.hub.configured, "online": False,
-                            "error": f"{type(e).__name__}: {e}"}
+            hub_snap: Dict[str, Any] = {"configured": self.hub.configured,
+                                        "online": False, "error": ""}
+            for attempt in range(3):
+                try:
+                    hub_snap = self.hub.snapshot()
+                    if hub_snap.get("online"):
+                        break
+                except Exception as e:  # noqa: BLE001
+                    hub_snap = {"configured": self.hub.configured, "online": False,
+                                "error": f"{type(e).__name__}: {e}"}
+                if attempt < 2:
+                    time.sleep(0.4)
             if not self.hub.configured or not hub_snap.get("online"):
                 with self._lock:
                     run = self._orchestrations.get(run_id)
@@ -1502,7 +1609,11 @@ class PanelState:
                     for nid, n in nodes.items()
                 }
                 goal = run.get("goal") or ""
-            merged = merge_results(goal, plan, node_results, merger)
+                run_round = str(run.get("round") or "")
+            with usage_scope(app=self.profile.name, round=run_round,
+                             task_id="merger-" + run_id,
+                             capability="panel.merger", action="orchestrate"):
+                merged = merge_results(goal, plan, node_results, merger)
             with self._lock:
                 run = self._orchestrations[run_id]
                 states = [n.get("state") for n in run["nodes"].values()]

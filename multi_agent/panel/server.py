@@ -197,7 +197,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                 try:
                     st = self._app_state(parsed)
                     parts = path.strip("/").split("/")
-                    if len(parts) == 4 and parts[2] and parts[3] in ("report", "artifact"):
+                    if len(parts) == 4 and parts[2] and parts[3] in ("report", "artifact", "log"):
                         run_id, action = parts[2], parts[3]
                         if action == "report":
                             run = st.get_orchestration(run_id)
@@ -214,6 +214,20 @@ def _make_handler(state: PanelState, token: Optional[str],
                             self.send_header("Content-Type", "text/markdown; charset=utf-8")
                             self.send_header("Content-Disposition",
                                              f'attachment; filename="report-{run_id}.md"')
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            return self.wfile.write(data)
+                        if action == "log":
+                            text = st.orchestration_log(run_id)
+                            if text is None:
+                                return self._error(404, "run_missing",
+                                                   f"没有这次编排：{run_id!r}")
+                            data = text.encode("utf-8")
+                            self.send_response(200)
+                            self._cors()
+                            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                            self.send_header("Content-Disposition",
+                                             f'attachment; filename="execution-log-{run_id}.md"')
                             self.send_header("Content-Length", str(len(data)))
                             self.end_headers()
                             return self.wfile.write(data)

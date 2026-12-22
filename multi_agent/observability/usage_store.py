@@ -47,6 +47,17 @@ def usage_dir() -> Path:
     raw = os.environ.get("MULTI_AGENT_USAGE_DIR")
     if raw:
         return Path(raw).expanduser()
+    # 面板与 AK worker 是不同进程、不同 cwd，但必须读同一本账。默认优先放在
+    # 框架 checkout 的同级工作区（$WORKSPACE/.multi-agent/usage）：
+    # 1) 沙箱只允许写工作区，写 $HOME/.cache 会静默失败（worker 花费全丢）；
+    # 2) 由模块路径推导，不依赖 cwd，面板/worker 会落到同一个目录。
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        workspace = repo_root.parent
+        if workspace.is_dir():
+            return workspace / ".multi-agent" / "usage"
+    except (IndexError, OSError):
+        pass
     return Path.home() / ".cache" / "multi-agent" / "usage"
 
 
