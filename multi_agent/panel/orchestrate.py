@@ -503,6 +503,14 @@ def merge_results(goal: str, plan: Dict[str, Any],
                   merger: Optional[Planner] = None) -> Dict[str, Any]:
     """收口归并：优先调归并模型；失败/降级时输出确定性汇总，不丢节点结果。"""
     goal = str(goal or "").strip()
+    # 外部 Agent（DSH/Claude/Codex/部门 Agent）直接给出最终文字时，原样交付，
+    # 不再让归并模型二次摘要。
+    for node in plan.get("nodes") or []:
+        row = node_results.get(str(node.get("id") or "")) or {}
+        result = row.get("result")
+        if isinstance(result, dict) and str(result.get("final_output") or "").strip():
+            return {"output": str(result["final_output"]), "source": "agent",
+                    "degraded": False, "reason": ""}
     # 有报告官产出的最终 markdown 时直接交付它：不要再用归并模型把一份完整
     # 报告压缩成摘要，更不能在模型漏读节点结果时误报“未完成”。
     for node in plan.get("nodes") or []:

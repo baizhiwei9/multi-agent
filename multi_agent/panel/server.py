@@ -32,8 +32,10 @@
 from __future__ import annotations
 
 import json
+import html as html_lib
 import mimetypes
 import os
+import re
 import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +50,64 @@ from .ui import PANEL_HTML
 from .workspace import WorkspaceState, render_company_html
 
 MAX_BODY = 1 << 20
+
+_PLUGIN_PAGES = [
+    ("creative-workbench", "创作平台"),
+    ("ai-chain", "AI 产业链跟踪"),
+    ("pharma-invest", "药品投资"),
+    ("ak-agents", "AK Agents"),
+    ("ak-harness", "AK Harness"),
+]
+_PLUGIN_LABELS = dict(_PLUGIN_PAGES)
+_PLUGIN_PAGE_APPS = {
+    "creative-workbench": "creative_workbench",
+}
+
+
+def _render_plugin_page(panel: str, base_path: str, token_q: Optional[str],
+                        dsh_base: str) -> str:
+    """园区面板里的插件页入口：复用 DSH 现有页面/API，不复制数据库。"""
+    label = _PLUGIN_LABELS.get(panel, panel)
+    src = dsh_base.rstrip("/") + "/?panel=" + quote(panel)
+    app = _PLUGIN_PAGE_APPS.get(panel)
+    if app:
+        src += "&park=1&park_app=" + quote(app)
+        if token_q:
+            src += "&park_token=" + quote(token_q)
+    back = base_path + "/" + (("?token=" + quote(token_q)) if token_q else "")
+    return (
+        "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
+        f"<title>{html_lib.escape(label)} · 园区面板</title>"
+        "<style>html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:#f8fafc}"
+        ".bar{height:42px;display:flex;align-items:center;gap:12px;padding:0 14px;"
+        "background:#fff;border-bottom:1px solid #cbd5e1;font-size:13px}"
+        ".bar a{color:#2563eb;text-decoration:none}.bar b{font-size:14px}"
+        "iframe{display:block;width:100%;height:calc(100% - 43px);border:0}</style></head>"
+        f"<body><div class='bar'><a href='{html_lib.escape(back, quote=True)}'>← 园区</a>"
+        f"<b>{html_lib.escape(label)}</b>"
+        f"<a href='{html_lib.escape(src, quote=True)}' target='_blank' rel='noopener'>新窗口打开</a>"
+        "<span style='color:#64748b'>复用现有插件页面/接口，与插件侧共用同一份项目数据</span></div>"
+        f"<iframe src='{html_lib.escape(src, quote=True)}' title='{html_lib.escape(label, quote=True)}'"
+        " allow='clipboard-read; clipboard-write; fullscreen'></iframe>"
+        f"<div id='akAssign' style='position:fixed;top:52px;right:14px;display:none;"
+        "background:#ecfdf5;border:1px solid #10b981;color:#065f46;padding:8px 12px;"
+        "border-radius:8px;font:13px system-ui;z-index:9999'></div>"
+        "<script>(function(){"
+        f"var base={json.dumps(base_path)};var token={json.dumps(token_q or '')};"
+        "window.addEventListener('message',function(ev){"
+        "if(ev.origin!==window.location.origin)return;"
+        "var d=ev.data||{};if(d.type!=='ak-agent-assigned')return;"
+        "var box=document.getElementById('akAssign');"
+        "var a=document.createElement('a');"
+        "a.href=base+'/?app='+encodeURIComponent(d.app||'')"
+        "+(token?'&token='+encodeURIComponent(token):'')"
+        "+(d.runId?'#'+encodeURIComponent(d.runId):'');"
+        "a.textContent='任务已派发给园区 Agent，查看任务进度';a.target='_blank';"
+        "a.style.color='#065f46';box.textContent='';box.appendChild(a);"
+        "box.style.display='block';});})();</script></body></html>"
+    )
+
+
 
 
 class PanelServer:
@@ -214,7 +274,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                 try:
                     st = self._app_state(parsed)
                     parts = path.strip("/").split("/")
-                    if len(parts) == 4 and parts[2] and parts[3] in ("report", "artifact"):
+                    if len(parts) == 4 and parts[2] and parts[3] in ("report", "artifact", "log"):
                         run_id, action = parts[2], parts[3]
                         if action == "report":
                             run = st.get_orchestration(run_id)
@@ -231,6 +291,20 @@ def _make_handler(state: PanelState, token: Optional[str],
                             self.send_header("Content-Type", "text/markdown; charset=utf-8")
                             self.send_header("Content-Disposition",
                                              f'attachment; filename="report-{run_id}.md"')
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            return self.wfile.write(data)
+                        if action == "log":
+                            text = st.orchestration_log(run_id)
+                            if text is None:
+                                return self._error(404, "run_missing",
+                                                   f"没有这次编排：{run_id!r}")
+                            data = text.encode("utf-8")
+                            self.send_response(200)
+                            self._cors()
+                            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                            self.send_header("Content-Disposition",
+                                             f'attachment; filename="execution-log-{run_id}.md"')
                             self.send_header("Content-Length", str(len(data)))
                             self.end_headers()
                             return self.wfile.write(data)
@@ -258,6 +332,18 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._error(404, "app_missing", str(e))
                 except Exception as e:
                     return self._error(500, "server_error", f"{type(e).__name__}: {e}")
+            if path == "/plugin":
+                if not self._authorized():
+                    return self._error(401, "unauthorized", "需要 X-Panel-Token")
+                q = parse_qs(parsed.query)
+                panel = (q.get("panel") or [""])[0].strip()
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", panel or ""):
+                    return self._error(400, "bad_request", "panel 参数不合法")
+                token_q = (q.get("token") or [None])[0]
+                xfh = (self.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+                dsh_base = ("//" + xfh) if xfh else "http://127.0.0.1:3080"
+                return self._html(_render_plugin_page(
+                    panel, base_path, token_q, dsh_base))
             if path in ("/", "/index.html"):
                 if workspace is not None:
                     q = parse_qs(parsed.query)
@@ -266,9 +352,51 @@ def _make_handler(state: PanelState, token: Optional[str],
                             return self._error(401, "unauthorized", "需要 X-Panel-Token")
                         try:
                             token_q = (parse_qs(parsed.query).get("token") or [None])[0]
-                            return self._html(render_company_html(
+                            html = render_company_html(
                                 workspace.snapshot(), token=token_q,
-                                base_path=base_path))
+                                base_path=base_path)
+                            qs = ("?token=" + quote(str(token_q))) if token_q else ""
+                            url = json.dumps(f"{base_path}/api/diagnostics{qs}")
+                            token_suffix = ("&token=" + quote(str(token_q))) if token_q else ""
+                            plugin_links = [
+                                {"name": label,
+                                 "href": (f"{base_path}/plugin?panel={quote(pid)}"
+                                          + token_suffix)}
+                                for pid, label in _PLUGIN_PAGES
+                            ]
+                            banner = (
+                                "<script>(function(){"
+                                "var box=document.createElement('div');"
+                                "box.id='parkDataInterface';"
+                                "box.style.cssText='margin:8px 14px;padding:9px 12px;"
+                                "border:1px solid #94a3b8;border-radius:8px;background:#fff;"
+                                "font:13px sans-serif';"
+                                "box.textContent='数据接口检查中…';"
+                                "document.body.insertBefore(box,document.body.firstChild);"
+                                f"var apps={json.dumps(plugin_links, ensure_ascii=False)};"
+                                "var nav=document.createElement('div');"
+                                "nav.style.cssText='display:flex;flex-wrap:wrap;gap:8px;"
+                                "margin:8px 14px 0;font:13px sans-serif';"
+                                "apps.forEach(function(a){"
+                                "var x=document.createElement('a');"
+                                "x.href=a.href;x.textContent=a.name;"
+                                "x.style.cssText='border:1px solid #cbd5e1;border-radius:999px;"
+                                "padding:5px 10px;background:#fff;color:#2563eb;"
+                                "text-decoration:none';nav.appendChild(x);});"
+                                "document.body.insertBefore(nav,document.body.firstChild);"
+                                f"fetch({url}).then(function(r){{return r.json()}}).then(function(d){{"
+                                "box.style.borderColor=d.ok?'#16a34a':'#dc2626';"
+                                "box.textContent=(d.ok?'✓ 数据接口已接入':'✗ 数据接口未接入')"
+                                "+' · '+(d.items||[]).map(function(x){"
+                                "return (x.ok?'✓':'✗')+x.name}).join(' · ');"
+                                "}).catch(function(e){"
+                                "box.style.borderColor='#dc2626';"
+                                "box.textContent='✗ 数据接口未接入：'+e;});"
+                                "})()</script>"
+                            )
+                            if "</body>" in html:
+                                html = html.replace("</body>", banner + "</body>", 1)
+                            return self._html(html)
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
@@ -337,6 +465,8 @@ def _make_handler(state: PanelState, token: Optional[str],
                     from .orchestrate import dispatchable_catalog
                     return self._send(200, {"ok": True, "catalog": cat,
                                             "dispatchable_actions": dispatchable_catalog(cat)})
+                if path == "/api/diagnostics":
+                    return self._send(200, st.data_interface())
                 if path == "/api/orchestrations":
                     snap = st.snapshot()
                     return self._send(200, {"ok": True,
@@ -446,6 +576,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                         str(body.get("repo_root") or ""))
                     return self._send(200 if "preflight" in res else 400, res)
                 st = self._app_state(parsed)
+                if path == "/api/assign":
+                    res = st.assign_agent(str(body.get("goal") or ""),
+                                          str(body.get("preset") or ""),
+                                          str(body.get("cwd") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),
                                    str(body.get("agent") or ""),
