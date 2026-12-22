@@ -31,6 +31,8 @@ except ImportError:  # pragma: no cover
 from .inventory import HubProbe, PanelState
 from .profile import ProfileError, load_profile
 
+RESOURCE_ROLE = "park/resource"
+
 
 class WorkspaceError(ValueError):
     """workspace 配置本身不合法。"""
@@ -324,6 +326,95 @@ class WorkspaceState:
                     "results": results}
         return {"ok": True, "agent_id": agent_id, "results": results}
 
+    def _hub_for_resources(self) -> Optional[HubProbe]:
+        for st in self.apps.values():
+            if getattr(st.hub, "configured", False):
+                return st.hub
+        return None
+
+    def _resources(self) -> List[Dict[str, Any]]:
+        rows = []
+        for agent in (self.snapshot().get("live_agents") or []):
+            if RESOURCE_ROLE in (agent.get("roles") or []):
+                rows.append(agent)
+        return rows
+
+    def lease_resource(self, company_id: str, agent_id: str = "") -> Dict[str, Any]:
+        """公司/部门申请一台空闲 Agent；系统默认绑定该公司的全部角色。"""
+        company_id = str(company_id or "").strip()
+        if company_id not in self.apps:
+            return {"ok": False, "code": "company_missing",
+                    "error": f"没有这个公司/部门：{company_id!r}"}
+        resources = self._resources()
+        if not resources:
+            return {"ok": False, "code": "no_resource",
+                    "error": "园区还没有公共 Agent 资源（先启动 resource 资源）"}
+        target = None
+        if agent_id:
+            target = next((a for a in resources if a.get("id") == agent_id), None)
+            if target is None:
+                return {"ok": False, "code": "resource_missing",
+                        "error": f"没有这个 Agent 资源：{agent_id!r}"}
+            if target.get("companies"):
+                return {"ok": False, "code": "resource_busy",
+                        "error": f"Agent {agent_id} 仍绑定 {target.get('companies')}，"
+                                 "全部员工释放后才能借给下一个公司/部门"}
+            if int(target.get("in_use") or 0) > 0:
+                return {"ok": False, "code": "resource_busy",
+                        "error": f"Agent {agent_id} 还有任务在占用，不能申请"}
+        else:
+            idle = [a for a in resources
+                    if a.get("alive") and not a.get("companies")
+                    and int(a.get("in_use") or 0) == 0
+                    and int(a.get("available_slots") or 0) > 0]
+            if not idle:
+                return {"ok": False, "code": "no_idle_resource",
+                        "error": "没有空闲 Agent 资源；等当前占用释放后再申请"}
+            target = idle[0]
+        target_id = str(target.get("id") or "")
+        hub = self._hub_for_resources()
+        if hub is None:
+            return {"ok": False, "code": "hub_missing", "error": "没有接通 Hub"}
+        try:
+            task = hub.submit(RESOURCE_ROLE, "lease",
+                              {"company_id": company_id}, agent_id=target_id)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "lease_failed",
+                    "error": f"申请失败：{type(e).__name__}: {e}"}
+        return {"ok": True, "agent_id": target_id, "company_id": company_id,
+                "task": task, "note": "已申请空闲 Agent；系统会绑定该公司的全部角色"}
+
+    def release_resource(self, agent_id: str, company_id: str = "") -> Dict[str, Any]:
+        """资源占用全部释放后，把整台 Agent 还回园区空闲池。"""
+        agent_id = str(agent_id or "").strip()
+        if not agent_id:
+            return {"ok": False, "code": "bad_request", "error": "需要 agent_id"}
+        target = next((a for a in self._resources() if a.get("id") == agent_id), None)
+        if target is None:
+            return {"ok": False, "code": "resource_missing",
+                    "error": f"没有这个 Agent 资源：{agent_id!r}"}
+        companies = list(target.get("companies") or [])
+        if not companies:
+            return {"ok": True, "agent_id": agent_id, "already_idle": True}
+        if company_id and company_id not in companies:
+            return {"ok": False, "code": "resource_mismatch",
+                    "error": f"Agent {agent_id} 当前服务 {companies}，不是 {company_id}"}
+        if int(target.get("in_use") or 0) > 0:
+            return {"ok": False, "code": "resource_busy",
+                    "error": f"Agent {agent_id} 还有员工占用（in_use="
+                             f"{target.get('in_use')}），全部释放后才能回池"}
+        hub = self._hub_for_resources()
+        if hub is None:
+            return {"ok": False, "code": "hub_missing", "error": "没有接通 Hub"}
+        try:
+            task = hub.submit(RESOURCE_ROLE, "release",
+                              {"company_id": company_id}, agent_id=agent_id)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "release_failed",
+                    "error": f"释放失败：{type(e).__name__}: {e}"}
+        return {"ok": True, "agent_id": agent_id, "task": task,
+                "note": "释放命令已发给 Agent；它会解除公司角色并回空闲池"}
+
     def _companies_summary(self) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for app in self.workspace.apps:
@@ -603,6 +694,7 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
         aid = str(agent.get("id") or "")
         roles = agent.get("roles") or []
         companies = agent.get("companies") or []
+        is_resource = RESOURCE_ROLE in roles
         role_badges = " ".join(
             f"<span class='badge'>{_esc(r)}</span>" for r in roles) or "-"
         st = (f"<span class='badge ok'>在线 · 可用 {_esc(agent.get('available_slots'))}/"
@@ -610,6 +702,14 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
               else "<span class='badge bad'>离线</span>")
         remove = (f"<button onclick=\"removeAgent('{_esc(aid)}')\">移除</button>"
                   if links else "")
+        resource_actions = ""
+        if is_resource:
+            if companies:
+                resource_actions = (f"<button onclick=\"releaseResource('{_esc(aid)}')\">"
+                                    "释放</button> ")
+            else:
+                st = "<span class='badge ok'>空闲资源</span>"
+                resource_actions = "<span class='badge ok'>空闲</span> "
         pool_rows.append(
             "<tr>"
             f"<td><b>{_esc(agent.get('title') or aid)}</b>"
@@ -619,7 +719,7 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             f"{(' · ' + _esc(agent.get('model_kind'))) if agent.get('model_kind') else ''}</td>"
             f"<td>{_esc(agent.get('in_use'))}/{_esc(agent.get('slots'))}</td>"
             f"<td>{st}<div class='muted'>公司/部门：{_esc('、'.join(companies) or '-')}</div></td>"
-            f"<td>{remove}</td>"
+            f"<td>{resource_actions}{remove}</td>"
             "</tr>")
     pool_html = (
         "<section class='card' id='pool'>"
@@ -701,6 +801,12 @@ async function removeAgent(id) {
   const d = await api("/api/workspace/agents/remove", {agent_id: id});
   if (d.ok) { location.reload(); return; }
   alert("移除失败：" + (d.error || JSON.stringify(d)));
+}
+async function releaseResource(id) {
+  if (!confirm("释放 " + id + " 当前绑定的公司/部门角色？\\n只有角色（员工）全部释放后才会回空闲池。")) return;
+  const d = await api("/api/workspace/resources/release", {agent_id: id});
+  if (d.ok) { location.reload(); return; }
+  alert("释放失败：" + (d.error || JSON.stringify(d)));
 }
 </script>""".replace("__TOKEN__", json.dumps(token or "")).replace(
             "__PANEL_BASE__", json.dumps(base))

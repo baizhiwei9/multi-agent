@@ -346,6 +346,43 @@ def test_panel_base_path_serves_links_and_work_entry(tmp_path, monkeypatch):
         srv.stop()
 
 
+def test_lease_and_release_agent_resource(tmp_path, monkeypatch):
+    ws = _workspace(tmp_path)
+    st = WorkspaceState(str(ws))
+    calls = []
+    resource = {
+        "id": "resource-1", "roles": ["park/resource"], "companies": [],
+        "in_use": 0, "alive": True, "available_slots": 1,
+    }
+
+    class FakeHub:
+        configured = True
+
+        def submit(self, capability, action, params, agent_id="", labels=None,
+                   idempotency_key=""):
+            calls.append((capability, action, params, agent_id))
+            return {"id": "hub-task", "state": "queued"}
+
+    monkeypatch.setattr(st, "_resources", lambda: [resource])
+    monkeypatch.setattr(st, "_hub_for_resources", lambda: FakeHub())
+    out = st.lease_resource("app1")
+    assert out["ok"] is True and out["agent_id"] == "resource-1"
+    assert calls[-1] == ("park/resource", "lease", {"company_id": "app1"},
+                         "resource-1")
+    # 绑定公司角色后，员工还没释放：申请会被拒绝
+    resource.update({"companies": ["app1"], "roles": ["park/resource", "app1/r1"]})
+    busy = st.lease_resource("app1", "resource-1")
+    assert busy["ok"] is False and busy["code"] == "resource_busy"
+    # 还有占用时不能回池
+    resource["in_use"] = 1
+    assert st.release_resource("resource-1")["code"] == "resource_busy"
+    resource["in_use"] = 0
+    out = st.release_resource("resource-1", "app1")
+    assert out["ok"] is True
+    assert calls[-1] == ("park/resource", "release", {"company_id": "app1"},
+                         "resource-1")
+
+
 def test_company_page_renders_missing_activity_safely():
     html = render_company_html({
         "workspace": {"name": "w", "title": "W"},

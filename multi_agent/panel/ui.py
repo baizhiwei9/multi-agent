@@ -107,6 +107,10 @@ PANEL_HTML = r"""<!doctype html>
     <button class="primary" onclick="quickAssign()">安排</button>
     <span class="muted" id="quickState"></span>
   </div>
+  <div style="margin-top:8px">
+    <button onclick="requestResource()">申请空闲 Agent 资源</button>
+    <span class="muted" id="leaseState"></span>
+  </div>
   <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
 </div>
 
@@ -842,6 +846,20 @@ async function quickAssign() {
   } catch (e) {
     state.textContent = "提交失败";
     toast("安排失败：" + e.message, true);
+  }
+}
+async function requestResource() {
+  if (!APP) return toast("先切换到具体公司/部门再申请 Agent 资源", true);
+  const state = $("leaseState");
+  state.textContent = "申请中…";
+  try {
+    const r = await api("/api/workspace/resources/lease", {company_id: APP});
+    state.textContent = "已申请：" + (r.agent_id || "");
+    toast("已申请空闲 Agent 资源");
+    await load();
+  } catch (e) {
+    state.textContent = "申请失败";
+    toast("申请失败：" + e.message, true);
   }
 }
 async function orchestrateGoal() {

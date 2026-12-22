@@ -23,6 +23,8 @@
     POST /api/workspace/companies/register {id,title,roles,hub_url?} 公司/部门入驻园区
     POST /api/workspace/orchestrate {goal, wait?} 公共任务入口：强思考模型选公司/部门后编排
     POST /api/workspace/agents/remove {agent_id} 从园区公共 Agent 资源移除机器
+    POST /api/workspace/resources/lease {company_id, agent_id?} 公司/部门申请空闲 Agent
+    POST /api/workspace/resources/release {agent_id} 员工全部释放后让 Agent 回空闲池
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -294,6 +296,16 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(status, res)
                 if workspace is not None and path == "/api/workspace/agents/remove":
                     res = workspace.remove_agent(str(body.get("agent_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if workspace is not None and path == "/api/workspace/resources/lease":
+                    res = workspace.lease_resource(
+                        str(body.get("company_id") or ""),
+                        str(body.get("agent_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if workspace is not None and path == "/api/workspace/resources/release":
+                    res = workspace.release_resource(
+                        str(body.get("agent_id") or ""),
+                        str(body.get("company_id") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 st = self._app_state(parsed)
                 if path == "/api/claim":

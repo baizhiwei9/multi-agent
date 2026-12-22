@@ -307,8 +307,13 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   profile 落到 workspace 的 `companies/` 目录；同 id 登记时带 `replace` 可覆盖静态配置；
 - **园区 Agent 资源**：Agent 是园区提供的公共机器；角色（员工）带自己公司/部门的知识库，
   不同公司/部门的角色与知识库不能混在一台 Agent 上。同一台 Agent 同一时刻只服务一个
-  公司/部门；系统默认按公司角色清单绑定角色，也允许手动绑定/解绑；绑定角色全部释放后
-  Agent 回空闲池，才能租给下一个公司/部门（整机租约机制后续补）；
+  公司/部门；系统默认按公司角色清单绑定全部角色，手动绑定/解绑后续补；绑定角色全部释放后
+  Agent 回空闲池，才能租给下一个公司/部门；
+- **Agent 资源租约（v1）**：`shared.companies resource` 启动只带 `park/resource`
+  控制角色的空闲资源；公司页「申请空闲 Agent 资源」调用
+  `POST /api/workspace/resources/lease {company_id}`，系统绑定该公司全部角色；
+  资源占用为 0 后，面板「释放」调用 `POST /api/workspace/resources/release {agent_id}`
+  解绑公司角色并回池；仍有员工占用时拒绝回池；
 - **公司/部门内任务入口**：`?app=<company_id>` 页面里按角色派活或无模板编排；能力目录在
   角色没有固定 `agent` 时从园区资源里聚合支持该角色的 Agent 槽位；公司/部门专属页面
   只看到本公司/部门的角色，不吸收其他公司的在线角色，跨公司任务走公共入口；
