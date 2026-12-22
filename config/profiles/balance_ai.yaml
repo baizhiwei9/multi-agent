@@ -1,0 +1,135 @@
+# 面板配置 · 期货平衡表（BalanceAI）
+# 用法：multi-agent panel --profile config/profiles/balance_ai.yaml
+#
+# 角色表照 multi_agent/projects/trade/futures_balance.py 的 roles 抄下来，
+# 分组按「谁产出什么」：取数建表 / 判定 / 终审 / 出报告 / 风控 / 送审与日志。
+profile: balance_ai
+title: 期货平衡表（BalanceAI）
+mode: panel
+kind: research
+description: 官方平衡表 → 库存/CFTC → 期次与偏移判定 → 品种终审 → 多空辩论 → 报告
+
+hub:
+  url: http://127.0.0.1:8787
+  token_env: MULTI_AGENT_TOKEN
+
+models:
+  fast:
+    kind: judge
+    model: THUDM/GLM-4-9B-0414
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 期次/库存判定、新闻初筛（零 token 的规则优先）
+  deep:
+    kind: think
+    model: deepseek-ai/DeepSeek-V4.1-Flash
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 冲击测算与终审
+  debate:
+    kind: think
+    model: deepseek-reasoner
+    provider: deepseek
+    reasoning: true
+    token_env: DEEPSEEK_TOKEN
+    note: 多空辩论，开思考
+  judge:
+    kind: judge
+    model: ""            # ← 故意留空：演示「模型空 = 干不了活」，面板会拦住
+    provider: ""
+    token_env: AUDIT_LLM_TOKEN
+    note: 审计语义复核档；未填模型名时面板判不可派活
+
+default_model: deep
+
+skills:
+  - name: datahub-fetch
+    kind: builtin
+    description: 走 DataHub 取平衡表/库存/CFTC（框架外接，不在 skills/ 下）
+  - name: sheet-check
+    kind: builtin
+    description: 口径一致性、量级与反证条件检查
+  - name: code-review
+    kind: local
+    path: skills/code-review
+    tools: [shell.run]
+
+knowledge:
+  - name: kb-macro
+    kind: dir
+    path: kb/宏观
+  - name: kb-audit
+    kind: dir
+    path: kb/审计
+  - name: kb-news
+    kind: dir
+    path: kb/新闻
+  - name: datahub-library
+    kind: library
+    config: config/libraries/datahub.yaml
+    description: DataHub 采集库（序列与指数日线）
+
+agents:
+  - id: balance-a
+    title: 取数与判定组
+    model: deep
+    roles: [A, B, T, F]
+    skills: [datahub-fetch]
+    knowledge: [kb-news]
+    claim: {enabled: true, max_inflight: 2}
+  - id: balance-judge
+    title: 终审组（品种终审 + 冲击 + 审校）
+    model: deep
+    roles: [Q, C, D]
+    knowledge: [kb-macro]
+    claim: {enabled: false}
+  - id: balance-report
+    title: 报告组
+    model: deep
+    roles: [E, J]
+    knowledge: [kb-macro]
+    claim: {enabled: false}
+  - id: balance-risk
+    title: 风控与协调
+    model: fast
+    roles: [risk, moderator]
+    knowledge: [kb-audit]
+    claim: {enabled: true, max_inflight: 1}
+  - id: balance-audit
+    title: 辩论与送审（含日志官）
+    model: debate
+    roles: [debate, adversary, supervisor, logger]
+    skills: [sheet-check]
+    knowledge: [kb-audit]
+    claim: {enabled: false}
+
+roles:
+  - {name: A, title: 取数建表, agent: balance-a, actions: [build_sheet, fetch_official, inventory]}
+  - {name: B, title: 新闻采集与初筛, agent: balance-a, actions: [scan_news, scan_events], model: fast}
+  - {name: T, title: 期次/新鲜度判定, agent: balance-a, actions: [check_period], model: fast}
+  - {name: F, title: 库存偏移判定, agent: balance-a, actions: [check_inventory], model: fast}
+  - {name: Q, title: 品种级终审, agent: balance-judge, actions: [verdict]}
+  - {name: C, title: 冲击测算, agent: balance-judge, actions: [shock]}
+  - {name: D, title: 审校, agent: balance-judge, actions: [review]}
+  - {name: E, title: 报告（7 段式）, agent: balance-report, actions: [report]}
+  - {name: J, title: 整轮终审, agent: balance-report, actions: [final_report], model: fast}
+  - {name: risk, title: 风控官, agent: balance-risk, actions: [brief], knowledge: [kb-audit]}
+  - {name: moderator, title: 协调官, agent: balance-risk, actions: [screen], model: fast}
+  - {name: debate, title: 多轮评议执行器, agent: balance-audit, actions: [run]}
+  - {name: adversary, title: 多空辩论参与方, agent: balance-audit, actions: [argue, decide]}
+  - {name: supervisor, title: 管理员/监理, agent: balance-audit, actions: [pack, handoff, ledger], model: fast}
+  - {name: logger, title: 日志官, agent: balance-audit, actions: [record, status, resolve], model: fast}
+
+tasks:
+  - id: balance-round
+    title: 一轮平衡表评议
+    capability: A
+    action: build_sheet
+    params: {品种: 铜, 期次: auto}
+  - id: risk-brief
+    title: 风控简报
+    capability: risk
+    action: brief
+    params: {}

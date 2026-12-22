@@ -249,6 +249,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                        help="查看模型配置：端点、Key 从哪来、本地覆盖文件有没有")
     p.add_argument("--json", action="store_true")
 
+    # ---- 管理模式 / 面板模式 ----
+    p = sub.add_parser("panel",
+                       help="管理模式：起管理页面（Agent/角色/技能/知识库/模型 + 认领/派活）")
+    p.add_argument("--profile", default="config/profiles/debate_stock.yaml",
+                   help="面板配置 YAML（config/profiles/*.yaml）")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8899)
+    p.add_argument("--state", default=None,
+                   help="认领/派活状态文件（默认 <profile>.panel_state.json）")
+    p.add_argument("--overlay", default=None,
+                   help="面板改动写到哪（默认 <profile>.overlay.json）")
+    p.add_argument("--print-json", action="store_true", help="启动前先打印一次清单")
+    p.add_argument("--token", default=None)
+
+    p = sub.add_parser("modes", help="三种运行模式：plugin / standalone / panel")
+    p.add_argument("--json", action="store_true")
+
     # ---- 项目扩展点 ----
     p = sub.add_parser("project", help="项目扩展点：列出/查看/装配流水线/起项目 Agent")
     p.add_argument("action", choices=["list", "show", "pipelines", "agents", "agent"])
@@ -407,6 +424,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                       f"key={prof['token_source']}{extra}")
             if not info["ready_profiles"]:
                 print(info["hint"])
+        return 0
+
+    if a.cmd == "modes":
+        from .modes import list_modes, render_table
+        if a.json:
+            print(json.dumps(list_modes(), ensure_ascii=False, indent=2))
+        else:
+            print(render_table())
+        return 0
+
+    if a.cmd == "panel":
+        from .panel.server import PanelServer
+        panel = PanelServer(a.profile, host=a.host, port=a.port, state_path=a.state,
+                            overlay=a.overlay, token=a.token)
+        prof = panel.state.profile
+        print(f"[panel] {prof.title or prof.name} · mode={prof.mode} on {panel.url}")
+        print("[panel] " + json.dumps(prof.counts(), ensure_ascii=False))
+        if prof.warnings:
+            print("[panel] 注意：" + "；".join(prof.warnings))
+        if a.print_json:
+            print(json.dumps(panel.state.snapshot(), ensure_ascii=False, indent=2))
+        try:
+            panel.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            panel.stop()
         return 0
 
     if a.cmd == "project":

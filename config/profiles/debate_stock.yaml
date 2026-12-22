@@ -1,0 +1,188 @@
+# 面板配置 · 辩论（debate stock）
+# 用法：multi-agent panel --profile config/profiles/debate_stock.yaml
+#
+# 这是「投研辩论」形态的模板：研究员=员工，Agent=小组，经理席与审计席独立成组。
+# capability/action 要跟 examples/detective_panel 里登记的 DETECTIVES 对齐；
+# 名字对不上时 Hub 会找不到席位，面板的「可派活」只能保证模型侧没问题。
+profile: debate_stock
+title: A股多空辩论（投研侦探团）
+mode: panel
+kind: research            # research | game | ops —— 只是给人看的标签
+description: 事件 → 研究员分头看 → 经理汇总 → 质询方对辩 → 审计复核 → 报告
+
+hub:
+  url: http://127.0.0.1:8787
+  token_env: MULTI_AGENT_TOKEN
+
+# 模型分两类：judge=判别（打分/归并/HTTP 语义），think=思考（判断/论证/辩论）。
+# model 留空 = 未配置 → 面板把该档位下所有角色判为「不可派活」。
+models:
+  fast:
+    kind: judge
+    model: THUDM/GLM-4-9B-0414
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 新闻 triage、汇总首轮；免费档
+  deep:
+    kind: think
+    model: deepseek-ai/DeepSeek-V4.1-Flash
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 分析师与经理的默认档
+  debate:
+    kind: think
+    model: deepseek-reasoner
+    provider: deepseek
+    reasoning: true
+    token_env: DEEPSEEK_TOKEN
+    note: 正反方与质询方，开思考
+  judge_pro:
+    kind: judge
+    model: deepseek-ai/DeepSeek-V4.1-Flash
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 审计/风控裁决
+
+default_model: deep
+
+skills:
+  - name: news-triage
+    kind: builtin
+    description: 新闻重要性打分（detective_panel 内置 triage，不在 skills/ 下）
+    knowledge: [kb-news]
+  - name: evidence-check
+    kind: builtin
+    description: 证据校验：每条观点必须带来源与阈值
+  - name: test-gate
+    kind: local
+    path: skills/test-gate
+    tools: [shell.run]
+    description: 代码/脚本类产出的发布闸（本仓 skills/test-gate）
+
+# 知识库三级挂载：Agent 级（组内继承）/ 角色级（优先）/ 技能级（技能自带）
+knowledge:
+  - name: kb-macro
+    kind: dir
+    path: kb/宏观
+    description: 宏观口径与历史模板
+  - name: kb-electronics
+    kind: dir
+    path: kb/电子
+  - name: kb-pharma
+    kind: dir
+    path: kb/医药
+  - name: kb-ai
+    kind: dir
+    path: kb/AI
+  - name: kb-news
+    kind: dir
+    path: kb/新闻
+    description: 新闻源与去重记录
+  - name: kb-audit
+    kind: dir
+    path: kb/审计
+    description: 审计口径与驳回理由库
+
+agents:
+  - id: research-a
+    title: 研究员组 A（宏观 + 电子）
+    model: deep
+    roles: [analyst_macro, analyst_electronics]
+    skills: [evidence-check]
+    knowledge: [kb-news]
+    claim: {enabled: true, capabilities: [analyst_macro, analyst_electronics], max_inflight: 2}
+  - id: research-b
+    title: 研究员组 B（医药 + AI）
+    model: deep
+    roles: [analyst_pharma, analyst_ai]
+    knowledge: [kb-news]
+    claim: {enabled: true, max_inflight: 2}
+  - id: desk
+    title: 经理席（汇总 + 对辩）
+    model: debate
+    roles: [judge, challenger]
+    knowledge: [kb-macro]
+    claim: {enabled: false}
+  - id: review
+    title: 复核组（审计 + 验证）
+    model: judge_pro
+    roles: [audit, verifier]
+    knowledge: [kb-audit]
+    claim: {enabled: false}
+  - id: intake
+    title: 新闻与事件入口
+    model: fast
+    roles: [news, events]
+    skills: [news-triage]
+    knowledge: [kb-news]
+    claim: {enabled: true, max_inflight: 1}
+
+roles:
+  - name: analyst_macro
+    title: 宏观分析师
+    agent: research-a
+    actions: [argue]
+    knowledge: [kb-macro]
+    description: 政策/流动性/汇率，给方向与失效条件
+  - name: analyst_electronics
+    title: 电子（半导体）分析师
+    agent: research-a
+    actions: [argue]
+    knowledge: [kb-electronics]
+  - name: analyst_pharma
+    title: 医药分析师
+    agent: research-b
+    actions: [argue]
+    knowledge: [kb-pharma]
+  - name: analyst_ai
+    title: AI 分析师
+    agent: research-b
+    actions: [argue]
+    knowledge: [kb-ai]
+  - name: judge
+    title: 经理（终裁）
+    agent: desk
+    actions: [verdict, argue]
+    description: 汇总各席观点、与质询方对辩后签发
+  - name: challenger
+    title: 质询方（红队）
+    agent: desk
+    actions: [argue]
+    model: debate
+    description: 只提反例与失效条件，不表态
+  - name: audit
+    title: 审计 / 风控复核
+    agent: review
+    actions: [audit]
+    description: 独立复核，通过 / 有条件通过 / 驳回
+  - name: verifier
+    title: 验证官
+    agent: review
+    actions: [verify]
+    model: judge_pro
+    description: 把各席证伪条件排成「何时、看什么、什么阈值」
+  - name: news
+    title: 新闻官
+    agent: intake
+    actions: [fetch, triage]
+    description: 取数 + 逐条打交易重要性分
+  - name: events
+    title: 事件侦察官
+    agent: intake
+    actions: [scan]
+    model: fast
+
+tasks:
+  - id: daily-debate
+    title: 每日一轮辩论
+    capability: judge
+    action: verdict
+    params: {topic: 今日A股, rounds: 2}
+  - id: morning-triage
+    title: 盘前新闻 triage
+    capability: news
+    action: triage
+    params: {limit: 50}
