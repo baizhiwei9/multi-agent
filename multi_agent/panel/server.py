@@ -263,9 +263,33 @@ def _make_handler(state: PanelState, token: Optional[str],
                             return self._error(401, "unauthorized", "需要 X-Panel-Token")
                         try:
                             token_q = (parse_qs(parsed.query).get("token") or [None])[0]
-                            return self._html(render_company_html(
+                            html = render_company_html(
                                 workspace.snapshot(), token=token_q,
-                                base_path=base_path))
+                                base_path=base_path)
+                            qs = ("?token=" + quote(str(token_q))) if token_q else ""
+                            url = json.dumps(f"{base_path}/api/diagnostics{qs}")
+                            banner = (
+                                "<script>(function(){"
+                                "var box=document.createElement('div');"
+                                "box.id='parkDataInterface';"
+                                "box.style.cssText='margin:8px 14px;padding:9px 12px;"
+                                "border:1px solid #94a3b8;border-radius:8px;background:#fff;"
+                                "font:13px sans-serif';"
+                                "box.textContent='数据接口检查中…';"
+                                "document.body.insertBefore(box,document.body.firstChild);"
+                                f"fetch({url}).then(function(r){{return r.json()}}).then(function(d){{"
+                                "box.style.borderColor=d.ok?'#16a34a':'#dc2626';"
+                                "box.textContent=(d.ok?'✓ 数据接口已接入':'✗ 数据接口未接入')"
+                                "+' · '+(d.items||[]).map(function(x){"
+                                "return (x.ok?'✓':'✗')+x.name}).join(' · ');"
+                                "}).catch(function(e){"
+                                "box.style.borderColor='#dc2626';"
+                                "box.textContent='✗ 数据接口未接入：'+e;});"
+                                "})()</script>"
+                            )
+                            if "</body>" in html:
+                                html = html.replace("</body>", banner + "</body>", 1)
+                            return self._html(html)
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
@@ -289,6 +313,8 @@ def _make_handler(state: PanelState, token: Optional[str],
                     from .orchestrate import dispatchable_catalog
                     return self._send(200, {"ok": True, "catalog": cat,
                                             "dispatchable_actions": dispatchable_catalog(cat)})
+                if path == "/api/diagnostics":
+                    return self._send(200, st.data_interface())
                 if path == "/api/orchestrations":
                     snap = st.snapshot()
                     return self._send(200, {"ok": True,
@@ -373,6 +399,10 @@ def _make_handler(state: PanelState, token: Optional[str],
                         str(body.get("company_id") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 st = self._app_state(parsed)
+                if path == "/api/assign":
+                    res = st.assign_agent(str(body.get("goal") or ""),
+                                          str(body.get("preset") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),
                                    str(body.get("agent") or ""),

@@ -97,6 +97,7 @@ PANEL_HTML = r"""<!doctype html>
 <div class="sub" id="desc"></div>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
+<div id="dataInterface"></div>
 
 <h2>正在执行 <span class="count" id="runningCount"></span></h2>
 <div class="box" id="runningBox"></div>
@@ -110,12 +111,14 @@ PANEL_HTML = r"""<!doctype html>
     <button class="primary" onclick="quickAssign()">安排</button>
     <span class="muted" id="quickState"></span>
   </div>
+  <div class="sub muted">这里原样交给本部门原生 DSH Agent 执行（和聊天窗口同一套指令/技能/工具）；
+    需要看逐节点 DAG 时用下方“编排执行”。</div>
   <div style="margin-top:8px">
     <button onclick="requestResource()">申请空闲 Agent 资源</button>
     <span class="muted" id="leaseState"></span>
   </div>
   <div class="sub" id="lastSubmit"></div>
-  <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
+  <div class="sub muted">“安排”会调用本部门原生 Agent；下方“编排执行”才走角色拆单 DAG。</div>
 </div>
 
 <h2>Hub 连接 <span class="count">高级：旧版固定团队模板；新登记请用顶部「登记入口」</span></h2>
@@ -398,6 +401,25 @@ function renderForms(d) {
     $("oTemplate").innerHTML = '<option value="">（无模板：自动拆单）</option>' +
       (d.templates || []).map(t => `<option value="${esc(t.id)}">${esc(t.title || t.id)} · ${esc(t.capability)}/${esc(t.action)}</option>`).join("");
   }
+}
+
+function renderDataInterface(d) {
+  const box = $("dataInterface");
+  if (!box) return;
+  if (!d) {
+    box.innerHTML = '<div class="sub bad">数据接口状态未返回。</div>';
+    return;
+  }
+  const ok = !!d.ok;
+  const items = (d.items || []).map(x =>
+    `<span class="chip ${x.ok ? "ok" : "bad"}" title="${esc(x.detail || "")}">${x.ok ? "✓" : "✗"} ${esc(x.name)}</span>`
+  ).join(" ");
+  box.innerHTML = `<div class="box ${ok ? "ok" : "bad"}" style="margin-top:7px;border-color:${ok ? "var(--green)" : "var(--red)"}">
+    <b>${ok ? "数据接口已接入" : "数据接口未接入"}</b> ${items}
+    ${d.error ? `<span class="warn"> ${esc(d.error)}</span>` : ""}
+    ${d.datahub ? `<span class="muted mono"> DataHub=${esc(d.datahub)}</span>` : ""}
+    ${d.ak_data ? `<span class="muted mono"> AKData=${esc(d.ak_data)}</span>` : ""}
+  </div>`;
 }
 
 function renderMounts(d) {
@@ -872,12 +894,13 @@ function renderModes() {
 
 async function load() {
   try {
-    const [d, o, t] = await Promise.all([
+    const [d, o, t, diag] = await Promise.all([
       api("/api/panel"), api("/api/overview"),
       api("/api/teams").catch(() => ({ok: true, teams: []})),
+      api("/api/diagnostics").catch(() => null),
     ]);
     DATA = d; MODES = o.modes || [];
-    renderHead(d); renderHubForm(d.hub || {}); renderTeams(t);
+    renderHead(d); renderDataInterface(diag); renderHubForm(d.hub || {}); renderTeams(t);
     renderRunning(d); renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
@@ -932,7 +955,7 @@ async function quickAssign() {
   const state = $("quickState");
   state.textContent = "提交中…";
   try {
-    const r = await api("/api/orchestrate", {goal, wait: false});
+    const r = await api("/api/assign", {goal});
     $("quickGoal").value = "";
     const runId = (r.run || {}).id || "";
     state.textContent = "已提交";
