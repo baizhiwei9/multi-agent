@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import re
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+from .release_test import load_rules
+from .sandbox import run_isolated
 
 _PASSED = re.compile(r"(\d+) passed")
 _FAILED = re.compile(r"(\d+) failed")
@@ -43,28 +45,31 @@ def run(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict[st
     except (TypeError, ValueError):
         tail_bytes = 4000
     t0 = time.time()
-    try:
-        proc = subprocess.run(list(cmd), cwd=str(root), capture_output=True, text=True,
-                              timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"timeout {timeout:.0f}s", "passed": 0, "failed": 0,
-                "duration_s": round(time.time() - t0, 2), "cmd": list(cmd)}
-    except OSError as exc:
-        return {"ok": False, "error": f"exec failed: {exc}", "passed": 0, "failed": 0,
-                "duration_s": round(time.time() - t0, 2), "cmd": list(cmd)}
+    rules = load_rules(root)
+    if rules.get("error"):
+        return {"ok": False, "error": rules["error"], "passed": 0, "failed": 0,
+                "duration_s": 0.0, "cmd": list(cmd)}
+    isolated = run_isolated(root, list(cmd), name="repo-tests", timeout=timeout,
+                            rules=rules, enabled=params.get("sandbox"))
+    isolation = isolated.get("isolation") or {}
+    if isolated.get("error"):
+        return {"ok": False, "error": isolated["error"], "passed": 0, "failed": 0,
+                "duration_s": round(time.time() - t0, 2), "cmd": list(cmd),
+                "sandbox": isolation}
 
-    out = (proc.stdout or "") + (proc.stderr or "")
+    out = isolated.get("out") or ""
     tail = out[-tail_bytes:] if tail_bytes else ""
     passed = int(_PASSED.search(out).group(1)) if _PASSED.search(out) else 0
     failed = int(_FAILED.search(out).group(1)) if _FAILED.search(out) else 0
     errors = int(_ERRORS.search(out).group(1)) if _ERRORS.search(out) else 0
     return {
-        "ok": proc.returncode == 0,
-        "code": proc.returncode,
+        "ok": bool(isolated.get("ok")),
+        "code": isolated.get("code"),
         "passed": passed, "failed": failed, "errors": errors,
         "duration_s": round(time.time() - t0, 2),
         "cmd": list(cmd),
         "tail": tail,
+        "sandbox": isolation,
     }
 
 
