@@ -1,0 +1,102 @@
+# 面板配置 · 会议分析（MeetingAnaly）
+# 用法：multi-agent panel --profile config/profiles/meeting.yaml
+#
+# 角色表对齐 ak-agents-utility/MeetingAnaly/project.py 的 roles：
+# 编排 → 取数 → 抽取 → 审计 → 辩证 → 出图。知识库挂在「会议系列」这一层。
+profile: meeting
+title: 会议分析（政策信号卡）
+mode: panel
+kind: research
+description: 选会议系列 → 三层发现 + 正文核验 → 五条主线抽取 → 引句审计 → 反证检索 → 出图
+
+hub:
+  url: http://127.0.0.1:8787
+  token_env: MULTI_AGENT_TOKEN
+
+models:
+  rule:
+    kind: judge
+    model: ""            # 纯规则档：不调模型（抽取/审计按 substring 核，零 token）
+    reasoning: false
+    note: 规则档不需要模型，但也要登记，否则「不可派活」会误报
+  fast:
+    kind: judge
+    model: THUDM/GLM-4-9B-0414
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 检索词扩展、初筛
+  deep:
+    kind: think
+    model: deepseek-ai/DeepSeek-V4.1-Flash
+    provider: siliconflow
+    reasoning: false
+    token_env: LLM_TOKEN
+    note: 政策意图与动词强度判断
+
+default_model: deep
+
+skills:
+  - name: meeting-compare
+    kind: builtin
+    description: 渲染信号卡 PNG（应用仓 meeting-compare 技能）
+    knowledge: [kb-meetings]
+  - name: evidence-check
+    kind: builtin
+    description: 每条结论必须有原文引句与命中计数
+
+knowledge:
+  - name: kb-meetings
+    kind: dir
+    path: kb/宏观
+    description: 会议通稿与历史序列（按系列分目录）
+  - name: kb-news
+    kind: dir
+    path: kb/新闻
+
+agents:
+  - id: meeting-intake
+    title: 取数组（编排 + 发现）
+    model: fast
+    roles: [meeting_planner, meeting_ingest]
+    knowledge: [kb-news]
+    claim: {enabled: true, max_inflight: 1}
+  - id: meeting-analysis
+    title: 分析组（抽取 + 辩证）
+    model: deep
+    roles: [meeting_analyst, meeting_dialectician]
+    skills: [evidence-check]
+    knowledge: [kb-meetings]
+    claim: {enabled: true, max_inflight: 2}
+  - id: meeting-review
+    title: 审计组
+    model: rule
+    roles: [meeting_auditor]
+    knowledge: [kb-meetings]
+    claim: {enabled: false}
+  - id: meeting-render
+    title: 出图组
+    model: fast
+    roles: [meeting_renderer]
+    skills: [meeting-compare]
+    claim: {enabled: false}
+
+roles:
+  - {name: meeting_planner, title: 编排者, agent: meeting-intake, actions: [plan], model: rule}
+  - {name: meeting_ingest, title: 取数官, agent: meeting-intake, actions: [ingest]}
+  - {name: meeting_analyst, title: 分析官, agent: meeting-analysis, actions: [extract]}
+  - {name: meeting_dialectician, title: 辩证官, agent: meeting-analysis, actions: [dialectic]}
+  - {name: meeting_auditor, title: 审计官, agent: meeting-review, actions: [audit], model: rule}
+  - {name: meeting_renderer, title: 出图官, agent: meeting-render, actions: [render]}
+
+tasks:
+  - id: meeting-scan
+    title: 一轮会议分析
+    capability: meeting_planner
+    action: plan
+    params: {series: 政治局会议}
+  - id: meeting-render-task
+    title: 只重渲信号卡
+    capability: meeting_renderer
+    action: render
+    params: {}
