@@ -40,6 +40,26 @@ tags: review, release, gate, code, changeset
      不得当作通过；
    - 每条 finding 按 `where` / `existing_code` 落到新增行再修。
 
+## 语义评审的证据门槛（llm_review）
+
+默认 0 token 只有确定性检查。要接语义评审，finding 必须带 `proof.command` + `proof.output`，
+否则在 `review_group` / `merge` 阶段直接丢弃；默认不重跑，结论标 `soft` 不进 verdict；
+发布闸门用 `--rerun-proof` 重跑后才算 `verified`。完整协议见
+[`references/llm-review-protocol.md`](references/llm-review-protocol.md)（口径引自 pstack
+的 `/interrogate`，MIT，见 `docs/THIRD_PARTY_NOTICES.md`）。
+
+`stats.proof` 给出 `{rerun, verified, unverified, dropped}`；`notes` 里有一行证据门槛汇总。
+
+## 结构红线与注释审计（确定性）
+
+- `file_crosses_1000`：本次改动把文件推过 1000 行（拆之前不再长）。
+- `branch_pileup`：同一处新增 ≥3 个分支且没有新增函数（特例塞进老路径）。
+- `thin_wrapper`：只做转发的薄包装。
+- `suppression_no_reason`：`# noqa` / `# type: ignore` / `eslint-disable` 没写错误码也没写理由。
+- `long_justification`：超长辩解注释（能写成结构约束就别写散文）。
+
+口径分别引自 pstack 的 `thermo-nuclear-code-quality-review` 与 `comment-sicko`（MIT）。
+
 ## 绑定 Claude Code subagent（可选）
 
 要把 `reviewer` / `tester` 接到 Claude Code 的 subagent 上：

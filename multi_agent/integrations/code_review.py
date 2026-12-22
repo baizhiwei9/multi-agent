@@ -76,6 +76,34 @@ BUILTIN_CHECKS: List[Dict[str, Any]] = [
      "desc": "把 debug 接口暴露成路由"},
 ]
 
+# ── 结构类红线（文件级谓词，不吃 token）
+# 口径引自 pstack 的 thermo-nuclear-code-quality-review（cursor/plugins, MIT）：
+#   文件跨 1000 行、在无关路径上堆新条件、只做转发的薄包装，都按结构问题报，不当风格小疵。
+LARGE_FILE_LINES = 1000            # 文件总量阈值（只在“本次改动把它推过线”时报）
+CODE_SUFFIXES = {".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".rs",
+                 ".c", ".h", ".cpp", ".cc", ".cs", ".rb", ".php", ".swift"}
+BRANCH_PILEUP = 3                  # 单个 hunk 新增分支数达到这个量且没有新增函数 -> 报
+BRANCH_LINE_RE = re.compile(r"\s*(?:if|elif|else)\b")
+DEF_LINE_RE = re.compile(r"\s*(?:async\s+def|def|class)\s+\w+")
+WRAPPER_RE = re.compile(r"return\s+(?:self\.)?[\w.]+\s*\(.*\)\s*#?.*")
+
+# ── 注释与抑制器审计
+# 口径引自 pstack 的 comment-sicko（cursor/plugins, MIT）：抑制器和长辩解注释要按白名单审，
+# 白名单只有：法务/许可、带错误码的抑制器、外部依赖强制、公共 API 契约、issue/RFC 链接。
+SUPPRESSION_RE = re.compile(
+    r"(#\s*(?:noqa|nosec|type:\s*ignore)\b|@ts-(?:ignore|expect-error)\b|eslint-disable\b)",
+    re.I)
+SUPPRESSION_CODED_RE = re.compile(
+    r"(?:noqa|nosec)\s*:\s*[A-Z]+\d+|type:\s*ignore\[|@ts-(?:ignore|expect-error)\s*\["
+    r"|eslint-disable[^\n]*--\s*\S", re.I)
+COMMENT_LINE_RE = re.compile(r"^\s*(#|//|/\*|\*)")
+JUSTIFY_RE = re.compile(
+    r"(important|do not remove|too risky|fine for now|works? for now"
+    r"|不要删|别删|暂时这样|先这样|风险太大|以后再说|临时方案)", re.I)
+WHITELIST_COMMENT_RE = re.compile(
+    r"(copyright|license|spdx|prettier-ignore|https?://|\b(?:issue|rfc|pr)\s*#?\d+)", re.I)
+LONG_COMMENT = 80                  # 超过这个长度的“讲道理”注释才算辩解
+
 
 # ═══════════════════════════════════════════ diff
 @dataclass
@@ -572,6 +600,75 @@ def _is_cli_path(path: str) -> bool:
     return any(r.search(path) for r in CLI_PRINT_PATHS)
 
 
+def _read_text(root: Path, path: str) -> str:
+    f = root / path
+    return f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+
+
+def _struct_findings(fd: FileDiff, root: Path, added: List[Tuple[int, str]]) -> List[Dict[str, Any]]:
+    """结构类红线：只判能机械判定的三条，语义上的抽象好坏仍归 llm_review。"""
+    out: List[Dict[str, Any]] = []
+    if Path(fd.path).suffix.lower() not in CODE_SUFFIXES:
+        return out
+    full = _read_text(root, fd.path)
+    total = len(full.splitlines())
+    old_total = max(0, total - fd.additions + fd.deletions)
+    if total > LARGE_FILE_LINES >= old_total:
+        out.append({"code": "file_crosses_1000", "severity": "warn",
+                    "message": f"本次改动把文件推到 {total} 行（阈值 {LARGE_FILE_LINES}），先拆再长",
+                    "path": fd.path, "start_line": added[-1][0] if added else 0,
+                    "existing_code": ""})
+    for h in fd.hunks:
+        new_lines = [line[1:] for line in h.lines if line[:1] == "+"]
+        branches = sum(1 for line in new_lines if BRANCH_LINE_RE.match(line))
+        defs = sum(1 for line in new_lines if DEF_LINE_RE.match(line))
+        if branches >= BRANCH_PILEUP and defs == 0:
+            out.append({"code": "branch_pileup", "severity": "warn",
+                        "message": f"同一处新增 {branches} 个分支且没有新增函数，"
+                                   "像是把特例塞进老路径；先抽成模型/状态机",
+                        "path": fd.path, "start_line": h.new_start,
+                        "existing_code": ""})
+    for i, (ln, text) in enumerate(added):
+        if not re.match(r"\s*(?:async\s+)?def\s+\w+\s*\(", text):
+            continue
+        body: List[str] = []
+        for _, nxt in added[i + 1:]:
+            stripped = nxt.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not nxt.startswith((" ", "\t")):
+                break
+            body.append(stripped)
+            if len(body) >= 4:
+                break
+        if len(body) == 1 and WRAPPER_RE.fullmatch(body[0]):
+            out.append({"code": "thin_wrapper", "severity": "info",
+                        "message": "只做转发的薄包装（没有新增语义），调用方直接用原函数",
+                        "path": fd.path, "start_line": ln, "existing_code": text.strip()})
+    return out
+
+
+def _comment_findings(added: List[Tuple[int, str]]) -> List[Dict[str, Any]]:
+    """抑制器与辩解注释：只报新增行，白名单内的放过。"""
+    out: List[Dict[str, Any]] = []
+    for ln, text in added:
+        stripped = text.strip()
+        if not stripped:
+            continue
+        kept = bool(WHITELIST_COMMENT_RE.search(stripped))
+        if SUPPRESSION_RE.search(stripped) and not kept \
+                and not SUPPRESSION_CODED_RE.search(stripped):
+            out.append({"code": "suppression_no_reason", "severity": "warn",
+                        "message": "抑制器没写错误码也没写理由（白名单外的抑制器按缺陷处理）",
+                        "path": "", "start_line": ln, "existing_code": stripped})
+        if COMMENT_LINE_RE.match(text) and len(stripped) > LONG_COMMENT \
+                and JUSTIFY_RE.search(stripped):
+            out.append({"code": "long_justification", "severity": "info",
+                        "message": "长辩解注释：能写成结构约束就别写成散文",
+                        "path": "", "start_line": ln, "existing_code": stripped})
+    return out
+
+
 def _check_file(fd: FileDiff, root: Path, rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """对"新增行"跑确定性检查。行号直接来自 diff，天然可锚定。"""
     findings: List[Dict[str, Any]] = []
@@ -619,6 +716,10 @@ def _check_file(fd: FileDiff, root: Path, rules: List[Dict[str, Any]]) -> List[D
         if f["code"] == "debug_print" and _is_cli_path(f["path"]):
             f["severity"] = "info"
             f["message"] = "CLI/脚本入口的 print（按规则降为 info）"
+    findings.extend(_struct_findings(fd, root, added))
+    for f in _comment_findings(added):      # 注释审计只按行判，补回文件路径
+        f["path"] = fd.path
+        findings.append(f)
     return findings
 
 
@@ -667,6 +768,77 @@ def drop_unfounded(findings: List[Dict[str, Any]], diffs: Dict[str, FileDiff]
             dropped.append({**f, "drop_reason": "evidence_not_in_diff"}); continue
         kept.append(f)
     return kept, dropped
+
+
+# ── 语义评审（llm_review）的证据门槛
+# 协议引自 pstack 的 interrogate（cursor/plugins, MIT）：adversary 的每条发现必须带
+# 可复现的命令与输出，主线程重跑后才算数；没有证据的结论一律丢。这里把“重跑”
+# 做成显式开关（rerun_proof），默认只做字段门槛，未重跑的结论标 soft、不进 verdict。
+PROOF_COMMAND_LIMIT = 500
+PROOF_OUTPUT_LIMIT = 4000
+PROOF_MATCH_CHARS = 120
+
+
+def _proof_missing(finding: Dict[str, Any]) -> bool:
+    proof = finding.get("proof")
+    if not isinstance(proof, dict):
+        return True
+    return (not str(proof.get("command") or "").strip()
+            or not str(proof.get("output") or "").strip())
+
+
+def _rerun_proof(root: Path, proof: Dict[str, Any], timeout_s: int
+                 ) -> Tuple[bool, str, str]:
+    """在 repo 内重跑证明命令。不做 shell 展开，避免模型塞管道/重定向。"""
+    import shlex
+    cmd = str(proof.get("command") or "")[:PROOF_COMMAND_LIMIT]
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return False, "proof_command_unparsable", ""
+    if not argv:
+        return False, "proof_command_unparsable", ""
+    try:
+        r = subprocess.run(argv, cwd=str(root), capture_output=True, text=True,
+                           timeout=max(1, int(timeout_s)))
+    except subprocess.TimeoutExpired:
+        return False, "proof_timeout", ""
+    except (OSError, subprocess.SubprocessError):
+        return False, "proof_run_failed", ""
+    out = (r.stdout or "") + (r.stderr or "")
+    want = _norm(proof.get("output"))[:PROOF_MATCH_CHARS]
+    if want and want not in _norm(out):
+        return False, "not_reproduced", out[:PROOF_OUTPUT_LIMIT]
+    return True, "", out[:PROOF_OUTPUT_LIMIT]
+
+
+def proof_gate(findings: List[Dict[str, Any]], root: Optional[Path] = None,
+               rerun: bool = False, timeout_s: int = 60
+               ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """按“发现必须被运行证明”过滤语义发现。
+
+    返回 (kept, dropped, unverified)。kept 已按需标 proof.verified；
+    unverified 是没重跑但字段齐全的，调用方应标 soft、不计入 verdict。
+    """
+    kept: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    unverified: List[Dict[str, Any]] = []
+    for f in findings:
+        if f.get("origin") != "llm":
+            kept.append(f)
+            continue
+        if _proof_missing(f):
+            dropped.append({**f, "drop_reason": "no_proof"})
+            continue
+        if root is not None and rerun:
+            ok, reason, out = _rerun_proof(root, f["proof"], timeout_s)
+            if not ok:
+                dropped.append({**f, "drop_reason": reason, "proof_output": out})
+                continue
+            kept.append({**f, "proof": {**f["proof"], "verified": True}})
+        else:
+            unverified.append(f)
+    return kept, dropped, unverified
 
 
 def _in_daemonic_process() -> bool:
@@ -880,6 +1052,12 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
         llm_note = "未配置 llm_review 回调（0 token 模式，仅确定性检查）"
 
     findings, dropped = drop_unfounded(findings + extras, diffs)
+    proof_rerun = bool(params.get("rerun_proof"))
+    findings, proof_dropped, unverified = proof_gate(
+        findings, root, proof_rerun, int(params.get("proof_timeout_s") or 60))
+    dropped = list(dropped) + proof_dropped
+    for f in unverified:                    # 字段齐但没重跑：保留可读，不进 verdict
+        f["soft"] = True
     anchored = [anchor(f, diffs[f["path"]], root) for f in findings
                 if f.get("path") in diffs and f.get("origin") != "llm"]
     anchored += [anchor(f, diffs[f["path"]], root) for f in findings
@@ -891,9 +1069,10 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
 
     anchored.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
                                  f.get("code") or ""))
-    counts = {"error": sum(1 for f in anchored if f["severity"] == "error"),
-              "warn": sum(1 for f in anchored if f["severity"] == "warn"),
-              "info": sum(1 for f in anchored if f["severity"] == "info")}
+    hard = [f for f in anchored if not f.get("soft")]
+    counts = {"error": sum(1 for f in hard if f["severity"] == "error"),
+              "warn": sum(1 for f in hard if f["severity"] == "warn"),
+              "info": sum(1 for f in hard if f["severity"] == "info")}
     verdict = "fail" if counts["error"] else ("suspect" if counts["warn"] else "pass")
     unanchored = sum(1 for f in anchored if not f["start_line"])
 
@@ -905,6 +1084,10 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
     if not files:
         note_parts.append("没有变更（工作区干净、基线为空，或时间窗内没有提交）")
     note_parts.append(llm_note)
+    if proof_dropped or unverified:
+        note_parts.append(
+            f"语义结论证据门槛：丢弃 {len(proof_dropped)} 条（无证明/未复现），"
+            f"{len(unverified)} 条未重跑（soft，不计 verdict）")
 
     return {
         "ok": True, "action": "review", "mode": mode,
@@ -922,6 +1105,11 @@ def review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Dict
         "stats": {"files": len(files), "reviewed": len(kept),
                   "groups": len(groups), "findings": len(anchored),
                   "dropped": len(dropped), "unanchored": unanchored,
+                  "proof": {"rerun": proof_rerun,
+                            "verified": sum(1 for f in anchored
+                                            if (f.get("proof") or {}).get("verified")),
+                            "unverified": len(unverified),
+                            "dropped": len(proof_dropped)},
                   "group_workers": workers,
                   "group_executor": group_executor,
                   "process_start_method": process_start_method,
@@ -1035,6 +1223,12 @@ def review_group(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     elif llm:
         note = "llm_review 不是可调用对象"
     kept, dropped = drop_unfounded(findings, diffs)
+    kept, proof_dropped, unverified = proof_gate(
+        kept, root, bool(params.get("rerun_proof")),
+        int(params.get("proof_timeout_s") or 60))
+    dropped = list(dropped) + proof_dropped
+    for f in unverified:
+        f["soft"] = True
     anchored = [anchor(f, diffs[f["path"]], root) for f in kept]
     anchored.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
                                  f.get("code") or ""))
@@ -1042,9 +1236,10 @@ def review_group(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         f["where"] = f"{f['path']}:{f['start_line']}" if f["start_line"] else f["path"]
         f["evidence"] = {"existing_code": f.get("existing_code", ""),
                          "anchor": f.get("anchor")}
-    counts = {"error": sum(1 for f in anchored if f["severity"] == "error"),
-              "warn": sum(1 for f in anchored if f["severity"] == "warn"),
-              "info": sum(1 for f in anchored if f["severity"] == "info")}
+    hard = [f for f in anchored if not f.get("soft")]
+    counts = {"error": sum(1 for f in hard if f["severity"] == "error"),
+              "warn": sum(1 for f in hard if f["severity"] == "warn"),
+              "info": sum(1 for f in hard if f["severity"] == "info")}
     return {"ok": True, "action": "group", "group_id": params.get("group_id"),
             "mode": mode, "files": sorted(want), "commits": commits,
             "findings": anchored, "dropped": dropped, "counts": counts,
@@ -1137,6 +1332,17 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         notes.append(f"评审分片重复：{dup_result_ids}")
     if unexpected_ids:
         notes.append(f"评审分片不在计划中：{unexpected_ids}")
+    proof_dropped: List[Dict[str, Any]] = []
+    kept_all: List[Dict[str, Any]] = []
+    for f in findings:
+        if f.get("origin") == "llm" and _proof_missing(f):
+            proof_dropped.append({**f, "drop_reason": "no_proof"})
+        else:
+            kept_all.append(f)
+    findings = kept_all
+    dropped.extend(proof_dropped)
+    if proof_dropped:
+        notes.append(f"语义结论缺证明已丢弃：{len(proof_dropped)} 条")
     seen, uniq = set(), []
     for f in findings:
         key = (f.get("code"), f.get("path"), f.get("start_line"))
@@ -1161,9 +1367,10 @@ def merge_review(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                      "existing_code": "", "soft": False})
     uniq.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
                              f.get("code") or ""))
-    counts = {"error": sum(1 for f in uniq if f["severity"] == "error"),
-              "warn": sum(1 for f in uniq if f["severity"] == "warn"),
-              "info": sum(1 for f in uniq if f["severity"] == "info")}
+    hard = [f for f in uniq if not f.get("soft")]
+    counts = {"error": sum(1 for f in hard if f["severity"] == "error"),
+              "warn": sum(1 for f in hard if f["severity"] == "warn"),
+              "info": sum(1 for f in hard if f["severity"] == "info")}
     verdict = "fail" if counts["error"] else ("suspect" if counts["warn"] else "pass")
     return {"ok": True, "action": "merge", "mode": params.get("mode") or "",
             "verdict": verdict, "decision": verdict, "counts": counts,
