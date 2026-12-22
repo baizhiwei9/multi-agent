@@ -63,6 +63,68 @@ def _result_summary(result: Any, limit: int = 180) -> str:
     return str(result or "")[:limit]
 
 
+_ARTIFACT_SUFFIXES = {
+    ".md", ".markdown", ".txt", ".html", ".htm", ".pdf", ".png", ".jpg",
+    ".jpeg", ".webp", ".gif", ".csv", ".json", ".xlsx", ".xls", ".docx",
+    ".pptx", ".zip",
+}
+
+
+def _artifact_roots() -> List[Path]:
+    """允许下载的输出根：工作区以及当前面板工作目录。
+
+    任务返回的文件路径不可信，不能直接拿来做任意文件下载。
+    """
+    raw = os.environ.get("MULTI_AGENT_ARTIFACT_ROOTS", "").strip()
+    candidates: List[str] = raw.split(os.pathsep) if raw else [
+        "/data/dsh/home/.dsh-qqbot/workspace",
+        str(Path.cwd()),
+    ]
+    roots: List[Path] = []
+    for value in candidates:
+        try:
+            path = Path(value).expanduser().resolve()
+        except OSError:
+            continue
+        if path.is_dir() and path not in roots:
+            roots.append(path)
+    return roots
+
+
+def _artifact_allowed(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    for root in _artifact_roots():
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def _walk_artifact_paths(value: Any, prefix: str = "") -> List[tuple[str, Path]]:
+    found: List[tuple[str, Path]] = []
+    if isinstance(value, str):
+        text = value.strip()
+        if (len(text) <= 1024 and "\n" not in text
+                and Path(text).suffix.lower() in _ARTIFACT_SUFFIXES):
+            try:
+                path = Path(text).expanduser()
+            except OSError:
+                path = None
+            if path is not None and _artifact_allowed(path):
+                found.append((prefix, path.resolve()))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            found.extend(_walk_artifact_paths(item, f"{prefix}.{key}".strip(".")))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            found.extend(_walk_artifact_paths(item, f"{prefix}[{index}]"))
+    return found
+
+
 _CHAIN_ALIASES = {
     "AI 算力链": ("ai算力链", "ai算力", "算力链", "算力", "ai-compute"),
     "人形机器人链": ("人形机器人链", "人形机器人", "机器人链", "humanoid-robot"),
@@ -141,6 +203,10 @@ def _inject_generic_orch_params(nodes: Dict[str, Dict[str, Any]],
         if mapped:
             params["series"] = mapped
     skip = {"ok", "error", "capability", "action", "status", "round", "task_id"}
+    # 产业链各层研究员的 facts 必须由各自的证据/检索提供，不能让
+    # upstream 的 facts 顺着通用注入串到 midstream/valuation。
+    if str(node.get("capability") or "").startswith("chain_scope/"):
+        skip.add("facts")
     for other in nodes.values():
         if other is node:
             continue
@@ -538,13 +604,75 @@ class PanelState:
                 "live_agents": live_agents,
                 "catalog": catalog,
                 "dispatchable_actions": dispatchable_catalog(catalog),
-                "orchestrations": list(self._orchestrations.values())[-50:],
+                "orchestrations": self._orchestration_views(),
                 "registered_teams": list(self._registered_teams),
                 "state": {"ok": not bool(self._state_error),
                           "error": self._state_error,
                           "path": str(self.state_path)},
                 "cost": cost,
             }
+
+    def _orchestration_artifact_files(self, run: Dict[str, Any]) -> List[tuple[str, str, Path]]:
+        files: List[tuple[str, str, Path]] = []
+        seen = set()
+        for nid, node in (run.get("nodes") or {}).items():
+            for key, path in _walk_artifact_paths((node or {}).get("result")):
+                marker = str(path)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                files.append((str(nid), key, path))
+        return files
+
+    def _orchestration_artifacts(self, run: Dict[str, Any]) -> List[Dict[str, Any]]:
+        rid = str(run.get("id") or "")
+        app = quote(self.profile.name)
+        rows: List[Dict[str, Any]] = []
+        output = str(run.get("output") or "")
+        if output.strip():
+            rows.append({"name": "report.md", "label": "下载报告",
+                         "kind": "markdown", "size": len(output.encode()),
+                         "href": f"/api/orchestration/{quote(rid)}/report?app={app}"})
+        for index, (nid, key, path) in enumerate(
+                self._orchestration_artifact_files(run)):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            rows.append({"name": path.name, "label": f"下载 {path.name}",
+                         "kind": path.suffix.lstrip(".") or "file",
+                         "node": nid, "key": key, "size": size,
+                         "href": (f"/api/orchestration/{quote(rid)}/artifact"
+                                  f"?app={app}&index={index}")})
+        return rows
+
+    def _orchestration_views(self) -> List[Dict[str, Any]]:
+        views: List[Dict[str, Any]] = []
+        for run in list(self._orchestrations.values())[-50:]:
+            view = dict(run)
+            view["artifacts"] = self._orchestration_artifacts(run)
+            views.append(view)
+        return views
+
+    def get_orchestration(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            run = self._orchestrations.get(str(run_id))
+            return copy.deepcopy(run) if run else None
+
+    def orchestration_artifact_path(self, run_id: str,
+                                    index: Any) -> Optional[Path]:
+        with self._lock:
+            run = self._orchestrations.get(str(run_id))
+            if run is None:
+                return None
+            try:
+                idx = int(index)
+            except (TypeError, ValueError):
+                return None
+            files = self._orchestration_artifact_files(run)
+            if idx < 0 or idx >= len(files):
+                return None
+            return files[idx][2]
 
     def _busy_by_role(self, hub: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         busy: Dict[str, Dict[str, Any]] = {}

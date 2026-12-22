@@ -442,6 +442,23 @@ def test_generic_injection_keeps_chain_plan_wrapper():
     assert params["plan"] is plan_result
 
 
+def test_orchestration_artifacts_and_report_links(tmp_path, monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT_ARTIFACT_ROOTS", str(tmp_path))
+    report_file = tmp_path / "meeting_signal.png"
+    report_file.write_bytes(b"\x89PNG\r\n")
+    run = {
+        "id": "orch-artifacts", "output": "# Report\n\ncontent",
+        "nodes": {"render": {"result": {"png": str(report_file)}}},
+    }
+    st = _state(tmp_path, RecordingHub())
+    arts = st._orchestration_artifacts(run)
+    assert arts[0]["label"] == "下载报告"
+    assert arts[0]["href"].endswith("/report?app=t")
+    assert any(a["name"] == "meeting_signal.png"
+               and a["href"].endswith("/artifact?app=t&index=0") for a in arts)
+    assert st._orchestration_artifact_files(run)[0][2] == report_file.resolve()
+
+
 # ---------------- 模板直派 / 无模板分波执行 ----------------
 
 def test_template_path_dispatches_directly_without_split(tmp_path):

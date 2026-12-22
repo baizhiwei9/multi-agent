@@ -277,6 +277,12 @@ async function api(path, body) {
   return d;
 }
 
+function panelHref(href) {
+  if (!href) return "";
+  const sep = href.includes("?") ? "&" : "?";
+  return (BASE || "") + href + (TOKEN ? sep + "token=" + encodeURIComponent(TOKEN) : "");
+}
+
 function metric(v, k, cls) {
   return `<div class="metric"><b class="${cls || ""}">${esc(v)}</b><span>${esc(k)}</span></div>`;
 }
@@ -646,6 +652,11 @@ function renderOrchestrations(d) {
     }).join("");
     const merged = r.merge || {};
     const src = r.mode === "template" ? "模板直派" : (r.plan_source || "");
+    const artifactLinks = (r.artifacts || []).map(a => {
+      const href = panelHref(a.href || "");
+      if (!href) return "";
+      return `<a class="navlink" href="${esc(href)}" target="_blank">${esc(a.label || a.name || "下载")}</a>`;
+    }).filter(Boolean).join(" ");
     return `<div class="card" id="${esc(r.id)}" style="margin-top:6px">
       <h3>${esc(r.goal || r.id)} <code class="muted">${esc(r.id)}</code>
         <span class="chip">${esc(r.state || "")}</span>
@@ -657,6 +668,7 @@ function renderOrchestrations(d) {
       ${r.persistence_error ? `<div class="bad">状态落盘失败：${esc(r.persistence_error)}</div>` : ""}
       ${nodeRows ? `<table style="margin-top:6px"><thead><tr><th>节点</th><th>能力/动作</th><th>状态</th></tr></thead><tbody>${nodeRows}</tbody></table>` : ""}
       ${r.output ? `<details style="margin-top:6px" open><summary>归并结果（${esc(merged.source || "")}）</summary><pre style="white-space:pre-wrap">${esc(r.output)}</pre></details>` : ""}
+      ${artifactLinks ? `<div class="sub" style="margin-top:6px">输出文件：${artifactLinks}</div>` : ""}
     </div>`;
   }).join("");
 }
