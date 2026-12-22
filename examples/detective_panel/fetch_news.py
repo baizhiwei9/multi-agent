@@ -13,7 +13,7 @@
 数据源（全是公开接口，无需 Key）：
 
     · 新浪财经 7x24   zhibo.sina.com.cn（宏观 + 市场快讯，主力源，可翻页）
-    · 央视新闻联播    akshare `news_cctv`（政策口径最硬的宏观通稿）
+    · 央视新闻联播    akshare `news_cctv` / `alternative_news_cctv`（政策口径最硬的宏观通稿）
 
 单源失败只记 meta.errors，不影响其他源；一条都拿不到才非零退出。
 
@@ -101,7 +101,7 @@ def fetch_sina(pages: int = 2, page_size: int = 100,
 # ───────────────────────────────────────────── 2. 央视（宏观政策口径）
 def fetch_cctv(days: int = 3,
                since: Optional[datetime] = None) -> List[Dict[str, Any]]:
-    """央视新闻联播文字稿（akshare news_cctv）。日期按天回溯，拿不到就跳过。
+    """央视新闻联播文字稿（akshare news_cctv / alternative_news_cctv）。日期按天回溯，拿不到就跳过。
 
     给了 `since` 就只收不早于那天的通稿（"搜哪天"要能卡住，别把去年的带进来）。
     """
@@ -110,6 +110,11 @@ def fetch_cctv(days: int = 3,
     except Exception as exc:        # noqa: BLE001
         raise RuntimeError(f"akshare 不可用：{type(exc).__name__}: {exc}") from exc
 
+    # akshare 1.20.45 起 news_cctv 改名为 alternative_news_cctv：旧名优先，缺失回落新名
+    fn = getattr(ak, "news_cctv", None) or getattr(ak, "alternative_news_cctv", None)
+    if fn is None:
+        raise RuntimeError("akshare 无 news_cctv / alternative_news_cctv 接口")
+
     floor = since.strftime("%Y%m%d") if since is not None else ""
     items: List[Dict[str, Any]] = []
     for offset in range(max(1, days)):
@@ -117,7 +122,7 @@ def fetch_cctv(days: int = 3,
         if floor and day < floor:
             continue
         try:
-            df = ak.news_cctv(date=day)
+            df = fn(date=day)
         except Exception:           # noqa: BLE001 - 单日失败不影响其它天
             continue
         if df is None or getattr(df, "empty", True):
