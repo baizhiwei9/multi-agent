@@ -64,8 +64,33 @@ def test_probe_stable_mapping_is_cone(monkeypatch):
     out = pc.probe({"id": "a", "port": 0, "timeout": 0.1,
                     "servers": [["127.0.0.1", 1], ["127.0.0.1", 2]]})
     assert out["ok"] is True and out["symmetric_hint"] is False
+    assert out["multi_egress"] is False
     assert out["nat_type"] == "cone" and out["verdict"] == "pass"
     assert out["can_punch"] is True
+
+
+def test_probe_multi_egress_ip_is_not_symmetric(monkeypatch):
+    """端口一致、只有出口 IP 不同：多出口/NAT 地址池，不是对称 NAT。"""
+    seq = iter([("1.2.3.4", 50000), ("5.6.7.8", 50000)])
+    monkeypatch.setattr(pc, "stun_bind",
+                        lambda sock, server, timeout=3.0: next(seq))
+    out = pc.probe({"id": "a", "port": 0, "timeout": 0.1,
+                    "servers": [["127.0.0.1", 1], ["127.0.0.1", 2]]})
+    assert out["ok"] is True
+    assert out["symmetric_hint"] is False
+    assert out["multi_egress"] is True
+    assert out["nat_type"] == "cone" and out["verdict"] == "pass"
+    assert out["can_punch"] is True
+    assert any("多个公网出口" in n for n in out["notes"])
+
+
+def test_assess_multi_egress_endpoint_still_passes():
+    out = pc.assess({"a": {"mapped": ["1.2.3.4", 50000], "symmetric_hint": False,
+                            "nat_type": "cone", "multi_egress": True},
+                     "b": _endpoint(("5.6.7.8", 50001), False, "cone")})
+    assert out["verdict"] == "pass" and out["can_punch"] is True
+    assert out["endpoints"]["a"]["multi_egress"] is True
+    assert any("多个公网出口" in r for r in out["reasons"])
 
 
 def test_probe_no_stun_is_not_ok(monkeypatch):
