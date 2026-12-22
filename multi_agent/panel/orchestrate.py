@@ -23,7 +23,7 @@ from ..integrations import llm
 from ..plan_graph import validate as validate_plan
 
 MAX_NODES = 12
-MAX_WAVES = 6
+MAX_WAVES = 8
 MAX_WIDTH = 8
 
 Planner = Callable[[str, str], Dict[str, Any]]
@@ -261,7 +261,7 @@ PARSER_SYSTEM = """你是任务编排规划器。只输出一个 JSON 对象，�
 硬规则：
 1. 只能从给定能力目录里选择 capability/action，不能编造。
 2. 依赖只能引用已有节点，不能成环；无依赖的节点会并行执行。
-3. 节点数不超过 12，最多 6 层依赖，单层不超过 8 个。
+3. 节点数不超过 12，最多 8 层依赖，单层不超过 8 个。
 4. params 写该能力/动作真正需要的参数；并行节点依赖为空，收口节点依赖前面节点。
 5. 只输出 JSON，node 只保留 id/capability/action/params/blocked_by，不要写 question、produces、accept、refute、reproducibility、check。
 """
