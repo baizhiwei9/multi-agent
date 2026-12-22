@@ -26,6 +26,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -1534,6 +1535,83 @@ def _preview(repo: Path, params: Dict[str, Any]) -> int:
     return 0
 
 
+# ── 审查时的“要不要开大模型”选项
+# 交互终端未指定时先问一句；CI/非交互默认不开（不阻塞、0 token）。
+LLM_MODE_ENV = "MULTI_AGENT_REVIEW_LLM"      # on / off / ask，供非交互环境固定默认
+SEMANTIC_SYSTEM = (
+    "你是代码评审的对抗者。只报你能用运行证明的问题，不报风格、命名、结构偏好。"
+    "每条必须给出 proof.command（在被审仓根目录可直接执行）与 proof.output（实际输出片段）。"
+    "没有证据就不要报。输出 JSON 数组，字段：path, start_line, severity(error|warn|info), "
+    "code, message, existing_code, proof{command,output}。没有发现问题返回 []。")
+
+
+def _llm_mode(args: Any) -> str:
+    """返回 on/off/ask：显式参数 > 环境变量 > 交互终端(ask) > 默认 off。"""
+    if getattr(args, "llm", False):
+        return "on"
+    if getattr(args, "no_llm", False):
+        return "off"
+    env = (os.environ.get(LLM_MODE_ENV) or "").strip().lower()
+    if env in ("on", "off", "ask"):
+        return env
+    try:
+        return "ask" if sys.stdin.isatty() and sys.stdout.isatty() else "off"
+    except (AttributeError, ValueError):
+        return "off"
+
+
+def _ask_llm(stdin: Any = None, out: Any = None) -> bool:
+    """交互选项：默认 1（不开）。EOF/空输入/直接回车都按默认。"""
+    in_stream = stdin if stdin is not None else sys.stdin
+    out_stream = out if out is not None else sys.stderr
+    out_stream.write(
+        "审查模式：\n"
+        "  [1] 只用确定性规则（0 token，默认）\n"
+        "  [2] 开大模型增强（语义评审；每条结论要有可复现证据，会吃 token）\n"
+        "选择 [1/2]（回车=1）: ")
+    out_stream.flush()
+    try:
+        ans = str(in_stream.readline() or "").strip()
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    return ans == "2"
+
+
+def _semantic_chunks(diffs: Dict[str, FileDiff], limit_chars: int = 6000) -> str:
+    parts: List[str] = []
+    for path, fd in diffs.items():
+        rows = [text for _, text in fd.added()][:200]
+        if rows:
+            parts.append(f"### {path}\n" + "\n".join(rows))
+    return "\n\n".join(parts)[:limit_chars]
+
+
+def _parse_json_array(text: Any) -> List[Dict[str, Any]]:
+    raw = str(text or "")
+    start, end = raw.find("["), raw.rfind("]")
+    if start < 0 or end <= start:
+        return []
+    try:
+        data = json.loads(raw[start:end + 1])
+    except ValueError:
+        return []
+    return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+
+def _make_llm_review() -> Callable[[Dict[str, Any], Dict[str, FileDiff]], List[Dict[str, Any]]]:
+    """构造 llm_review 回调；模型出错就叫，不静默退回确定性检查。"""
+    from . import llm as llm_mod            # 局部导入：不开增强时不加载模型层
+
+    def caller(_group: Dict[str, Any], diffs: Dict[str, FileDiff]) -> List[Dict[str, Any]]:
+        prompt = _semantic_chunks(diffs) + "\n\n按上面的规则输出 JSON 数组。"
+        out = llm_mod.chat({"prompt": prompt, "system": SEMANTIC_SYSTEM,
+                            "caller": "reviewer/review"})
+        if out.get("degraded") or not out.get("ok"):
+            raise RuntimeError(out.get("reason") or "模型调用失败")
+        return [f for f in _parse_json_array(out.get("text")) if f.get("path")]
+    return caller
+
+
 def _main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI：`--repo` 可重复（一次扫多个仓），`--today`/`--since` 扫时间窗内的提交。"""
     import argparse
@@ -1560,6 +1638,14 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--start-method", default="spawn",
                     choices=["spawn", "fork", "forkserver"],
                     help="进程池启动方式（默认 spawn，避免多线程 fork 告警）")
+    mode_group = ap.add_mutually_exclusive_group()
+    mode_group.add_argument("--llm", action="store_true",
+                            help="开大模型增强（语义评审；每条结论需带 proof）")
+    mode_group.add_argument("--no-llm", action="store_true",
+                            help="只用确定性规则（CI 默认）")
+    ap.add_argument("--ask-llm", action="store_true", help="交互询问是否开增强")
+    ap.add_argument("--rerun-proof", action="store_true",
+                    help="重跑模型给的证明命令，对得上才计入 verdict（默认只标 soft）")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     repos = [Path(x) for x in (args.repo or ["."])]
@@ -1578,6 +1664,22 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
     if args.session:
         params["session_path"] = args.session
+
+    llm_mode = "ask" if args.ask_llm else _llm_mode(args)
+    if llm_mode == "ask":
+        llm_mode = "on" if _ask_llm() else "off"
+    if llm_mode == "on":
+        from . import llm as llm_mod
+        info = llm_mod.status()
+        if not info.get("ready_profiles"):
+            print("没有可用的模型端点：" + str(info.get("hint") or ""), file=sys.stderr)
+            print("要么配好 config/llm.json / LLM_TOKEN，要么加 --no-llm 只跑确定性检查。",
+                  file=sys.stderr)
+            return 2
+        params["llm_review"] = _make_llm_review()
+        params["rerun_proof"] = bool(args.rerun_proof)
+        print("已开大模型增强：语义结论必须带 proof；未加 --rerun-proof 时标 soft、不计 verdict。",
+              file=sys.stderr)
 
     exit_code = 0
     collected: List[Dict[str, Any]] = []
