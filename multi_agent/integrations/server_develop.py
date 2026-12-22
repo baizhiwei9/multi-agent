@@ -760,6 +760,12 @@ def run_server_develop(
             round_rec["feedback"] = feedback
             run["phase"] = "rework"
             emit()
+            # 把本轮结束状态提交为下一轮基线。否则返工把文件改回原样时，
+            # 相对初始基线的累计差异为空，会被误判「开发没有产生任何文件改动」
+            # （#199 合入后 test_rework_loop 即因此挂掉）。commit 失败不阻断流程。
+            _git(work_repo, "add", "-A")
+            _git(work_repo, "commit", "-q", "-m",
+                 f"server-develop: round {round_no} checkpoint")
         if passed:
             run.update({"ok": True, "status": "publishing", "phase": "publish"})
             graph_info = GRAPH.write_call_graph(run, str(out))

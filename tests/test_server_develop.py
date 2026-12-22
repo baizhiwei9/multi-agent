@@ -146,7 +146,16 @@ def test_rework_loop_sends_findings_back_and_publishes_only_after_pass(tmp_path)
         developer_factory=factory,
     )
     assert len(made) == 1, result
-    assert result["status"] == "published" and result["ok"] is True
+    assert result["status"] == "published" and result["ok"] is True, {
+        "status": result.get("status"), "ok": result.get("ok"),
+        "phase": result.get("phase"), "error": result.get("error"),
+        "rounds": [{"round": r.get("round"), "passed": r.get("passed"),
+                    "decision": r.get("decision"),
+                    "dev_error": (r.get("dev") or {}).get("error"),
+                    "review": (r.get("review") or {}).get("verdict"),
+                    "test": (r.get("test") or {}).get("verdict")}
+                   for r in (result.get("rounds") or [])],
+    }
     assert [r["round"] for r in result["rounds"]] == [1, 2]
     first, second = result["rounds"]
     assert first["passed"] is False
