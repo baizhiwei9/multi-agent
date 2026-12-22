@@ -36,6 +36,24 @@ def test_thin_wrapper_is_flagged(tmp_path):
     assert "thin_wrapper" in [f["code"] for f in _check_file(fd, tmp_path, [])]
 
 
+def test_unrelated_ifs_are_not_branch_pileup(tmp_path):
+    """if/else 与另一个 if 不相干，不能当成三路特例堆积。"""
+    (tmp_path / "a.py").write_text("x = 0\n", encoding="utf-8")
+    fd = _fd("a.py", ["if a:", "    x = 1", "else:", "    x = 2", "if b:", "    x = 3"])
+    assert "branch_pileup" not in [f["code"] for f in _check_file(fd, tmp_path, [])]
+
+
+def test_suppression_inside_string_or_doc_is_not_flagged(tmp_path):
+    """规则定义/文档里的字面量不是注释，不能报。"""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    fd = _fd("a.py", ['PATTERN = re.compile(r"# noqa")'])
+    assert "suppression_no_reason" not in [f["code"] for f in _check_file(fd, tmp_path, [])]
+
+    (tmp_path / "a.md").write_text("- 说明\n", encoding="utf-8")
+    md = _fd("a.md", ["- `# noqa` / `eslint-disable` 没写理由"])
+    assert "suppression_no_reason" not in [f["code"] for f in _check_file(md, tmp_path, [])]
+
+
 def test_suppression_without_code_is_flagged(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     fd = _fd("a.py", ["x = 1  # noqa"])

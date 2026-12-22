@@ -97,6 +97,9 @@ SUPPRESSION_CODED_RE = re.compile(
     r"(?:noqa|nosec)\s*:\s*[A-Z]+\d+|type:\s*ignore\[|@ts-(?:ignore|expect-error)\s*\["
     r"|eslint-disable[^\n]*--\s*\S", re.I)
 COMMENT_LINE_RE = re.compile(r"^\s*(#|//|/\*|\*)")
+COMMENT_START_RE = re.compile(r"(#|//|/\*)")
+QUOTE_CHARS = "\"'`"
+AUDITED_SUFFIXES = CODE_SUFFIXES | {".sh", ".sql"}
 JUSTIFY_RE = re.compile(
     r"(important|do not remove|too risky|fine for now|works? for now"
     r"|不要删|别删|暂时这样|先这样|风险太大|以后再说|临时方案)", re.I)
@@ -620,12 +623,19 @@ def _struct_findings(fd: FileDiff, root: Path, added: List[Tuple[int, str]]) -> 
                     "existing_code": ""})
     for h in fd.hunks:
         new_lines = [line[1:] for line in h.lines if line[:1] == "+"]
-        branches = sum(1 for line in new_lines if BRANCH_LINE_RE.match(line))
         defs = sum(1 for line in new_lines if DEF_LINE_RE.match(line))
-        if branches >= BRANCH_PILEUP and defs == 0:
+        # 只看同一缩进上的分支链：if/else/if 这种不相干的分支不算，if/elif/else 才算
+        rows = [(len(line) - len(line.lstrip()), line)
+                for line in new_lines if BRANCH_LINE_RE.match(line)]
+        chain: List[str] = []
+        if rows:
+            base = min(indent for indent, _ in rows)
+            chain = [line for indent, line in rows if indent == base]
+        elifs = sum(1 for line in chain if re.match(r"\s*elif\b", line))
+        if len(chain) >= BRANCH_PILEUP and elifs >= 1 and defs == 0:
             out.append({"code": "branch_pileup", "severity": "warn",
-                        "message": f"同一处新增 {branches} 个分支且没有新增函数，"
-                                   "像是把特例塞进老路径；先抽成模型/状态机",
+                        "message": f"同一层新增 {len(chain)} 路分支（含 {elifs} 个 elif）"
+                                   "且没有新增函数，像是把特例塞进老路径；先抽成模型/状态机",
                         "path": fd.path, "start_line": h.new_start,
                         "existing_code": ""})
     for i, (ln, text) in enumerate(added):
@@ -648,11 +658,26 @@ def _struct_findings(fd: FileDiff, root: Path, added: List[Tuple[int, str]]) -> 
     return out
 
 
-def _comment_findings(added: List[Tuple[int, str]]) -> List[Dict[str, Any]]:
-    """抑制器与辩解注释：只报新增行，白名单内的放过。"""
+def _comment_span(text: str) -> Optional[str]:
+    """取出真正的注释部分：字符串、正则或反引号里的 #、// 不算注释。"""
+    m = COMMENT_START_RE.search(text)
+    if not m:
+        return None
+    if any(q in text[:m.start()] for q in QUOTE_CHARS):
+        return None
+    return text[m.start():]
+
+
+def _comment_findings(added: List[Tuple[int, str]], suffix: str) -> List[Dict[str, Any]]:
+    """抑制器与辩解注释：只报代码文件的新增行，白名单内的放过。"""
     out: List[Dict[str, Any]] = []
+    if suffix not in AUDITED_SUFFIXES:
+        return out
     for ln, text in added:
-        stripped = text.strip()
+        span = _comment_span(text)
+        if not span:
+            continue
+        stripped = span.strip()
         if not stripped:
             continue
         kept = bool(WHITELIST_COMMENT_RE.search(stripped))
@@ -661,8 +686,7 @@ def _comment_findings(added: List[Tuple[int, str]]) -> List[Dict[str, Any]]:
             out.append({"code": "suppression_no_reason", "severity": "warn",
                         "message": "抑制器没写错误码也没写理由（白名单外的抑制器按缺陷处理）",
                         "path": "", "start_line": ln, "existing_code": stripped})
-        if COMMENT_LINE_RE.match(text) and len(stripped) > LONG_COMMENT \
-                and JUSTIFY_RE.search(stripped):
+        if len(stripped) > LONG_COMMENT and JUSTIFY_RE.search(stripped):
             out.append({"code": "long_justification", "severity": "info",
                         "message": "长辩解注释：能写成结构约束就别写成散文",
                         "path": "", "start_line": ln, "existing_code": stripped})
@@ -717,7 +741,7 @@ def _check_file(fd: FileDiff, root: Path, rules: List[Dict[str, Any]]) -> List[D
             f["severity"] = "info"
             f["message"] = "CLI/脚本入口的 print（按规则降为 info）"
     findings.extend(_struct_findings(fd, root, added))
-    for f in _comment_findings(added):      # 注释审计只按行判，补回文件路径
+    for f in _comment_findings(added, suffix):   # 注释审计只按行判，补回文件路径
         f["path"] = fd.path
         findings.append(f)
     return findings
