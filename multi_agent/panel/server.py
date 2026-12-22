@@ -163,6 +163,10 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(200, {"ok": True, **workspace.snapshot()})
                 if path == "/api/panel":
                     return self._send(200, {"ok": True, **st.snapshot()})
+                if path.startswith("/api/task/"):
+                    task_id = path.split("/api/task/", 1)[1].strip()
+                    res = st.task_graph(task_id)
+                    return self._send(200 if res.get("ok") else 404, res)
                 if path == "/api/overview":
                     snap = st.snapshot()
                     return self._send(200, {"ok": True, "profile": snap["profile"],
@@ -199,7 +203,8 @@ def _make_handler(state: PanelState, token: Optional[str],
                     res = st.dispatch(str(body.get("role") or ""),
                                       str(body.get("action") or ""),
                                       body.get("params") or {},
-                                      str(body.get("agent") or ""))
+                                      str(body.get("agent") or ""),
+                                      str(body.get("model_kind") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/roles":
                     res = st.create_role(body)

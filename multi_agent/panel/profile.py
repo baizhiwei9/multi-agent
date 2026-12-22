@@ -135,6 +135,7 @@ class RoleEntry:
 class AgentEntry:
     id: str
     roles: List[str] = field(default_factory=list)
+    manager: str = ""                 # 团队负责人（接收团队派活、往下拆）
     title: str = ""
     model: Optional[str] = None
     skills: List[str] = field(default_factory=list)
@@ -145,6 +146,7 @@ class AgentEntry:
 
     def as_dict(self) -> Dict[str, Any]:
         return {"id": self.id, "title": self.title, "roles": list(self.roles),
+                "manager": self.manager,
                 "model": self.model, "skills": list(self.skills),
                 "knowledge": list(self.knowledge), "claim": dict(self.claim),
                 "endpoint": self.endpoint, "note": self.note}
@@ -157,11 +159,13 @@ class TaskTemplate:
     action: str
     title: str = ""
     agent: str = ""
+    model_kind: str = ""              # 可选：judge | think，派活前校验模型类型
     params: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
         return {"id": self.id, "title": self.title, "capability": self.capability,
-                "action": self.action, "agent": self.agent, "params": dict(self.params)}
+                "action": self.action, "agent": self.agent,
+                "model_kind": self.model_kind, "params": dict(self.params)}
 
 
 @dataclass
@@ -420,6 +424,7 @@ def _parse(raw: Dict[str, Any], source: str) -> Profile:
         claim["max_inflight"] = max(1, int(claim.get("max_inflight") or 1))
         prof.agents[aid] = AgentEntry(
             id=aid, roles=_str_list(item.get("roles"), f"agents.{aid}.roles"),
+            manager=str(item.get("manager") or ""),
             title=str(item.get("title") or aid),
             model=(str(item["model"]) if item.get("model") else None),
             skills=_str_list(item.get("skills"), f"agents.{aid}.skills"),
@@ -436,6 +441,7 @@ def _parse(raw: Dict[str, Any], source: str) -> Profile:
             id=str(item["id"]), capability=str(item["capability"]),
             action=str(item["action"]), title=str(item.get("title") or ""),
             agent=str(item.get("agent") or ""),
+            model_kind=str(item.get("model_kind") or "").lower(),
             params=dict(item.get("params") or {}),
         ))
     return prof
@@ -486,6 +492,8 @@ def _apply_overlay(prof: Profile, ov: Dict[str, Any]) -> None:
             id=aid,
             roles=_str_list(item.get("roles"), f"overlay.agents.{aid}.roles")
             or (base.roles if base else []),
+            manager=str(item.get("manager") if item.get("manager") is not None
+                        else (base.manager if base else "")),
             title=str(item.get("title") or (base.title if base else aid)),
             model=(str(item["model"]) if item.get("model") else (base.model if base else None)),
             skills=_str_list(item.get("skills"), f"overlay.agents.{aid}.skills")
@@ -511,6 +519,11 @@ def _validate(prof: Profile) -> None:
             _require(k in prof.knowledge, f"Agent {a.id} 引用未登记的知识库 {k!r}")
         if a.model:
             _require(a.model in prof.models, f"Agent {a.id} 引用未登记的模型档位 {a.model!r}")
+        if a.manager:
+            _require(a.manager in prof.roles,
+                     f"Agent {a.id} 的 manager {a.manager!r} 未在 roles 登记")
+            _require(a.manager in a.roles,
+                     f"Agent {a.id} 的 manager {a.manager!r} 不在自己的 roles 里")
 
     seen_owner: Dict[str, str] = {}
     for r in prof.roles.values():
@@ -552,6 +565,10 @@ def _validate(prof: Profile) -> None:
     for t in prof.tasks:
         if t.capability not in prof.roles:
             prof.warnings.append(f"任务模板 {t.id} 的 capability {t.capability!r} 没有对应角色")
+        if t.model_kind and t.model_kind not in MODEL_KINDS:
+            raise ProfileError(f"任务模板 {t.id} 的 model_kind 只能是 {'/'.join(MODEL_KINDS)}")
+        if t.agent and t.agent not in prof.agents:
+            raise ProfileError(f"任务模板 {t.id} 指向未登记的 Agent {t.agent!r}")
 
     if not prof.agents:
         prof.warnings.append("profile 里没有 Agent：面板只能看清单，不能派活")

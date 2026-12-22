@@ -129,6 +129,15 @@ class HubProbe:
             body["labels"] = merged
         return self._post("/v1/tasks", body)
 
+    def agents(self) -> Optional[List[Dict[str, Any]]]:
+        """在线 Agent 清单；没配/连不上返回 None，由调用方决定怎么提示。"""
+        if not self.configured or self.offline:
+            return None
+        try:
+            return list(self._get("/v1/agents").get("agents") or [])
+        except Exception:
+            return None
+
 
 class PanelState:
     """profile + 认领/派活状态 + Hub 快照。线程安全，单进程内存态 + JSON 落盘。"""
@@ -182,6 +191,7 @@ class PanelState:
                             if t.get("hub_task"))
             cost = collect_cost(app_name=prof.name, roles=prof.roles.keys(),
                                 task_ids=task_ids)
+            agents = [self._agent_view(a, hub, busy) for a in prof.agents.values()]
             return {
                 "profile": {"name": prof.name, "title": prof.title, "mode": prof.mode,
                             "kind": prof.kind, "description": prof.description,
@@ -193,7 +203,7 @@ class PanelState:
                         "agents_alive": sum(1 for a in hub["agents"] if a.get("alive")),
                         "tasks_running": sum(1 for t in hub["tasks"]
                                              if t.get("state") not in TERMINAL)},
-                "agents": [self._agent_view(a, hub, busy) for a in prof.agents.values()],
+                "agents": agents,
                 "roles": [self._role_view(r, hub, busy, activities)
                           for r in prof.roles.values()],
                 "skills": [s.as_dict() for s in prof.skills.values()],
@@ -203,6 +213,12 @@ class PanelState:
                 "templates": [t.as_dict() for t in prof.tasks],
                 "warnings": list(prof.warnings),
                 "activity": activities[:200],
+                "idle_agents": [{"id": a["id"], "title": a["title"],
+                                 "manager": a.get("manager") or "",
+                                 "roles": [r for r in a.get("roles") or []],
+                                 "model_kinds": a.get("model_kinds") or [],
+                                 "models": a.get("models") or []}
+                                for a in agents if a.get("alive") and a.get("idle")],
                 "cost": cost,
             }
 
@@ -216,6 +232,105 @@ class PanelState:
                 busy.setdefault(cap, t)
         return busy
 
+    def task_graph(self, task_id: str) -> Dict[str, Any]:
+        """一条派活（轮次）的 DAG：节点是 Hub 任务，边是 `_parent`。
+
+        面板派活带 `_round`；嵌套派活由 HubClient.submit 自动继承同一个 round
+        和 `_parent`。这样不管执行器内部怎么拆，图上都能看到「谁调用了谁」。
+        """
+        target_id = str(task_id or "").strip()
+        if not target_id:
+            return {"ok": False, "code": "bad_request", "error": "缺少任务 id"}
+        with self._lock:
+            hub = self.hub.snapshot()
+            tasks = list(hub.get("tasks") or [])
+            by_id = {str(t.get("id")): t for t in tasks if t.get("id")}
+            local = next((t for t in self._tasks
+                          if str(t.get("id")) == target_id
+                          or str(t.get("hub_task") or "") == target_id), None)
+            if target_id not in by_id and local and local.get("hub_task"):
+                target_id = str(local["hub_task"])
+            target = by_id.get(target_id)
+            if target is None:
+                if local is None:
+                    return {"ok": False, "code": "task_missing",
+                            "error": f"没有这个任务：{task_id!r}"}
+                return self._local_graph(local)
+
+            def p(t: Dict[str, Any]) -> Dict[str, Any]:
+                return t.get("params") if isinstance(t.get("params"), dict) else {}
+
+            round_id = str(p(target).get("_round") or target_id)
+            selected: Dict[str, Dict[str, Any]] = {
+                tid: t for tid, t in by_id.items()
+                if str(p(t).get("_round") or "") == round_id
+            }
+            selected[target_id] = target
+            # 把祖先链补上（子任务可能只有 _parent 而没有 round）。
+            queue = list(selected)
+            while queue:
+                cur = selected[queue.pop()]
+                parent_id = str(p(cur).get("_parent") or "")
+                if parent_id and parent_id in by_id and parent_id not in selected:
+                    selected[parent_id] = by_id[parent_id]
+                    queue.append(parent_id)
+            # 再把同 round 内已选中节点的后代补上。
+            changed = True
+            while changed:
+                changed = False
+                for tid, t in by_id.items():
+                    if tid in selected:
+                        continue
+                    if str(p(t).get("_parent") or "") in selected:
+                        selected[tid] = t
+                        changed = True
+
+            nodes: List[Dict[str, Any]] = []
+            edges: List[Dict[str, str]] = []
+            for tid, t in selected.items():
+                parent_id = str(p(t).get("_parent") or "")
+                params = p(t)
+                nodes.append({
+                    "id": tid, "capability": t.get("capability") or "",
+                    "action": t.get("action") or "",
+                    "state": t.get("state") or "",
+                    "agent_id": t.get("agent_id") or "",
+                    "parent": parent_id,
+                    "round": params.get("_round") or "",
+                    "created_iso": _iso(t.get("created")),
+                    "updated_iso": _iso(t.get("updated")),
+                    "summary": _result_summary(t.get("result")),
+                    "error": _result_summary(t.get("error")),
+                    "root": tid == target_id,
+                })
+                if parent_id and parent_id in selected:
+                    edges.append({"from": parent_id, "to": tid})
+            nodes.sort(key=lambda n: (0 if n["root"] else 1, n["created_iso"], n["id"]))
+            task_ids = {str(t.get("id")) for t in tasks if t.get("id")}
+            cost = collect_cost(app_name=self.profile.name,
+                                roles=self.profile.roles.keys(), task_ids=task_ids)
+            round_cost = next((r for r in cost.get("rounds") or []
+                               if str(r.get("round")) == round_id), None)
+            return {"ok": True, "task_id": target_id, "round": round_id,
+                    "nodes": nodes, "edges": edges, "cost": round_cost,
+                    "currency": cost.get("currency") or "CNY",
+                    "window_hours": cost.get("window_hours")}
+
+    def _local_graph(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        tid = str(task.get("id") or "")
+        node = {
+            "id": tid, "capability": task.get("capability") or "",
+            "action": task.get("action") or "", "state": task.get("state") or "",
+            "agent_id": task.get("agent_id") or "", "parent": "",
+            "round": task.get("round") or "",
+            "created_iso": _iso(task.get("created")), "updated_iso": "",
+            "summary": "", "error": _result_summary(task.get("error")),
+            "root": True,
+        }
+        return {"ok": True, "task_id": tid, "round": node["round"] or tid,
+                "nodes": [node], "edges": [], "cost": None, "currency": "CNY",
+                "window_hours": 0}
+
     def _agent_view(self, agent, hub: Dict[str, Any], busy: Dict[str, Any]) -> Dict[str, Any]:
         d = self.profile.agent_view(agent)
         live = next((a for a in hub.get("agents") or [] if a.get("agent_id") == agent.id), None)
@@ -223,6 +338,26 @@ class PanelState:
         d["alive"] = bool(live and live.get("alive"))
         d["claims"] = {r: c for r, c in self._claims.items()
                        if c.get("agent") == agent.id}
+        # 空闲不是只看进程在线：只在线的且手里没有「在跑/已认领」的角色，才叫可接活。
+        states = {}
+        kinds = set()
+        models: Dict[str, Dict[str, Any]] = {}
+        for name in agent.roles:
+            role = self.profile.roles.get(name)
+            if role is None:
+                continue
+            states[name] = ("busy" if name in busy
+                            else ("claimed" if name in self._claims else "idle"))
+            model = self.profile.effective_model(role)
+            if model is not None:
+                kinds.add(model.kind)
+                models[model.key] = {"key": model.key, "kind": model.kind,
+                                     "model": model.model}
+        d["role_states"] = states
+        d["model_kinds"] = sorted(kinds)
+        d["models"] = list(models.values())
+        d["idle"] = bool(d["alive"]) and bool(states) and all(
+            s == "idle" for s in states.values())
         return d
 
     def _activity_rows(self, hub_tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -321,7 +456,7 @@ class PanelState:
             return {"ok": True, "role": role_name, "released": True}
 
     def dispatch(self, role_name: str, action: str = "", params: Optional[Dict[str, Any]] = None,
-                 agent_id: str = "") -> Dict[str, Any]:
+                 agent_id: str = "", model_kind: str = "") -> Dict[str, Any]:
         """派活：先判可派活（模型！），再落到 Hub；Hub 离线就进本地面板待认领队列。"""
         with self._lock:
             role = self.profile.roles.get(role_name)
@@ -335,6 +470,17 @@ class PanelState:
             if not deployable["ok"]:
                 return {"ok": False, "code": deployable["code"],
                         "error": f"不可派活：{deployable['reason']}"}
+            model_kind = str(model_kind or "").strip().lower()
+            if model_kind:
+                if model_kind not in ("judge", "think"):
+                    return {"ok": False, "code": "bad_request",
+                            "error": "model_kind 只能是 judge / think"}
+                actual = str((deployable.get("model") or {}).get("kind") or "")
+                if actual != model_kind:
+                    return {"ok": False, "code": "model_kind_mismatch",
+                            "error": (f"任务要求 {model_kind} 模型，但角色 {role_name!r} "
+                                      f"绑的是 {actual or '未配置'} 模型；"
+                                      "不能把任务派到不对应的模型类型")}
             owner = agent_id or role.agent
             if owner and owner not in self.profile.agents:
                 return {"ok": False, "code": "agent_missing",
@@ -342,6 +488,28 @@ class PanelState:
             if agent_id and role.agent and agent_id != role.agent:
                 return {"ok": False, "code": "not_in_agent",
                         "error": f"角色 {role_name!r} 不属于 Agent {agent_id!r}"}
+            # Hub 上真实的 Agent 进程 id 可能与 profile 里的团队 id 不同
+            # （一个 worker 兼多组角色时就是这样）。先查在线席位：
+            # - 目标团队真的在线且支持这个角色/动作：按 labels.agent_id 精确投递；
+            # - 否则不拿团队 id 当硬标签，退回到按 capability/action 路由；
+            # - 在线但没有任何席位支持：直接拒绝，不把任务丢出去等失败。
+            live = self.hub.agents() if self.hub.configured else None
+            target_label = owner
+            if live is not None:
+                supports = [a for a in live
+                            if a.get("alive")
+                            and any(str(r.get("name")) == role_name
+                                    and action in (r.get("actions") or [])
+                                    for r in (a.get("roles") or []))]
+                if not supports:
+                    return {"ok": False, "code": "agent_offline",
+                            "error": (f"没有在线席位支持 {role_name}/{action}；"
+                                      "先把对应的 Agent 进程接上 Hub")}
+                live_ids = {str(a.get("agent_id") or "") for a in supports}
+                if owner in live_ids:
+                    target_label = owner
+                else:
+                    target_label = ""
             user_params = dict(params or {})
             # 一次派活 = 一轮（round）：模型调用账本按这个 id 归并，
             # 面板最后才能把「这一轮」各角色的花费加在一起。
@@ -354,18 +522,19 @@ class PanelState:
                 "action": action, "params": user_params, "agent_id": owner,
                 "round": round_id,
                 "state": "queued", "created": _now(), "source": "panel",
-                "model": deployable["model"], "hub_task": None, "error": "",
+                "model": deployable["model"], "model_kind": model_kind,
+                "requested_agent": agent_id, "routed_agent": target_label,
+                "hub_task": None, "error": "",
             }
             if self.hub.configured:
                 try:
-                    res = self.hub.submit(role_name, action, wire_params, owner)
+                    res = self.hub.submit(role_name, action, wire_params, target_label)
                     task["hub_task"] = (res.get("task") or {}).get("id") or res.get("id")
                     task["state"] = (res.get("task") or {}).get("state") or "submitted"
                 except Exception as e:
                     task["error"] = f"Hub 提交失败：{type(e).__name__}: {e}"
                     task["state"] = "queued"
             self._tasks.append(task)
-            self._claims.setdefault(role_name, {"agent": owner, "owner": owner, "ts": _now()})
             self._save_state()
             return {"ok": True, "task": task}
 

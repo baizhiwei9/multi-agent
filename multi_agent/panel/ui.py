@@ -101,8 +101,11 @@ PANEL_HTML = r"""<!doctype html>
 <h2>角色活动 <span class="count" id="activityCount"></span></h2>
 <div class="box" style="padding:0;overflow:auto"><table id="activity">
   <thead><tr><th>时间</th><th>角色</th><th>动作</th><th>Agent</th><th>状态</th>
-    <th>结果摘要</th><th>轮次</th></tr></thead>
+    <th>结果摘要</th><th>轮次</th><th>图</th></tr></thead>
   <tbody></tbody></table></div>
+
+<h2>团队派活 <span class="count">派给团队经理，由经理往下拆；派完点任务上的 DAG 看调用图</span></h2>
+<div class="box" id="teamDispatch"></div>
 
 <h2>Agent 小组 <span class="count" id="agentsCount"></span></h2>
 <div class="grid" id="agents"></div>
@@ -113,6 +116,9 @@ PANEL_HTML = r"""<!doctype html>
     <label>角色<select id="dRole"></select></label>
     <label>动作<select id="dAction"></select></label>
     <label>Agent（可选）<select id="dAgent"></select></label>
+    <label>模型要求<select id="dModelKind">
+      <option value="">不限</option><option value="judge">判别模型</option>
+      <option value="think">思考模型</option></select></label>
     <label style="flex:1;min-width:220px">参数（JSON）
       <input id="dParams" class="mono" value='{"topic":"今日A股"}'>
     </label>
@@ -159,12 +165,22 @@ PANEL_HTML = r"""<!doctype html>
 
 <h2>任务 <span class="count" id="tasksCount"></span></h2>
 <div class="box" style="padding:0;overflow:auto"><table id="tasks">
-  <thead><tr><th>任务</th><th>角色/动作</th><th>Agent</th><th>状态</th><th>模型</th><th>错误</th></tr></thead>
+  <thead><tr><th>任务</th><th>角色/动作</th><th>Agent</th><th>状态</th><th>模型</th>
+    <th>错误</th><th>图</th></tr></thead>
   <tbody></tbody></table></div>
 
 <h2>模式对照 <span class="count">插件 / 独立 / 面板</span></h2>
 <details class="box"><summary>展开三模式与规则</summary><div id="modes"></div></details>
 
+<div id="dagModal" style="display:none;position:fixed;inset:0;z-index:50;background:#0008;
+     overflow:auto;padding:18px">
+  <div class="box" style="max-width:1500px;margin:0 auto;background:var(--card)">
+    <div class="row"><h2 id="dagTitle" style="margin:0"></h2><span style="flex:1"></span>
+      <button onclick="closeDag()">关闭</button></div>
+    <div class="sub" id="dagMeta"></div>
+    <div id="dag" style="position:relative;overflow:auto"></div>
+  </div>
+</div>
 <div id="toast"></div>
 <script>
 let DATA = null, MODES = [];
@@ -244,10 +260,12 @@ function renderAgents(agents) {
     const roles = a.role_views || [];
     const live = a.registered ? (a.alive ? '<span class="ok">在线</span>' : '<span class="warn">注册过期</span>')
                               : '<span class="muted">未注册进程</span>';
+    const idle = a.alive ? (a.idle ? '<span class="ok">空闲可接活</span>' : '<span class="warn">占用中</span>') : "";
     const claim = a.claim || {};
     return `<div class="card">
       <h3>${esc(a.title || a.id)} <code class="muted">${esc(a.id)}</code>
-        ${live}
+        ${live} ${idle}
+        ${a.manager ? `<span class="badge">经理 ${esc(a.manager)}</span>` : ""}
         <span class="badge">认领${claim.enabled ? "开" : "关"} · 上限 ${claim.max_inflight || 1}</span>
       </h3>
       <div class="sub">${roles.length} 个角色 · ${(a.skills || []).length} 个技能 ·
@@ -352,8 +370,125 @@ function renderActivity(d) {
     <td><code>${esc(a.agent_id || "")}</code></td>
     <td>${esc(a.state || "")}</td>
     <td class="muted">${esc(a.summary || a.error || "")}</td>
-    <td class="mono muted">${esc(a.round || "")}</td></tr>`).join("")
-    || '<tr><td colspan="7" class="muted">还没有角色活动记录（Hub 上有任务，或本面板派过活之后会出现在这里）</td></tr>';
+    <td class="mono muted">${esc(a.round || "")}</td>
+    <td>${a.id ? `<button onclick="openTask('${esc(a.id)}')">DAG</button>` : ""}</td></tr>`).join("")
+    || '<tr><td colspan="8" class="muted">还没有角色活动记录（Hub 上有任务，或本面板派过活之后会出现在这里）</td></tr>';
+}
+
+function renderTeamDispatch(d) {
+  const agents = d.agents || [], templates = d.templates || [], roles = d.roles || [];
+  const idle = d.idle_agents || [];
+  let html = idle.length
+    ? `<div class="sub">空闲可接活：${idle.map(a =>
+        `<span class="chip" title="${esc((a.models || []).map(m => `${m.key}=${m.model || "未填"}`).join("; "))}">${esc(a.title || a.id)} · ${esc((a.roles || []).join("/"))} · ${esc((a.models || []).map(m => `${m.key}(${m.kind === "think" ? "思考" : "判别"})`).join("/") || (a.model_kinds || []).join("/"))}</span>`
+      ).join(" ")}</div>`
+    : '<div class="sub muted">当前没有在线的空闲团队（或 Hub 上的 Agent id 与 profile 团队 id 不一致）</div>';
+  const teams = agents.filter(a => a.manager);
+  if (!teams.length) {
+    $("teamDispatch").innerHTML = html +
+      '<div class="muted">profile 没有配置团队经理（agents[].manager）</div>';
+    return;
+  }
+  html += '<div class="grid" style="margin-top:8px">' + teams.map(a => {
+    const mgr = roles.find(r => r.name === a.manager) || {};
+    const m = mgr.effective_model || {};
+    const kind = m.kind === "think" ? "思考模型" : (m.kind === "judge" ? "判别模型" : "未配模型");
+    const status = !a.registered ? '<span class="muted">离线</span>'
+      : (a.alive ? (a.idle ? '<span class="ok">空闲</span>' : '<span class="warn">占用中</span>')
+                 : '<span class="warn">注册过期</span>');
+    const tpls = templates.filter(t => t.capability === a.manager &&
+                                        (!t.agent || t.agent === a.id));
+    return `<div class="card">
+      <h3>${esc(a.title || a.id)} <code class="muted">${esc(a.id)}</code> ${status}</h3>
+      <div class="sub">经理：<b>${esc(a.manager)}</b>（${esc(kind)}） ·
+        团队角色 ${esc((a.roles || []).join("/"))}</div>
+      <div class="roles">${tpls.map(t => `<div class="role">
+        <span class="nm">${esc(t.title || t.id)}</span>
+        <span class="chip mono">${esc(t.capability)}/${esc(t.action)}</span>
+        ${t.model_kind ? `<span class="chip">要求${esc(t.model_kind === "think" ? "思考" : "判别")}</span>` : ""}
+        <span style="flex:1"></span>
+        <button class="primary" onclick="dispatchTemplate('${esc(a.id)}','${esc(t.id)}')">派给这个团队</button>
+      </div>`).join("") || '<span class="muted">没有匹配经理角色的任务模板；可在下方按角色派活</span>'}</div>
+    </div>`;
+  }).join("") + '</div>';
+  $("teamDispatch").innerHTML = html;
+}
+
+function closeDag() { $("dagModal").style.display = "none"; }
+async function openTask(id) {
+  try {
+    const g = await api("/api/task/" + encodeURIComponent(id));
+    renderDag(g);
+  } catch (e) {
+    toast("DAG 加载失败：" + e.message, true);
+  }
+}
+function renderDag(g) {
+  const nodes = g.nodes || [], edges = g.edges || [];
+  const byId = {};
+  nodes.forEach(n => { byId[n.id] = n; });
+  const parents = {};
+  edges.forEach(e => { (parents[e.to] = parents[e.to] || []).push(e.from); });
+  const levels = {};
+  function lvl(id, seen) {
+    if (levels[id] != null) return levels[id];
+    seen = seen || new Set();
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const ps = (parents[id] || []).filter(p => byId[p]);
+    const v = ps.length ? 1 + Math.max(...ps.map(p => lvl(p, new Set(seen)))) : 0;
+    levels[id] = v;
+    return v;
+  }
+  nodes.forEach(n => lvl(n.id));
+  const groups = {};
+  nodes.forEach(n => {
+    const l = levels[n.id] || 0;
+    (groups[l] = groups[l] || []).push(n);
+  });
+  const maxLevel = Math.max(0, ...nodes.map(n => levels[n.id] || 0));
+  const maxRows = Math.max(1, ...Object.values(groups).map(v => v.length));
+  const W = Math.max(680, (maxLevel + 1) * 300 + 40);
+  const H = Math.max(240, maxRows * 98 + 60);
+  const pos = {};
+  Object.keys(groups).forEach(l => groups[l].forEach((n, i) => {
+    pos[n.id] = {x: 20 + Number(l) * 300, y: 20 + i * 98};
+  }));
+  const edgeSvg = edges.filter(e => pos[e.from] && pos[e.to]).map(e => {
+    const a = pos[e.from], b = pos[e.to];
+    const x1 = a.x + 130, y1 = a.y + 72, x2 = b.x + 130, y2 = b.y;
+    const mid = (y1 + y2) / 2;
+    return `<path d="M${x1} ${y1} L${x1} ${mid} L${x2} ${mid} L${x2} ${y2}"
+      fill="none" stroke="#94a3b8" stroke-width="2"/>`;
+  }).join("");
+  const cards = nodes.map(n => {
+    const p = pos[n.id] || {x: 20, y: 20};
+    const active = ["running", "assigned", "queued"].includes(n.state);
+    const color = n.state === "succeeded" ? "#16a34a" : n.state === "failed" ? "#dc2626"
+      : (active ? "#2563eb" : "#94a3b8");
+    const bg = n.state === "succeeded" ? "#dcfce7" : n.state === "failed" ? "#fee2e2"
+      : (active ? "#dbeafe" : "#f1f5f9");
+    return `<div style="position:absolute;left:${p.x}px;top:${p.y}px;width:260px;
+      border:${n.root ? "3px" : "2px"} solid ${color};background:${bg};border-radius:8px;
+      padding:7px 9px;box-sizing:border-box">
+      <div style="font-weight:600">${esc(n.capability)}/${esc(n.action)}
+        ${n.root ? '<span class="chip">根</span>' : ""}</div>
+      <div class="muted mono">${esc(n.id)} · ${esc(n.agent_id || "未分配")}</div>
+      <div>${esc(n.state)} · ${esc(n.updated_iso || n.created_iso || "")}</div>
+      ${n.error ? `<div class="bad" title="${esc(n.error)}">${esc(n.error).slice(0, 80)}</div>`
+        : (n.summary ? `<div class="muted">${esc(n.summary).slice(0, 80)}</div>` : "")}
+    </div>`;
+  }).join("");
+  $("dagTitle").textContent = "DAG 调用图 · " + (g.round || g.task_id || "");
+  const cost = g.cost
+    ? ` · 本轮费用 ${esc(fmtMoney(g.cost.total, g.cost.currency || g.currency))}`
+    : "";
+  $("dagMeta").innerHTML = `任务 ${esc(g.task_id || "")} · 节点 ${nodes.length} · 边 ${edges.length}${cost}`;
+  $("dag").innerHTML = `<div style="position:relative;width:${W}px;height:${H}px;min-width:100%">
+    <svg width="${W}" height="${H}" style="position:absolute;left:0;top:0;pointer-events:none">${edgeSvg}</svg>
+    ${cards}
+  </div>`;
+  $("dagModal").style.display = "block";
 }
 
 function renderTables(d) {
@@ -402,8 +537,9 @@ function renderTables(d) {
     <td class="mono">${esc(t.id)}</td><td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
     <td><code>${esc(t.agent_id || "")}</code></td><td>${esc(t.state)}</td>
     <td class="muted">${esc(t.model ? t.model.model : "")}</td>
-    <td class="bad">${esc(t.error || "")}</td></tr>`).join("")
-    || '<tr><td colspan="6" class="muted">还没有派过活</td></tr>';
+    <td class="bad">${esc(t.error || "")}</td>
+    <td><button onclick="openTask('${esc(t.hub_task || t.id)}')">DAG</button></td></tr>`).join("")
+    || '<tr><td colspan="7" class="muted">还没有派过活</td></tr>';
 }
 
 function renderModes() {
@@ -420,7 +556,7 @@ async function load() {
   try {
     const [d, o] = await Promise.all([api("/api/panel"), api("/api/overview")]);
     DATA = d; MODES = o.modes || [];
-    renderHead(d); renderAgents(d.agents || []); renderForms(d);
+    renderHead(d); renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
     renderTables(d); renderModes();
   } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
@@ -444,7 +580,15 @@ function dispatchTask() {
   try { params = JSON.parse($("dParams").value || "{}"); }
   catch (e) { return toast("参数不是合法 JSON：" + e.message, true); }
   post("/api/dispatch", {role: $("dRole").value, action: $("dAction").value,
-                         params, agent: $("dAgent").value});
+                         params, agent: $("dAgent").value,
+                         model_kind: $("dModelKind").value});
+}
+function dispatchTemplate(agentId, templateId) {
+  const t = (DATA.templates || []).find(x => x.id === templateId);
+  if (!t) return;
+  post("/api/dispatch", {role: t.capability, action: t.action,
+                         params: t.params || {}, agent: agentId,
+                         model_kind: t.model_kind || ""});
 }
 function createRole() {
   post("/api/roles", {name: $("rName").value.trim(), agent: $("rAgent").value,

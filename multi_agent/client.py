@@ -78,8 +78,22 @@ class HubClient:
                timeout_s: float = 60, wait: bool = False, max_retries: int = 0,
                idempotency_key: Optional[str] = None,
                labels: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        p = dict(params or {})
+        # 嵌套派活自动挂在当前任务下面，并继承同一轮（round）/应用，
+        # 面板的 DAG 和费用才能把「经理往下分」的整棵树连起来。
+        try:
+            from .observability.usage_context import current
+            ctx = current()
+            if ctx.get("task_id"):
+                p.setdefault("_parent", ctx["task_id"])
+            if ctx.get("round"):
+                p.setdefault("_round", ctx["round"])
+            if ctx.get("app"):
+                p.setdefault("_app", ctx["app"])
+        except Exception:  # noqa: BLE001 - 观测上下文不能拦住派活
+            pass
         return self._request("POST", "/v1/tasks", {
-            "capability": capability, "action": action, "params": params or {},
+            "capability": capability, "action": action, "params": p,
             "timeout_s": timeout_s, "wait": wait, "max_retries": max_retries,
             "idempotency_key": idempotency_key, "labels": labels or {},
         }, timeout=timeout_s + 20 if wait else None)
@@ -239,6 +253,7 @@ class AgentRuntime:
         # 面板派活时写进来的内部字段：不进 handler 参数，只用于记账归属。
         round_id = str(params.pop("_round", "") or task_id)
         app_id = str(params.pop("_app", "") or self.labels.get("app") or "")
+        parent_id = str(params.pop("_parent", "") or "")
         started = time.time()
         fn = self._handlers.get((capability, action))
         if fn is None:
@@ -269,6 +284,7 @@ class AgentRuntime:
             with scope:
                 value = fn(params, {"agent_id": self.agent_id, "task_id": task_id,
                                     "capability": capability, "action": action,
+                                    "parent_task": parent_id,
                                     "client": self.client})
             dur = int((time.time() - started) * 1000)
             if h:

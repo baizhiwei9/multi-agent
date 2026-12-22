@@ -101,9 +101,11 @@ agents:
     knowledge: [kb-news]
     claim: {enabled: true, max_inflight: 2}
   - id: desk
-    title: 经理席（汇总 + 对辩）
-    model: debate
-    roles: [judge, challenger]
+    title: 经理席（整轮调度 + 终审 + 对辩）
+    model: deep
+    # 团队经理：派给这个 Agent 的任务先落到它，由它往下拆给研究员/审计。
+    manager: debate
+    roles: [debate, supervisor, challenger]
     knowledge: [kb-macro]
     claim: {enabled: false}
   - id: review
@@ -124,28 +126,35 @@ roles:
   - name: analyst_macro
     title: 宏观分析师
     agent: research-a
-    actions: [argue]
+    actions: [brief]
     knowledge: [kb-macro]
     description: 政策/流动性/汇率，给方向与失效条件
   - name: analyst_electronics
     title: 电子（半导体）分析师
     agent: research-a
-    actions: [argue]
+    actions: [brief]
     knowledge: [kb-electronics]
   - name: analyst_pharma
     title: 医药分析师
     agent: research-b
-    actions: [argue]
+    actions: [brief]
     knowledge: [kb-pharma]
   - name: analyst_ai
     title: AI 分析师
     agent: research-b
-    actions: [argue]
+    actions: [brief]
     knowledge: [kb-ai]
-  - name: judge
-    title: 经理（终裁）
+  - name: debate
+    title: 经理（整轮调度 / 向下派活）
     agent: desk
-    actions: [verdict, argue]
+    actions: [run]
+    model: deep
+    description: 接收团队派活，把一轮辩论拆成研究员发言、经理裁决、审计复核等子任务
+  - name: supervisor
+    title: 经理（汇总 + 终裁）
+    agent: desk
+    actions: [argue, verdict]
+    model: judge_pro
     description: 汇总各席观点、与质询方对辩后签发
   - name: challenger
     title: 质询方（红队）
@@ -156,7 +165,7 @@ roles:
   - name: audit
     title: 审计 / 风控复核
     agent: review
-    actions: [audit]
+    actions: [review]
     description: 独立复核，通过 / 有条件通过 / 驳回
   - name: verifier
     title: 验证官
@@ -167,7 +176,7 @@ roles:
   - name: news
     title: 新闻官
     agent: intake
-    actions: [fetch, triage]
+    actions: [collect, triage]
     description: 取数 + 逐条打交易重要性分
   - name: events
     title: 事件侦察官
@@ -177,12 +186,34 @@ roles:
 
 tasks:
   - id: daily-debate
-    title: 每日一轮辩论
-    capability: judge
-    action: verdict
-    params: {topic: 今日A股, rounds: 2}
+    title: 今日A股检查（整轮辩论）
+    capability: debate
+    action: run
+    agent: desk
+    model_kind: think
+    params:
+      topic: 今日A股
+      max_rounds: 2
+      judge_every_round: false
+      stop_on_consensus: true
+      participants:
+        - {capability: analyst_macro, action: brief, name: 分析师·宏观, role: ANALYST}
+        - {capability: analyst_electronics, action: brief, name: 分析师·电子, role: ANALYST}
+        - {capability: analyst_pharma, action: brief, name: 分析师·医药, role: ANALYST}
+        - {capability: analyst_ai, action: brief, name: 分析师·AI, role: ANALYST}
+      judge: {capability: supervisor, action: verdict, name: 经理（终审）}
+      context: {evidence: {}}
   - id: morning-triage
     title: 盘前新闻 triage
     capability: news
     action: triage
+    agent: intake
+    model_kind: judge
     params: {limit: 50}
+  - id: final-audit
+    title: 复核经理结论
+    capability: audit
+    action: review
+    agent: review
+    model_kind: judge
+    params: {topic: 今日A股}

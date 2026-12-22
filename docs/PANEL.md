@@ -68,8 +68,17 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
   （队列里带 `error`，不假装派成功）；
 - **指定 Agent**：Hub 只按 `labels` 路由，不认顶层 `agent_id`；面板把目标 Agent 写进
   `labels.agent_id`（席位注册时同一个字段），所以「派给哪个 Agent」是真的生效，不只是显示；
+- **按团队派活**：`agents[].manager` 指定团队负责人；「团队派活」把任务交给经理角色，
+  经理自己的 handler 再用 HubClient 往下拆子任务。Hub 上的 Agent id 和 profile 团队 id
+  不一致时，不拿团队 id 当硬标签，退回按 capability/action 路由；
+- **模型类型校验**：派活可带 `model_kind`（`judge` / `think`）。角色绑的是判别模型时，
+  `model_kind=think` 直接被 `model_kind_mismatch` 拦住；任务模板也能声明 `model_kind`；
+- **空闲报告**：在线且名下角色都没有「在跑 / 已认领」的团队进入 `idle_agents`，
+  页面显示它空闲、有哪些角色、用哪类模型，派活的人据此挑团队；
 - **轮次**：一次派活自动带一个 `round`（可用 `params._round` 指定），
-  连同 `_app` 一起交给席位记账；这两个内部字段不会进 handler 的 `params`；
+  连同 `_app` 一起交给席位记账；这些内部字段不会进 handler 的 `params`；
+- **嵌套调用**：任务里再 `client.submit()` 会继承同一个 `round` / `_app`，并写
+  `_parent`；这些字段由 AgentRuntime 从 handler 参数中摘掉，不进业务入参；
 - **建角色**：写 overlay 再重载 profile，profile 不合法时回滚 overlay 那一条。
 
 `agent.claim.enabled` 是给「空闲 Agent 自动认领」留的开关。当前版本只提供手动认领与派活，
@@ -116,6 +125,7 @@ agents:                      # 一个小组一条
   - id: research-a
     title: 研究员组 A
     model: deep
+    manager: analyst_macro   # 可选；团队派活先交给它（必须在自己的 roles 里）
     roles: [analyst_macro]
     skills: [news-triage]
     knowledge: [kb-news]
@@ -134,8 +144,10 @@ roles:                       # 一个员工一条
 
 tasks:                       # 面板上的「一键派活」模板
   - id: daily-debate
-    capability: judge
-    action: verdict
+    capability: debate
+    action: run
+    agent: research-a        # 可选；限制模板属于哪个团队
+    model_kind: judge        # 可选；派活前校验模型类型
     params: {topic: 今日A股}
 ```
 
@@ -151,6 +163,7 @@ tasks:                       # 面板上的「一键派活」模板
 | GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings） |
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
 | GET | `/api/workspace` | 公司视图：所有应用 + 聚合计数 |
+| GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
 | POST | `/api/dispatch` | `{role, action, params, agent}` 派活 |
@@ -246,7 +259,26 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个应用，
   否则不归入，避免不同应用重复计费。
 
-## 11. 不做什么
+## 11. 团队派活与 DAG 调用图
+
+派活有两种入口：
+
+- **按角色**：选角色 + 动作 + 模型要求；目标团队不在线、但同 capability/action 有别的在线席位时，
+  按 capability 路由；在线但没有任何席位支持时直接拒绝 `agent_offline`，不丢进队列等失败。
+- **按团队**：选有 `manager` 的 Agent，页面列出该经理角色匹配的任务模板；
+  派给经理后，经理的 handler 往下拆子任务。debate_stock 里经理是 `debate/run`，
+  它把一轮拆成 4 个分析师的 `brief` + 经理的 `verdict`，子任务会出现在同一 `round` 里。
+
+子任务图：
+
+- `HubClient.submit` 自动给子任务写 `_parent` / `_round` / `_app`，
+  Hub 任务表里因此有完整的父子关系；
+- 面板任务表 / 角色活动表里的「DAG」按钮，打开 `/api/task/<id>`：
+  节点 = 一条 Hub 任务（角色/动作/状态/耗时），边 = 父任务 → 子任务；
+  根任务标「根」，节点颜色对应成功 / 失败 / 运行中；同一轮的模型费用一并显示；
+- 没有 Hub 任务的纯本地面板派活，也能点开，显示单节点（不会假装有子任务）。
+
+## 12. 不做什么
 
 - 不做任务编排（那是 Coordinator 的活，见 `docs/ORCHESTRATION.md`）；
 - 不代替席位执行 handler，不碰模型调用；
