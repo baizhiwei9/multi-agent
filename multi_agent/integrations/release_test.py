@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .sandbox import Sandbox, SandboxError, sandbox_config
+
 _PASSED = re.compile(r"(\d+) passed")
 _FAILED = re.compile(r"(\d+) failed")
 _ERRORS = re.compile(r"(\d+) errors?")
@@ -79,7 +81,7 @@ def load_rules(root: Optional[Path]) -> Dict[str, Any]:
     规则文件写坏了直接报错（`error`），不静默退回默认——闸门不能靠猜。
     """
     base: Dict[str, Any] = {"source": None, "patterns": None, "extra_args": [],
-                            "stages": {}, "error": None}
+                            "stages": {}, "sandbox": {}, "error": None}
     if root is None:
         return base
     path = Path(root) / RULES_FILE
@@ -133,6 +135,28 @@ def load_rules(root: Optional[Path]) -> Dict[str, Any]:
                     errors.append(f"stages.{name}.note 必须是字符串")
                 if not errors:
                     base["stages"][name] = dict(ov)
+    if "sandbox" in data:
+        sb = data["sandbox"]
+        if not isinstance(sb, dict):
+            errors.append("sandbox 必须是对象")
+        else:
+            unknown = sorted(set(sb) - {"enabled", "copy", "env", "backend"})
+            if unknown:
+                errors.append(f"sandbox 含未知字段：{', '.join(unknown)}")
+            else:
+                if "enabled" in sb and not isinstance(sb["enabled"], bool):
+                    errors.append("sandbox.enabled 必须是布尔值")
+                if "copy" in sb and sb["copy"] not in ("auto", "copy"):
+                    errors.append("sandbox.copy 只能是 auto 或 copy")
+                if "backend" in sb and sb["backend"] not in ("auto", "worktree", "copy"):
+                    errors.append("sandbox.backend 只能是 auto/worktree/copy（容器后端未实现）")
+                if "env" in sb and not (
+                        isinstance(sb["env"], dict)
+                        and all(isinstance(k, str) and isinstance(v, str)
+                                for k, v in sb["env"].items())):
+                    errors.append("sandbox.env 必须是字符串到字符串的映射")
+                if not errors:
+                    base["sandbox"] = dict(sb)
     if errors:
         base["error"] = f"invalid {RULES_FILE}: " + "; ".join(errors)
         base["stages"] = {}
@@ -270,24 +294,51 @@ def run_shard(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
         return {"ok": False, "error": "bad_timeout", "files": clean_files}
     cmd = [sys.executable, "-m", "pytest", *clean_files, "-q", "--no-header",
            "-p", "no:cacheprovider", *[str(x) for x in extra_args]]
+    rules = load_rules(root_res)
+    if rules.get("error"):
+        return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
+                "error": rules["error"], "duration_s": 0.0,
+                "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
+    sb_conf = sandbox_config(rules)
+    want_iso = params.get("sandbox")
+    if want_iso is None:
+        want_iso = bool(sb_conf.get("enabled", True))
     t0 = time.time()
+    iso: Dict[str, Any] = {"isolated": False}
     try:
-        proc = subprocess.run(cmd, cwd=str(root_res), capture_output=True, text=True,
-                              timeout=timeout)
+        if want_iso:
+            # 每片一份沙箱：并发跑片时各片的代码副本、HOME、TMPDIR 互不相干
+            with Sandbox(root_res, name=f"shard-{params.get('shard_id') or 'x'}",
+                         copy=str(sb_conf.get("copy") or "auto"),
+                         env_extra=sb_conf.get("env")) as box:
+                proc = box.run(cmd, timeout=timeout)
+                iso = box.info()
+        else:
+            proc = subprocess.run(cmd, cwd=str(root_res), capture_output=True, text=True,
+                                  timeout=timeout)
         out = (proc.stdout or "") + (proc.stderr or "")
         code = proc.returncode
+    except SandboxError as exc:
+        # 沙箱起不来就判失败，不允许退回原地执行——那等于静默失去隔离
+        return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
+                "error": f"sandbox_failed: {exc}",
+                "sandbox": {"isolated": True, "backend": "failed"},
+                "duration_s": round(time.time() - t0, 2),
+                "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
     except subprocess.TimeoutExpired:
         return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
                 "error": f"timeout {timeout:g}s", "duration_s": round(time.time() - t0, 2),
+                "sandbox": iso,
                 "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
     except OSError as exc:
         return {"ok": False, "shard": params.get("shard_id"), "files": clean_files,
                 "error": f"exec_failed: {exc}", "duration_s": round(time.time() - t0, 2),
+                "sandbox": iso,
                 "passed": 0, "failed": 0, "errors": 1, "skipped": 0, "failures": []}
     stats = _parse(out)
     # pytest 退出码 5 = 没收集到用例：记为成功但空结果，由 report 按阶段判 empty
     return {"ok": code in (0, 5), "shard": params.get("shard_id"), "files": clean_files,
-            "no_tests": code == 5,
+            "no_tests": code == 5, "sandbox": iso,
             "code": code, "cmd": cmd, "tail": out[-3000:], **stats,
             "duration_s": round(stats["duration_s"] or (time.time() - t0), 2)}
 
