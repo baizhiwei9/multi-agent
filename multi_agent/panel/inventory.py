@@ -186,6 +186,13 @@ class PanelState:
             busy = self._busy_by_role(hub)
             prof = self.profile
             activities = self._activity_rows(hub.get("tasks") or [])
+            latest_root = ""
+            for t in sorted(hub.get("tasks") or [],
+                            key=lambda x: float(x.get("created") or 0), reverse=True):
+                params = t.get("params") if isinstance(t.get("params"), dict) else {}
+                if params.get("_round") and not params.get("_parent"):
+                    latest_root = str(t.get("id") or "")
+                    break
             task_ids = {str(t.get("id")) for t in hub.get("tasks") or [] if t.get("id")}
             task_ids.update(str(t.get("hub_task")) for t in self._tasks
                             if t.get("hub_task"))
@@ -213,6 +220,7 @@ class PanelState:
                 "templates": [t.as_dict() for t in prof.tasks],
                 "warnings": list(prof.warnings),
                 "activity": activities[:200],
+                "latest_round_task": latest_root,
                 "idle_agents": [{"id": a["id"], "title": a["title"],
                                  "manager": a.get("manager") or "",
                                  "roles": [r for r in a.get("roles") or []],

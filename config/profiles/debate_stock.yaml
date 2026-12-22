@@ -104,8 +104,8 @@ agents:
     title: 经理席（整轮调度 + 终审 + 对辩）
     model: deep
     # 团队经理：派给这个 Agent 的任务先落到它，由它往下拆给研究员/审计。
-    manager: debate
-    roles: [debate, supervisor, challenger]
+    manager: supervisor
+    roles: [supervisor, challenger]
     knowledge: [kb-macro]
     claim: {enabled: false}
   - id: review
@@ -144,18 +144,12 @@ roles:
     agent: research-b
     actions: [brief]
     knowledge: [kb-ai]
-  - name: debate
-    title: 经理（整轮调度 / 向下派活）
-    agent: desk
-    actions: [run]
-    model: deep
-    description: 接收团队派活，把一轮辩论拆成研究员发言、经理裁决、审计复核等子任务
   - name: supervisor
-    title: 经理（汇总 + 终裁）
+    title: Supervisor（经理：整轮调度 + 汇总 + 终裁）
     agent: desk
-    actions: [argue, verdict]
+    actions: [argue, verdict, run]
     model: judge_pro
-    description: 汇总各席观点、与质询方对辩后签发
+    description: 接收团队派活后先拆任务（分析师 brief → 经理 verdict），再汇总对辩签发
   - name: challenger
     title: 质询方（红队）
     agent: desk
@@ -187,10 +181,10 @@ roles:
 tasks:
   - id: daily-debate
     title: 今日A股检查（整轮辩论）
-    capability: debate
+    capability: supervisor
     action: run
     agent: desk
-    model_kind: think
+    model_kind: judge
     params:
       topic: 今日A股
       max_rounds: 2
@@ -203,6 +197,13 @@ tasks:
         - {capability: analyst_ai, action: brief, name: 分析师·AI, role: ANALYST}
       judge: {capability: supervisor, action: verdict, name: 经理（终审）}
       context: {evidence: {}}
+  - id: macro-brief
+    title: 宏观分析师单席（思考模型）
+    capability: analyst_macro
+    action: brief
+    agent: research-a
+    model_kind: think
+    params: {topic: 今日A股}
   - id: morning-triage
     title: 盘前新闻 triage
     capability: news

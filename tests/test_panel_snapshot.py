@@ -40,7 +40,7 @@ def test_render_snapshot_writes_offline_file(tmp_path):
                           state_path=str(tmp_path / "state.json"))
     assert out.exists()
     assert res["bytes"] == out.stat().st_size > 20000
-    assert res["counts"]["agents"] == 5 and res["counts"]["roles"] == 11
+    assert res["counts"]["agents"] == 5 and res["counts"]["roles"] == 10
     html = out.read_text(encoding="utf-8")
     assert "投研侦探团" in html
     assert '"configured": false' in html or '"configured":false' in html
@@ -62,5 +62,5 @@ def test_cli_snapshot_end_to_end(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "快照已生成" in proc.stdout
     counts = json.loads(proc.stdout.strip().splitlines()[-1].replace("[panel] ", ""))
-    assert counts["deployable_roles"] == 11
+    assert counts["deployable_roles"] == 10
     assert out.exists() and out.stat().st_size > 20000
