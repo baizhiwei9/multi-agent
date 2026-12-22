@@ -564,10 +564,14 @@ def _validate(prof: Profile) -> None:
             _require(owner == a.id,
                      f"角色 {r} 归属冲突：roles 里写的是 {owner!r}，又出现在 Agent {a.id!r} 的列表里")
             seen_owner[r] = a.id
+    # 公司/部门 profile 本来就没有固定 Agent（角色是员工，从园区 Agent 资源池租用），
+    # 不再把“未归属任何 Agent”当成问题刷警告。
+    company_profile = str(getattr(prof, "kind", "") or "") in ("company", "park")
     # 不在任何 Agent 下的角色：能登记，但派活要靠 Hub 找席位 → 记 warning
     for r in prof.roles.values():
         if not r.agent and r.name not in seen_owner:
-            prof.warnings.append(f"角色 {r.name} 未归属任何 Agent（派活按 capability 在全 Hub 找）")
+            if not company_profile:
+                prof.warnings.append(f"角色 {r.name} 未归属任何 Agent（派活按 capability 在全 Hub 找）")
         elif not r.agent:
             r.agent = seen_owner[r.name]
 
@@ -587,7 +591,7 @@ def _validate(prof: Profile) -> None:
         if t.agent and t.agent not in prof.agents:
             raise ProfileError(f"任务模板 {t.id} 指向未登记的 Agent {t.agent!r}")
 
-    if not prof.agents:
+    if not prof.agents and not company_profile:
         prof.warnings.append("profile 里没有 Agent：面板只能看清单，不能派活")
     if not prof.models:
         prof.warnings.append("profile 里没有模型档位：所有角色都会被判不可派活")

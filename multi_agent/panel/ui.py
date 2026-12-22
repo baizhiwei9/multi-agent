@@ -111,10 +111,11 @@ PANEL_HTML = r"""<!doctype html>
     <button onclick="requestResource()">申请空闲 Agent 资源</button>
     <span class="muted" id="leaseState"></span>
   </div>
+  <div class="sub" id="lastSubmit"></div>
   <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
 </div>
 
-<h2>接入与注册 <span class="count">填 Hub 地址接通；团队模板一键登记，按 Agent 选运行时并复制 attach 命令</span></h2>
+<h2>Hub 连接 / Agent 出站接入 <span class="count">旧版固定团队模板：保存模板并生成 attach 命令，不会替你拉起 Agent</span></h2>
 <div class="box">
   <div class="form">
     <label style="flex:1;min-width:240px">Hub URL
@@ -490,9 +491,15 @@ function renderTeams(payload) {
   if (!box) return;
   TEAMS = (payload && payload.teams) || [];
   if (!TEAMS.length) {
-    box.innerHTML = '<div class="muted">没有发现可接入的团队模板（检查 config/profiles/*.yaml）</div>';
+    box.innerHTML = '<div class="muted">当前公司/部门没有固定 Agent 模板；Agent 从园区公共资源池租用。</div>';
     return;
   }
+  const usableTeams = TEAMS.filter(t => (t.agents || []).length);
+  if (!usableTeams.length) {
+    box.innerHTML = '<div class="muted">当前公司/部门没有固定 Agent 模板；Agent 从园区公共资源池租用，请在页面顶部「安排工作」里点「申请空闲 Agent 资源」。旧版「登记团队」只给有固定 Agent 的团队模板保存选择并生成 attach 命令，不会把 Agent 叫过来，也不会让 Agent 上线。</div>';
+    return;
+  }
+  TEAMS = usableTeams;
   box.innerHTML = TEAMS.map(t => {
     const presetOptions = (a) => (t.attach_presets || a.attach_presets || [])
       .map(p => `<option value="${esc(p.id)}" ${p.id === a.attach_preset ? "selected" : ""} title="${esc(p.note || "")}">${esc(p.label || p.id)}</option>`).join("");
@@ -534,7 +541,7 @@ function renderTeams(payload) {
         ${t.registered ? '<span class="badge ok">已登记</span>' : '<span class="badge">未登记</span>'}
         <span class="badge ${t.online_agents ? "ok" : ""}">在线 ${esc(t.online_agents)}/${esc(t.total_agents)}</span>
         <span style="flex:1"></span>
-        <button class="primary" onclick="registerTeam('${esc(t.id)}')">${t.registered ? "重新取命令" : "登记团队"}</button>
+        <button class="primary" onclick="registerTeam('${esc(t.id)}')">${t.registered ? "重新生成 attach 命令" : "保存模板并生成 attach 命令"}</button>
       </h3>
       <div class="sub">${esc(t.description || "")}</div>
       <div class="sub muted">角色 ${esc((t.roles || []).length)} · 任务模板 ${esc((t.tasks || []).length)} ·
@@ -636,7 +643,7 @@ function renderOrchestrations(d) {
     }).join("");
     const merged = r.merge || {};
     const src = r.mode === "template" ? "模板直派" : (r.plan_source || "");
-    return `<div class="card" style="margin-top:6px">
+    return `<div class="card" id="${esc(r.id)}" style="margin-top:6px">
       <h3>${esc(r.goal || r.id)} <code class="muted">${esc(r.id)}</code>
         <span class="chip">${esc(r.state || "")}</span>
         <span class="chip">${esc(src)}</span>
@@ -771,7 +778,8 @@ function renderTables(d) {
 
   $("tasksCount").textContent = (d.tasks || []).length + " 条";
   $("tasks").querySelector("tbody").innerHTML = (d.tasks || []).slice().reverse().map(t => `<tr>
-    <td class="mono">${esc(t.id)}</td><td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
+    <td class="mono"><a href="javascript:void(0)" onclick="openTask('${esc(t.hub_task || t.id)}')">${esc(t.id)}</a></td>
+    <td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
     <td><code>${esc(t.agent_id || "")}</code></td><td>${esc(t.state)}</td>
     <td class="muted">${esc(t.model ? t.model.model : "")}</td>
     <td class="bad">${esc(t.error || "")}</td>
@@ -832,6 +840,19 @@ function dispatchTemplate(agentId, templateId) {
                          params: t.params || {}, agent: agentId,
                          model_kind: t.model_kind || ""});
 }
+function showOrchLink(id) {
+  const box = $("lastSubmit");
+  if (!box) return;
+  box.innerHTML = id
+    ? `最近提交：<a href="#${esc(id)}">${esc(id)}</a> · <a href="#${esc(id)}">查看当前执行详情</a>`
+    : "";
+}
+function showTaskLink(task) {
+  const box = $("lastSubmit");
+  if (!box || !task) return;
+  const graphId = task.hub_task || task.id || "";
+  box.innerHTML = `最近提交：<a href="javascript:void(0)" onclick="openTask('${esc(graphId)}')">${esc(task.id || graphId)}</a> · 打开 DAG 看待执行内容`;
+}
 async function quickAssign() {
   const goal = $("quickGoal").value.trim();
   if (!goal) return toast("请先写要安排的工作", true);
@@ -840,9 +861,11 @@ async function quickAssign() {
   try {
     const r = await api("/api/orchestrate", {goal, wait: false});
     $("quickGoal").value = "";
-    state.textContent = "已提交：" + ((r.run || {}).id || "");
-    toast("已提交工作");
+    const runId = (r.run || {}).id || "";
+    state.textContent = "已提交";
     await load();
+    showOrchLink(runId);
+    toast("已提交工作" + (runId ? "：" + runId : ""));
   } catch (e) {
     state.textContent = "提交失败";
     toast("安排失败：" + e.message, true);
@@ -873,6 +896,8 @@ async function orchestrateGoal() {
     });
     toast(r.mode === "template" ? "已按模板直派" : ("已提交编排：" + ((r.run || {}).id || "")));
     await load();
+    if (r.mode === "template" && r.task) showTaskLink(r.task);
+    else showOrchLink((r.run || {}).id || "");
   } catch (e) { toast("编排失败：" + e.message, true); }
 }
 function createRole() {
@@ -899,7 +924,7 @@ async function connectHub() {
 async function registerTeam(teamId) {
   try {
     const r = await api("/api/teams/register", {team_id: teamId});
-    toast(r.note || "团队已登记");
+    toast(r.note || "模板已保存，attach 命令已生成；需要 Agent 机器执行命令后主动注册");
     await load();
   } catch (e) { toast("登记失败：" + e.message, true); }
 }

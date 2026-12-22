@@ -324,6 +324,9 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - 反向代理挂载：启动面板时设 `MULTI_AGENT_PANEL_BASE=/前缀`，首页链接与 API 自动带前缀，
   服务端同时接受带/不带前缀的路径；AK 的 DSH 插件把本机面板挂到 `/akpark`，复用 DSH
   已暴露的私有 IP/端口（`https://<host>:8443/akpark/?token=...`），不需要额外 Docker 端口映射。
+- 页面可读性：公司/部门 profile 没有固定 Agent 属正常（角色由园区资源池租用），不再提示
+  “角色未归属任何 Agent”；安排工作/派活返回的编排/任务 ID 可点开看当前节点或 DAG；
+  “保存模板并生成 attach 命令”只用于旧版有固定 Agent 的团队模板，不会拉起 Agent。
 
 ## 11. 团队派活与 DAG 调用图
 

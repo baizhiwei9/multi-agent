@@ -14,6 +14,7 @@ from multi_agent.integrations import llm as llm_layer
 from multi_agent.observability import usage_context, usage_store
 from multi_agent.panel.costs import collect_cost
 from multi_agent.panel.inventory import HubProbe, PanelState
+from multi_agent.panel.profile import load_profile
 from multi_agent.panel.server import PanelServer
 from multi_agent.panel.workspace import (load_workspace, render_workspace_snapshot,
                                          render_company_html, WorkspaceState)
@@ -381,6 +382,23 @@ def test_lease_and_release_agent_resource(tmp_path, monkeypatch):
     assert out["ok"] is True
     assert calls[-1] == ("park/resource", "release", {"company_id": "app1"},
                          "resource-1")
+
+
+def test_company_profile_does_not_warn_unowned_agents(tmp_path):
+    src = tmp_path / "company.yaml"
+    src.write_text("""
+profile: demo
+title: 测试部门
+kind: company
+models:
+  deep: {kind: think, model: m1}
+default_model: deep
+roles:
+  - {name: "demo/r1", actions: [run]}
+""", encoding="utf-8")
+    prof = load_profile(str(src))
+    assert not any("未归属任何 Agent" in w for w in prof.warnings)
+    assert not any("profile 里没有 Agent" in w for w in prof.warnings)
 
 
 def test_company_page_renders_missing_activity_safely():
