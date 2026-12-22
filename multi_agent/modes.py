@@ -33,6 +33,7 @@ class Mode:
     dispatch: str              # 任务从哪来
     human_in_loop: str
     needs_hub: bool
+    transport: str = ""        # 对外入口形态：宿主内嵌 / MCP / HTTP 页面
     fits: List[str] = field(default_factory=list)
     rejects: List[str] = field(default_factory=list)
     rules: List[str] = field(default_factory=list)
@@ -42,6 +43,7 @@ class Mode:
             "name": self.name, "title": self.title, "owner": self.owner,
             "entry": self.entry, "dispatch": self.dispatch,
             "human_in_loop": self.human_in_loop, "needs_hub": self.needs_hub,
+            "transport": self.transport,
             "fits": list(self.fits), "rejects": list(self.rejects),
             "rules": list(self.rules),
         }
@@ -52,9 +54,10 @@ MODES: Dict[str, Mode] = {
         name="plugin", title="插件模式",
         owner="宿主（DSH / Harness / Claude Code）持有会话与模型 Key",
         entry="被宿主加载：skills/ + manifest（无独立进程）",
-        dispatch="宿主按需调用；本框架不常驻、不自派任务",
+        dispatch="宿主在自己进程内直接调用；不经过 MCP、不开端口",
         human_in_loop="宿主侧对话里，人跟宿主说话",
         needs_hub=False,
+        transport="宿主内嵌（无服务、无端口）",
         fits=["把能力挂进别人的 Agent 宿主", "一次问答式调用", "不给对方部署服务端"],
         rejects=["需要常驻定时任务", "需要跨机多 Agent 协作", "需要人管理角色/额度"],
         rules=["不得起后台循环或常驻端口",
@@ -62,15 +65,17 @@ MODES: Dict[str, Mode] = {
                "技能按宿主工具名映射，映射不上标不可用（不静默失败）"],
     ),
     "standalone": Mode(
-        name="standalone", title="独立模式",
+        name="standalone", title="独立模式（MCP server）",
         owner="本框架持有：Hub + 席位进程 + 流水线",
-        entry="multi-agent serve / agent / coordinator / pipeline",
-        dispatch="CLI 或 HTTP 提交；协调者按 DAG 派活",
+        entry="multi-agent mcp-server（stdio MCP）/ serve / agent / coordinator",
+        dispatch="外部客户端经 MCP 调工具派活；也支持 CLI / HTTP / DAG",
         human_in_loop="人不在环里，只在出事时看日志与 trace",
         needs_hub=True,
+        transport="MCP（stdio 或挂在 Hub 上的远程工具）",
         fits=["定时流水线（日报、盘后结算）", "跨机多 Agent 协作", "无人值守的长任务"],
         rejects=["需要临时加人/改角色", "需要看着谁在忙再派活"],
-        rules=["角色集合启动时写死，改角色要重启席位",
+        rules=["对外入口是 MCP 工具：客户端看到的是 capability/action，不是编排",
+               "角色集合启动时写死，改角色要重启席位",
                "任务必须带 capability/action，调度不猜",
                "失败按重试/降级走，不静默吞"],
     ),
@@ -81,6 +86,7 @@ MODES: Dict[str, Mode] = {
         dispatch="人在面板上派活 / 空闲 Agent 认领 / 定时模板派活",
         human_in_loop="人在环里：看得见清单与挂载，点按钮派活",
         needs_hub=True,
+        transport="HTTP 管理页（人在这里点）",
         fits=["先看清有多少 Agent/角色/技能/知识库/模型再决定怎么用",
               "临时建角色、临时派活", "把空闲角色拿出来干活"],
         rejects=["纯无人值守（该用 standalone）", "宿主内嵌（该用 plugin）"],
