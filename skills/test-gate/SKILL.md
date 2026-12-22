@@ -38,6 +38,22 @@ python -m multi_agent.integrations.release_test \
 - `pool.map` 保序，报告分片顺序与 plan 的 `s1..sN` 一致；`--concurrency 1` 可回退串行。
 - Hub 流水线里的 `release_test` 仍通过 `foreach` 逐片派单并发执行。
 
+## 隔离（默认开，每片一份）
+
+每个分片都是一次 `run_shard`，默认自带隔离；多 agent 并发跑片时互不相干。
+
+- **代码副本**：git 仓走 worktree；工作区有未提交改动时用 `git stash create` 造临时
+  commit（不改工作区），未跟踪文件逐个复制。非 git 目录整体复制。
+- **环境副本**：子进程只拿白名单变量（PATH/LANG/TZ/代理/证书），`HOME`、`TMPDIR`、
+  `XDG_*` 全指向沙箱根，`PYTHONPATH` 指向副本，`PYTHONNOUSERSITE=1`。
+- **收尾**：worktree `remove --force` + 删沙箱根；失败补 `prune`，不在源仓留元数据。
+- **失败即失败**：沙箱起不来返回 `sandbox_failed`，**不会退回原地执行**——退回去等于静默
+  失去隔离。
+- 回执里的 `sandbox` 字段写明 `isolated/backend/root/dirty`，报告不展示路径。
+
+容器后端（docker/podman）未实现：本机无运行时，写了也跑不起来；CI 的 GitHub runner
+本身是一次性容器。要加只需新增 backend，`run` 契约不变。
+
 ## 判定与产出
 
 - 退出码：`0` 通过 / `1` 未通过 / `2` 参数、规则或依赖错——CI 只认这个数。
@@ -51,3 +67,19 @@ python -m multi_agent.integrations.release_test \
 
 `<repo>/release.gate.json`：`patterns`、`extra_args`、`stages`（覆盖片数/超时/严格度）；
 不写走默认，写坏直接失败，不静默退回默认。项目之间规则不互相借用。
+
+`tester/run`（repo_tests）同样默认隔离，单任务一次沙箱；显式传 `"sandbox": false`
+才会原地跑。
+
+### sandbox 段（都可省，默认开启）
+
+```json
+{"sandbox": {"enabled": true, "copy": "auto", "backend": "auto",
+             "env": {"DATAHUB_ROOT": "{sandbox}/data"}}}
+```
+
+- `enabled`：开关；`copy`：`auto`（git 走 worktree）或 `copy`（整体复制）。
+- `env`：额外环境变量，值里的 `{sandbox}` 替换成沙箱根——把项目的数据库/数据目录
+  指进沙箱，测试就不会碰真实数据。
+- `backend`：`auto`/`worktree`/`copy`；写 `docker` 等会直接报错（容器后端未实现，
+  不接受静默降级）。
