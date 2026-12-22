@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +16,7 @@ from multi_agent.panel.costs import collect_cost
 from multi_agent.panel.inventory import HubProbe, PanelState
 from multi_agent.panel.server import PanelServer
 from multi_agent.panel.workspace import (load_workspace, render_workspace_snapshot,
-                                         render_company_html)
+                                         render_company_html, WorkspaceState)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT / "config" / "panel_workspace.yaml"
@@ -37,6 +38,32 @@ def _state(tmp_path: Path) -> PanelState:
     src = tmp_path / "p.yaml"
     src.write_text(BASE, encoding="utf-8")
     return PanelState(str(src), state_path=str(tmp_path / "state.json"), hub=HubProbe(""))
+
+
+def _workspace(tmp_path: Path):
+    src = tmp_path / "p.yaml"
+    src.write_text(BASE, encoding="utf-8")
+    ws = tmp_path / "ws.yaml"
+    ws.write_text(f"""
+workspace: demo
+title: 园区管理台
+apps:
+  - id: app1
+    title: 基础园区
+    profile: {src}
+""", encoding="utf-8")
+    return ws
+
+
+def _post_json(url: str, payload: dict):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"},
+                                 method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:  # noqa: S310
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
 
 
 # ---------------- 派活目标 / 离线状态 ----------------
@@ -169,7 +196,7 @@ def test_company_snapshot_has_roles_and_cost(tmp_path):
     res = render_workspace_snapshot(str(WORKSPACE), str(out), offline=True)
     assert set(res["apps"]) >= {"debate_stock", "balance_ai", "meeting"}
     text = out.read_text(encoding="utf-8")
-    assert "我的公司" in text
+    assert "园区管理台" in text
     assert "analyst_macro" in text
     assert "最近一轮费用" in text and "费用" in text
 
@@ -202,6 +229,99 @@ apps:
             assert data["apps"][0]["id"] == "app1"
     finally:
         srv.stop()
+
+
+def test_register_park_http_persists_and_lists(tmp_path):
+    ws = _workspace(tmp_path)
+    srv = PanelServer(workspace=str(ws), port=0)
+    srv.start_background()
+    manifest = {
+        "id": "research_lab", "title": "研究园区",
+        "description": "八角色研究编排",
+        "roles": [
+            {"name": "research_lab", "actions": ["explore"],
+             "description": "实验官"},
+            {"name": "research_report", "actions": ["build"],
+             "description": "报告官"},
+        ],
+    }
+    try:
+        code, data = _post_json(srv.url + "/api/workspace/parks/register", manifest)
+        assert code == 200 and data["ok"] is True
+        assert data["park"]["id"] == "research_lab"
+        with urllib.request.urlopen(srv.url + "/api/workspace", timeout=5) as r:  # noqa: S310
+            snap = json.loads(r.read().decode())
+        park = next(a for a in snap["apps"] if a["id"] == "research_lab")
+        assert park["title"] == "研究园区"
+        assert {r["name"] for r in park["roles"]} == {
+            "research_lab/research_lab", "research_lab/research_report"}
+        # 重名不能静默覆盖
+        code, data = _post_json(srv.url + "/api/workspace/parks/register", manifest)
+        assert code == 409 and data["code"] == "park_exists"
+        with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310
+            page = r.read().decode()
+        assert "研究园区" in page and "公共任务入口" in page and "园区公共 Agent 池" in page
+        # 重新加载 WorkspaceState 也能看到（登记落盘在 parks/*.yaml）
+        reloaded = WorkspaceState(str(ws))
+        assert reloaded.app("research_lab") is not None
+    finally:
+        srv.stop()
+
+
+def test_global_entry_uses_strong_planner_then_park_orchestration(tmp_path):
+    ws = _workspace(tmp_path)
+    st = WorkspaceState(str(ws))
+    res = st.register_park({
+        "id": "research_lab", "title": "研究园区",
+        "roles": [{"name": "research_lab", "actions": ["explore"]}],
+    })
+    assert res["ok"] is True
+    calls = []
+
+    def fake_orchestrate(goal, **kw):
+        calls.append((goal, kw))
+        return {"ok": True, "mode": "template_less",
+                "run": {"id": "run-1", "state": "running"}}
+
+    for app_state in st.apps.values():
+        app_state.orchestrate = fake_orchestrate  # type: ignore[assignment]
+    prompts = []
+
+    def planner(prompt, system):
+        prompts.append((prompt, system))
+        return {"ok": True, "text": json.dumps(
+            {"park": "research_lab", "reason": "这是研究类目标"})}
+
+    out = st.orchestrate_global("跑一个因子实验", planner=planner, wait=False)
+    assert out["ok"] is True
+    assert out["park"]["id"] == "research_lab"
+    assert out["route"]["source"] == "llm"
+    assert out["route"]["degraded"] is False
+    assert "research_lab" in prompts[0][0]
+    assert calls and calls[0][0] == "跑一个因子实验"
+    assert calls[0][1]["wait"] is False
+    # 强模型不可用且目标没有园区/角色关键词：明确报路由不可用，不瞎选
+    out = st.orchestrate_global(
+        "今天天气怎么样",
+        planner=lambda p, s: {"ok": False, "degraded": True, "reason": "no token"},
+        wait=False)
+    assert out["ok"] is False and out["code"] == "route_unavailable"
+
+
+def test_register_park_replace_overrides_static_and_survives_reload(tmp_path):
+    ws = _workspace(tmp_path)
+    st = WorkspaceState(str(ws))
+    res = st.register_park({
+        "id": "app1", "title": "重登记园区", "replace": True,
+        "roles": [{"name": "r1", "actions": ["argue"]}],
+    })
+    assert res["ok"] is True
+    assert next(a for a in st.snapshot()["apps"] if a["id"] == "app1")["title"] == "重登记园区"
+    reloaded = WorkspaceState(str(ws))
+    snap = reloaded.snapshot()
+    app = next(a for a in snap["apps"] if a["id"] == "app1")
+    assert app["title"] == "重登记园区"
+    assert [r["name"] for r in app["roles"]] == ["app1/r1"]
 
 
 def test_company_page_renders_missing_activity_safely():

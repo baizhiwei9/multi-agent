@@ -20,6 +20,9 @@
     POST /api/teams/register {team_id}         登记团队模板并返回各 Agent 的 attach 命令
     POST /api/teams/preset {team_id, agent_id, preset, command?} 保存 Agent 接入运行时/自定义命令
     POST /api/agents/remove {agent_id, team_id?} 移除/解绑 Agent（Hub 拉黑 + 清本地记录）
+    POST /api/workspace/parks/register {id,title,roles,hub_url?} 园区入住（登记无固定 Agent 的园区）
+    POST /api/workspace/orchestrate {goal, wait?} 公共任务入口：强思考模型选园区后编排
+    POST /api/workspace/agents/remove {agent_id} 从公共池移除共享 Agent
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -101,9 +104,22 @@ def _make_handler(state: PanelState, token: Optional[str],
                 supplied = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
             return supplied == token
 
+        def _cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, X-Panel-Token, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send(self, status: int, payload: Any = None) -> None:
             body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
+            self._cors()
             if payload is not None:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -231,6 +247,31 @@ def _make_handler(state: PanelState, token: Optional[str],
             except (ValueError, UnicodeDecodeError) as e:
                 return self._error(400, "bad_request", str(e))
             try:
+                if workspace is not None and path in (
+                        "/api/parks/register", "/api/workspace/parks/register"):
+                    res = workspace.register_park(body)
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "park_exists" else 400)
+                    return self._send(status, res)
+                if workspace is not None and path == "/api/workspace/orchestrate":
+                    wait = body.get("wait", False)
+                    if isinstance(wait, str):
+                        wait = wait.lower() not in ("0", "false", "no")
+                    res = workspace.orchestrate_global(
+                        str(body.get("goal") or ""),
+                        body.get("params") if isinstance(body.get("params"), dict) else {},
+                        wait=bool(wait),
+                        poll_interval=float(body.get("poll_interval") or 0.15),
+                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        idempotency_key=str(body.get("idempotency_key") or ""))
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") in ("route_unavailable", "no_capability",
+                                                   "plan_invalid", "agent_offline",
+                                                   "state_persist_failed") else 400)
+                    return self._send(status, res)
+                if workspace is not None and path == "/api/workspace/agents/remove":
+                    res = workspace.remove_agent(str(body.get("agent_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
                 st = self._app_state(parsed)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),

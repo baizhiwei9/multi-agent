@@ -57,8 +57,10 @@ def build_catalog(profile: Any, live_agents: Optional[List[Dict[str, Any]]] = No
     for a in live:
         by_agent.setdefault(str(a.get("agent_id") or ""), []).append(a)
 
-    def live_info(agent_id: str) -> Dict[str, Any]:
-        agents = by_agent.get(agent_id) or []
+    def live_info(agent_id: str = "",
+                  agents: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        if agents is None:
+            agents = by_agent.get(agent_id) or []
         alive = [a for a in agents if a.get("alive")]
         models = _dedupe([str(m) for a in alive for m in (a.get("models") or []) if m])
         slots = sum(int(a.get("slots") or 1) for a in alive)
@@ -83,11 +85,19 @@ def build_catalog(profile: Any, live_agents: Optional[List[Dict[str, Any]]] = No
     for role in getattr(profile, "roles", {}).values():
         dep = profile.deployable(role)
         model = dep.get("model") or {}
-        li = live_info(role.agent)
+        if role.agent:
+            role_agents = by_agent.get(role.agent, [])
+        else:
+            role_agents = [
+                a for a in live
+                if any(str(lr.get("name") or "") == role.name
+                       for lr in (a.get("roles") or []))
+            ]
+        li = live_info(role.agent, role_agents)
         # 在线 Agent 上同名角色注册的 actions / 自报，补充进目录（交集之外仍以
         # profile 可派动作与在线 handler 是否支持为准，在 dispatch 时再校验）。
         live_role_updates: List[Dict[str, Any]] = []
-        for a in by_agent.get(role.agent, []):
+        for a in role_agents:
             for lr in a.get("roles") or []:
                 if str(lr.get("name") or "") == role.name:
                     live_role_updates.append(lr)

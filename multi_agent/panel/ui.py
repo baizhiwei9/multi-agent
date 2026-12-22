@@ -89,6 +89,7 @@ PANEL_HTML = r"""<!doctype html>
   <span class="badge" id="hub">Hub 未配置</span>
   <span class="badge" id="src"></span>
   <span style="flex:1"></span>
+  <button onclick="goHome()">← 园区管理台</button>
   <button class="primary" onclick="openLatestDag()">看最近一轮 DAG</button>
   <button onclick="load()">刷新</button>
   <button onclick="reloadProfile()">重载 profile</button>
@@ -239,6 +240,9 @@ function toast(msg, bad) {
   el.style.display = "block";
   el.style.borderColor = bad ? "var(--red)" : "var(--green)";
   clearTimeout(el._t); el._t = setTimeout(() => el.style.display = "none", bad ? 7000 : 3200);
+}
+function goHome() {
+  location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
 }
 async function api(path, body) {
   const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},

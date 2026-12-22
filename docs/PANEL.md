@@ -298,6 +298,23 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个应用，
   否则不归入，避免不同应用重复计费。
 
+### 10.4 园区入住 / 共享 Agent 池 / 公共任务入口
+
+AK 应用可以按「园区」入住面板，不再把 Agent 固定绑在园区里：
+
+- **园区 profile**：无固定 Agent，只声明角色/动作/模型类型；用
+  `POST /api/workspace/parks/register`（字段 `id/title/roles/hub_url`）登记，
+  profile 落到 workspace 的 `parks/` 目录；同 id 登记时带 `replace` 可覆盖静态配置；
+- **公共 Agent 池**：Agent 在 Hub 上注册自己的角色，不强归属某个园区；一个 Agent 可以
+  注册多个园区的角色，面板首页汇总所有园区的 `live_agents`（按 agent id 去重），
+  可查看槽位并移除；
+- **园区内任务入口**：`?app=<park>` 页面里按角色派活或无模板编排，能力目录在园区
+  角色没有固定 `agent` 时，会从公共池里聚合支持该角色的 Agent 槽位；
+- **公共任务入口**：`POST /api/workspace/orchestrate {goal}` 先用 `planner` 强思考模型
+  从园区目录里选园区，再把目标交给该园区按角色拆单/编排；模型不可用时只在目标能
+  匹配园区/角色关键词时降级，否则明确返回 `route_unavailable`；
+- `parks/` 里的动态园区在重启后继续生效，并覆盖同 id 的静态 workspace 配置。
+
 ## 11. 团队派活与 DAG 调用图
 
 派活有两种入口：

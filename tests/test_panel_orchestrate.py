@@ -60,6 +60,33 @@ def _live(agent_id="a1", slots=2, in_use=0):
     }
 
 
+def test_catalog_aggregates_shared_pool_for_unowned_role(tmp_path):
+    """园区角色没有固定 Agent：catalog 必须从共享池里汇总席位，而不是显示 0。"""
+    src = tmp_path / "park.yaml"
+    src.write_text("""
+profile: park
+title: 测试园区
+models:
+  deep: {kind: think, model: m1}
+default_model: deep
+roles:
+  - {name: shared, actions: [scan]}
+""", encoding="utf-8")
+    prof = load_profile(str(src))
+    live = [
+        _live("shared-1", slots=2, in_use=1),
+        _live("shared-2", slots=3, in_use=0),
+    ]
+    for a in live:
+        a["roles"] = [{"name": "shared", "actions": ["scan"]}]
+    cat = build_catalog(prof, live)
+    entry = next(c for c in cat if c["role"] == "shared" and c["action"] == "scan")
+    assert entry["slots"] == 5
+    assert entry["in_use"] == 1
+    assert entry["available_slots"] == 4
+    assert set(entry["live"]["live_agent_ids"]) == {"shared-1", "shared-2"}
+
+
 class RecordingHub:
     configured = True
 
