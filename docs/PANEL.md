@@ -266,8 +266,9 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - **按角色**：选角色 + 动作 + 模型要求；目标团队不在线、但同 capability/action 有别的在线席位时，
   按 capability 路由；在线但没有任何席位支持时直接拒绝 `agent_offline`，不丢进队列等失败。
 - **按团队**：选有 `manager` 的 Agent，页面列出该经理角色匹配的任务模板；
-  派给经理后，经理的 handler 往下拆子任务。debate_stock 里经理是 `debate/run`，
-  它把一轮拆成 4 个分析师的 `brief` + 经理的 `verdict`，子任务会出现在同一 `round` 里。
+  派给经理后，经理的 handler 往下拆子任务。debate_stock 里经理是 **Supervisor**
+  （`supervisor/run`，内部复用评议引擎），它把一轮拆成 4 个分析师的 `brief` +
+  Supervisor 的 `verdict`，子任务会出现在同一 `round` 里。
 
 子任务图：
 

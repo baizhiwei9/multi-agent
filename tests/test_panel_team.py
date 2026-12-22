@@ -62,12 +62,33 @@ def _live(agent_id="a1", capability="r1", action="argue"):
 
 def test_debate_stock_profile_exposes_real_app_roles_and_team_manager():
     prof = load_profile(str(PROFILES / "debate_stock.yaml"))
-    assert prof.agents["desk"].manager == "debate"
-    assert "debate" in prof.agents["desk"].roles
+    assert prof.agents["desk"].manager == "supervisor"
+    assert "supervisor" in prof.agents["desk"].roles
+    assert "run" in prof.roles["supervisor"].actions
     assert prof.roles["analyst_macro"].actions == ["brief"]
     assert prof.roles["news"].actions == ["collect", "triage"]
     assert any(t.model_kind == "think" for t in prof.tasks)
     assert any(t.model_kind == "judge" for t in prof.tasks)
+
+
+def test_supervisor_is_the_team_driver_in_the_debate_project():
+    from examples.detective_panel import project
+
+    installed = project.install(instances=1)
+    supervisor = next(r for r in installed.role_specs() if r.name == "supervisor")
+    assert "run" in supervisor.actions
+
+    class FakeRuntime:
+        def __init__(self):
+            self.client = None
+            self._handlers = {}
+
+        def add_handler(self, capability, action, fn):
+            self._handlers[(capability, action)] = fn
+
+    rt = FakeRuntime()
+    installed.register(rt)
+    assert ("supervisor", "run") in rt._handlers
 
 
 def test_manager_must_be_one_of_the_agents_roles(tmp_path):

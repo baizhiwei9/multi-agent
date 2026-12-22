@@ -34,7 +34,7 @@ def test_unknown_mode_rejected():
 # ---------------- 三份示例配置 ----------------
 
 @pytest.mark.parametrize("name,agents,roles", [
-    ("debate_stock", 5, 11),
+    ("debate_stock", 5, 10),
     ("balance_ai", 5, 15),
     ("meeting", 4, 6),
 ])

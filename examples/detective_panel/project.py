@@ -59,6 +59,7 @@ from multi_agent.frameworks.events.scout import EventScout
 from multi_agent.frameworks.keywords import (KeywordSet, is_same_day, item_time,
                                              published_day, today_str)
 from multi_agent.integrations import llm as llm_layer
+from multi_agent.integrations import debate as debate_layer
 from multi_agent.integrations.supervisor import ledger as supervisor_ledger
 from multi_agent.integrations.supervisor import pack as supervisor_pack
 from multi_agent.projects import REGISTRY, Project, RoleSpec
@@ -1517,8 +1518,9 @@ class DetectivePanelProject(Project):
                RoleSpec("handoff", ["pack", "ledger"],
                         "Handoff：送审件打包（截断/限额）+ 送审台账",
                         instances=1),
-               RoleSpec(JUDGE["capability"], [JUDGE["action"], "argue"],
-                        "Supervisor：经理——汇总研究员观点、与 Debate 质询方辩论、最后签发",
+               RoleSpec(JUDGE["capability"], [JUDGE["action"], "argue", "run"],
+                        "Supervisor：经理——接团队派活、往下拆整轮任务，"
+                        "汇总研究员观点、与 Debate 质询方辩论、最后签发",
                         instances=1),
                RoleSpec("challenger", ["argue"],
                         "Debate 质询方（红队）：对经理的判断提反例与失效条件", instances=1),
@@ -1557,7 +1559,11 @@ class DetectivePanelProject(Project):
                 "ledger": lambda p, c: supervisor_ledger(p or {}, c),
             },
             JUDGE["capability"]: {JUDGE["action"]: verdict,
-                                  "argue": lambda p, c: speak(MANAGER, p, c)},
+                                  "argue": lambda p, c: speak(MANAGER, p, c),
+                                  # 团队经理入口：Supervisor/run 走同一个评议引擎，
+                                  # 把一轮拆成分析师的 brief 与经理的 verdict。
+                                  "run": lambda p, c: debate_layer.run_action(
+                                      "run", p or {}, c, client=self._client)},
             "challenger": {"argue": lambda p, c: speak(CHALLENGER, p, c)},
             AUDIT["capability"]: {AUDIT["action"]: audit_review},
             VERIFIER["capability"]: {VERIFIER["action"]: self._verify},
