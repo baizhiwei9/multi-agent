@@ -76,6 +76,26 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 #: - drift     结果偏离目标（命中禁止事项、用估算替代实采）
 VERDICTS = ("pass", "missing", "incomplete", "forged", "drift")
 
+#: 判词 → (原则, 为什么)。原则口径引自 pstack 的四个 principle skill
+#: （prove-it-works / explain-the-number / test-behavior-not-implementation /
+#:  encode-lessons-in-structure，cursor/plugins, MIT）。
+#: 这里只做翻译，不改判定：每个判词到底靠哪条原则卡住，写成表就不会每轮重编。
+PRINCIPLE_OF: Dict[str, Tuple[str, str]] = {
+    "missing": ("prove-it-works", "空结果就是没做，不能拿“大概没问题”当过"),
+    "incomplete": ("prove-it-works", "分母固定；少做就是不够，估算不能算完成"),
+    "forged": ("explain-the-number", "数字必须有来源凭证；无凭证/重复充数就是伪造"),
+    "drift": ("test-behavior-not-implementation", "验收看可观察结果，不看模型自述"),
+    "pass": ("encode-lessons-in-structure", "过了就把规则写成检查，不只留在提示词里"),
+}
+
+
+def explain(verdict: str) -> Dict[str, str]:
+    """判词 → 对应原则与一句话理由；未知判词返回空（不猜）。"""
+    item = PRINCIPLE_OF.get(str(verdict))
+    if not item:
+        return {}
+    return {"verdict": str(verdict), "principle": item[0], "why": item[1]}
+
 #: 结果里放列表的常见字段，按顺序找（`path` 未指定时）
 ITEM_KEYS = ("records", "items", "rows", "data", "results", "list")
 
@@ -508,11 +528,13 @@ def evaluate(result: Any, spec: Any = None) -> Dict[str, Any]:
                                     _check_call_count(result, spec)) if x)
 
     if not findings:
-        return _pass(checks=len(explicit) or 1)
+        out = _pass(checks=len(explicit) or 1)
+        out["principle"] = explain("pass")
+        return out
     first = findings[0]
     return {"ok": False, "verdict": first["verdict"], "code": first.get("code"),
             "message": first["message"], "detail": first.get("detail") or {},
-            "findings": findings}
+            "findings": findings, "principle": explain(str(first["verdict"]))}
 
 
 # ───────────────────────────────────────────── 钩子总线
