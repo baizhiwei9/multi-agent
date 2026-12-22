@@ -288,5 +288,16 @@ def test_panel_token_required(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req, timeout=5)  # noqa: S310
         assert e.value.code == 401
+        # 页面读 ?token= 并附 X-Panel-Token；查询参数 token 也能直接鉴权
+        with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310
+            html = r.read().decode("utf-8")
+            assert 'const TOKEN = PARAMS.get("token")' in html
+            assert 'opt.headers["X-Panel-Token"] = TOKEN' in html
+        with urllib.request.urlopen(srv.url + "/api/panel?token=t", timeout=5) as r:  # noqa: S310
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+        req = urllib.request.Request(srv.url + "/api/panel",
+                                     headers={"X-Panel-Token": "t"})
+        with urllib.request.urlopen(req, timeout=5) as r:  # noqa: S310
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
     finally:
         srv.stop()
