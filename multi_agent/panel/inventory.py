@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
@@ -23,10 +24,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 from .costs import collect_cost
 from .profile import Profile, ProfileError, load_profile
+from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
+                          split_goal)
+from .teams import discover_teams, sibling_profile_paths
 
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
 
@@ -113,12 +117,14 @@ class HubProbe:
                     "error": f"{type(e).__name__}: {e}"}
 
     def submit(self, capability: str, action: str, params: Dict[str, Any],
-               agent_id: str = "", labels: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               agent_id: str = "", labels: Optional[Dict[str, Any]] = None,
+               idempotency_key: str = "") -> Dict[str, Any]:
         """提交任务。
 
         Hub 的 `/v1/tasks` 只认 `labels` 做路由，不认顶层 `agent_id`
         （见 `server._submit`）。把「指定 Agent」放进 labels：AgentRuntime
         注册时已经把 `agent_id` 写进 labels，这样路由才会真的只投给这一台。
+        `idempotency_key` 由调用方生成，Hub 按 payload 指纹做幂等去重。
         """
         body: Dict[str, Any] = {"capability": capability, "action": action,
                                 "params": params}
@@ -127,7 +133,17 @@ class HubProbe:
             merged["agent_id"] = agent_id
         if merged:
             body["labels"] = merged
+        if idempotency_key:
+            body["idempotency_key"] = idempotency_key
         return self._post("/v1/tasks", body)
+
+    def task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        if not self.configured or self.offline or not task_id:
+            return None
+        try:
+            return self._get("/v1/tasks/" + str(task_id))
+        except Exception:
+            return None
 
     def agents(self) -> Optional[List[Dict[str, Any]]]:
         """在线 Agent 清单；没配/连不上返回 None，由调用方决定怎么提示。"""
@@ -137,6 +153,15 @@ class HubProbe:
             return list(self._get("/v1/agents").get("agents") or [])
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
+
+    def revoke(self, agent_id: str) -> Dict[str, Any]:
+        """从 Hub 移除并拉黑一个 Agent；面板删除绑定的后端动作。"""
+        if not self.configured or self.offline:
+            return {"ok": False, "code": "hub_unavailable",
+                    "error": "Hub 未接通，无法移除 Agent"}
+        path = "/v1/agents/" + quote(str(agent_id), safe="") + "/revoke"
+        res = self._post(path, {})
+        return res if isinstance(res, dict) else {"ok": True}
 
 
 class PanelState:
@@ -152,14 +177,25 @@ class PanelState:
         if hub_cfg.get("token_env"):
             token = os.environ.get(str(hub_cfg["token_env"]), "")
         token = token or os.environ.get("MULTI_AGENT_TOKEN", "")
-        self.hub = hub or HubProbe(url=str(hub_cfg.get("url") or ""), token=token)
         default_state = Path(self.profile_path).expanduser().with_suffix(".panel_state.json")
         self.state_path = Path(state_path or os.environ.get("MULTI_AGENT_PANEL_STATE")
                                or default_state)
         self._lock = threading.RLock()
         self._claims: Dict[str, Dict[str, Any]] = {}
         self._tasks: List[Dict[str, Any]] = []
+        self._orchestrations: Dict[str, Dict[str, Any]] = {}
+        self._hub_url = str(hub_cfg.get("url") or "").rstrip("/")
+        self._registered_teams: List[str] = []
+        self._agent_presets: Dict[str, Dict[str, str]] = {}
+        self._agent_commands: Dict[str, Dict[str, str]] = {}
+        self._state_error = ""
         self._load_state()
+        if hub is not None:
+            self.hub = hub
+            if getattr(hub, "url", ""):
+                self._hub_url = str(hub.url).rstrip("/")
+        else:
+            self.hub = HubProbe(url=self._hub_url, token=token)
 
     # ---------- 持久化 ----------
     def _load_state(self) -> None:
@@ -167,17 +203,66 @@ class PanelState:
             return
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except ValueError:
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
             return
         self._claims = dict(raw.get("claims") or {})
         self._tasks = list(raw.get("tasks") or [])
+        if raw.get("hub_url"):
+            self._hub_url = str(raw["hub_url"]).rstrip("/")
+        teams = raw.get("registered_teams") or []
+        if isinstance(teams, list):
+            self._registered_teams = [str(t) for t in teams if str(t).strip()]
+        ap = raw.get("agent_presets") or {}
+        if isinstance(ap, dict):
+            self._agent_presets = {
+                str(tid): {str(aid): str(pid) for aid, pid in (rows or {}).items()
+                           if str(aid).strip() and str(pid).strip()}
+                for tid, rows in ap.items() if isinstance(rows, dict)
+            }
+        ac = raw.get("agent_commands") or {}
+        if isinstance(ac, dict):
+            self._agent_commands = {
+                str(tid): {str(aid): str(cmd) for aid, cmd in (rows or {}).items()
+                           if str(aid).strip() and str(cmd).strip()}
+                for tid, rows in ac.items() if isinstance(rows, dict)
+            }
+        orchs = raw.get("orchestrations") or {}
+        if isinstance(orchs, list):
+            self._orchestrations = {
+                str(o.get("id")): o for o in orchs
+                if isinstance(o, dict) and o.get("id")
+            }
+        elif isinstance(orchs, dict):
+            self._orchestrations = {
+                str(k): v for k, v in orchs.items() if isinstance(v, dict)
+            }
 
     def _save_state(self) -> None:
+        """落盘：临时文件原子替换；失败重试一次并向上抛，调用方必须回滚内存态。"""
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"claims": self._claims, "tasks": self._tasks}
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.state_path)
+        payload = {"claims": self._claims, "tasks": self._tasks,
+                   "orchestrations": self._orchestrations,
+                   "hub_url": self._hub_url,
+                   "registered_teams": self._registered_teams,
+                   "agent_presets": self._agent_presets,
+                   "agent_commands": self._agent_commands}
+        data = json.dumps(payload, ensure_ascii=False, indent=2)
+        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
+        last = None
+        for attempt in range(2):
+            try:
+                tmp.write_text(data, encoding="utf-8")
+                tmp.replace(self.state_path)
+                self._state_error = ""
+                return
+            except OSError as e:
+                last = e
+                if attempt == 0:
+                    time.sleep(0.05)
+        self._state_error = f"{type(last).__name__}: {last}"
+        raise OSError(self._state_error)
 
     # ---------- 读 ----------
     def snapshot(self) -> Dict[str, Any]:
@@ -199,6 +284,66 @@ class PanelState:
             cost = collect_cost(app_name=prof.name, roles=prof.roles.keys(),
                                 task_ids=task_ids)
             agents = [self._agent_view(a, hub, busy) for a in prof.agents.values()]
+            catalog = build_catalog(prof, hub.get("agents") or [])
+            idle_agents = [{"id": a["id"], "title": a["title"],
+                            "manager": a.get("manager") or "",
+                            "roles": [r for r in a.get("roles") or []],
+                            "model_kinds": a.get("model_kinds") or [],
+                            "models": a.get("models") or [],
+                            "slots": a.get("slots") or 0,
+                            "in_use": a.get("in_use") or 0,
+                            "available_slots": a.get("available_slots") or 0}
+                           for a in agents if a.get("alive") and a.get("idle")]
+            # profile 未登记的在线 Agent（attach 自定义 / 外部项目）也要出现在
+            # 「空闲可接活」里；否则面板上看不见它，但编排目录里其实能派。
+            profile_ids = {str(a.id) for a in prof.agents.values()}
+            for a in hub.get("agents") or []:
+                aid = str(a.get("agent_id") or "")
+                if not aid or aid in profile_ids or not a.get("alive"):
+                    continue
+                if int(a.get("available_slots") or 0) <= 0:
+                    continue
+                model_names = list(a.get("models") or [])
+                if a.get("model") and str(a["model"]) not in model_names:
+                    model_names.insert(0, str(a["model"]))
+                idle_agents.append({
+                    "id": aid, "title": aid, "manager": "",
+                    "roles": [str(r.get("name") or "") for r in (a.get("roles") or [])
+                              if str(r.get("name") or "")],
+                    "model_kinds": [str(a.get("model_kind"))]
+                                   if a.get("model_kind") else [],
+                    "models": [{"key": m, "kind": str(a.get("model_kind") or ""),
+                                "model": m} for m in model_names],
+                    "slots": int(a.get("slots") or 0),
+                    "in_use": int(a.get("in_use") or 0),
+                    "available_slots": int(a.get("available_slots") or 0),
+                    "live_only": True,
+                })
+            live_agents = []
+            for a in hub.get("agents") or []:
+                aid = str(a.get("agent_id") or "")
+                if not aid:
+                    continue
+                model_names = list(a.get("models") or [])
+                if a.get("model") and str(a["model"]) not in model_names:
+                    model_names.insert(0, str(a["model"]))
+                prof_agent = prof.agents.get(aid)
+                live_agents.append({
+                    "id": aid,
+                    "title": prof_agent.title if prof_agent is not None else aid,
+                    "live_only": aid not in profile_ids,
+                    "manager": prof_agent.manager if prof_agent is not None else "",
+                    "roles": [str(r.get("name") or "") for r in (a.get("roles") or [])
+                              if str(r.get("name") or "")],
+                    "model": str(a.get("model") or ""),
+                    "model_kind": str(a.get("model_kind") or ""),
+                    "models": [{"key": m, "kind": str(a.get("model_kind") or ""),
+                                "model": m} for m in model_names],
+                    "slots": int(a.get("slots") or 0),
+                    "in_use": int(a.get("in_use") or 0),
+                    "available_slots": int(a.get("available_slots") or 0),
+                    "alive": bool(a.get("alive")),
+                })
             return {
                 "profile": {"name": prof.name, "title": prof.title, "mode": prof.mode,
                             "kind": prof.kind, "description": prof.description,
@@ -207,6 +352,8 @@ class PanelState:
                 "hub": {"configured": hub["configured"], "online": hub["online"],
                         "offline": bool(hub.get("offline")),
                         "error": hub["error"],
+                        "url": str(getattr(self.hub, "url", "") or ""),
+                        "token_set": bool(getattr(self.hub, "token", "")),
                         "agents_alive": sum(1 for a in hub["agents"] if a.get("alive")),
                         "tasks_running": sum(1 for t in hub["tasks"]
                                              if t.get("state") not in TERMINAL)},
@@ -221,12 +368,15 @@ class PanelState:
                 "warnings": list(prof.warnings),
                 "activity": activities[:200],
                 "latest_round_task": latest_root,
-                "idle_agents": [{"id": a["id"], "title": a["title"],
-                                 "manager": a.get("manager") or "",
-                                 "roles": [r for r in a.get("roles") or []],
-                                 "model_kinds": a.get("model_kinds") or [],
-                                 "models": a.get("models") or []}
-                                for a in agents if a.get("alive") and a.get("idle")],
+                "idle_agents": idle_agents,
+                "live_agents": live_agents,
+                "catalog": catalog,
+                "dispatchable_actions": dispatchable_catalog(catalog),
+                "orchestrations": list(self._orchestrations.values())[-50:],
+                "registered_teams": list(self._registered_teams),
+                "state": {"ok": not bool(self._state_error),
+                          "error": self._state_error,
+                          "path": str(self.state_path)},
                 "cost": cost,
             }
 
@@ -341,11 +491,37 @@ class PanelState:
 
     def _agent_view(self, agent, hub: Dict[str, Any], busy: Dict[str, Any]) -> Dict[str, Any]:
         d = self.profile.agent_view(agent)
-        live = next((a for a in hub.get("agents") or [] if a.get("agent_id") == agent.id), None)
-        d["registered"] = bool(live)
-        d["alive"] = bool(live and live.get("alive"))
+        lives = [a for a in hub.get("agents") or [] if a.get("agent_id") == agent.id]
+        live = lives[0] if lives else None
+        alive_live = [a for a in lives if a.get("alive")]
+        d["registered"] = bool(lives)
+        d["alive"] = bool(alive_live)
         d["claims"] = {r: c for r, c in self._claims.items()
                        if c.get("agent") == agent.id}
+        live_models: List[str] = []
+        for a in alive_live:
+            for m in a.get("models") or []:
+                if m and str(m) not in live_models:
+                    live_models.append(str(m))
+        d["live"] = {
+            "registered": bool(lives),
+            "alive": bool(alive_live),
+            "model": next((str(a.get("model") or "") for a in alive_live
+                           if a.get("model")), ""),
+            "model_kind": next((str(a.get("model_kind") or "") for a in alive_live
+                                if a.get("model_kind")), ""),
+            "models": live_models,
+            "slots": sum(int(a.get("slots") or 1) for a in alive_live),
+            "in_use": sum(int(a.get("in_use") or 0) for a in alive_live),
+        }
+        d["live"]["available_slots"] = max(
+            0, d["live"]["slots"] - d["live"]["in_use"])
+        d["slots"] = d["live"]["slots"]
+        d["in_use"] = d["live"]["in_use"]
+        d["available_slots"] = d["live"]["available_slots"]
+        d["model"] = d["live"]["model"] or (d.get("model") or "")
+        d["model_kind"] = d["live"]["model_kind"]
+        d["live_models"] = live_models
         # 空闲不是只看进程在线：只在线的且手里没有「在跑/已认领」的角色，才叫可接活。
         states = {}
         kinds = set()
@@ -450,26 +626,49 @@ class PanelState:
             if not deployable["ok"]:
                 return {"ok": False, "code": deployable["code"],
                         "error": f"不可派活：{deployable['reason']}"}
+            old_claims = copy.deepcopy(self._claims)
             self._claims[role_name] = {"agent": agent_id, "owner": owner or agent_id,
                                        "ts": _now()}
-            self._save_state()
+            try:
+                self._save_state()
+            except OSError as e:
+                self._claims = old_claims
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"认领状态落盘失败：{e}"}
             return {"ok": True, "role": role_name, "agent": agent_id}
 
     def release(self, role_name: str) -> Dict[str, Any]:
         with self._lock:
             if role_name not in self._claims:
                 return {"ok": True, "role": role_name, "released": False}
+            old_claims = copy.deepcopy(self._claims)
             self._claims.pop(role_name, None)
-            self._save_state()
+            try:
+                self._save_state()
+            except OSError as e:
+                self._claims = old_claims
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"释放状态落盘失败：{e}"}
             return {"ok": True, "role": role_name, "released": True}
 
     def dispatch(self, role_name: str, action: str = "", params: Optional[Dict[str, Any]] = None,
-                 agent_id: str = "", model_kind: str = "") -> Dict[str, Any]:
+                 agent_id: str = "", model_kind: str = "",
+                 idempotency_key: str = "") -> Dict[str, Any]:
         """派活：先判可派活（模型！），再落到 Hub；Hub 离线就进本地面板待认领队列。"""
         with self._lock:
+            idempotency_key = str(idempotency_key or "").strip()
+            if idempotency_key:
+                existing = next((t for t in self._tasks
+                                 if t.get("idempotency_key") == idempotency_key), None)
+                if existing:
+                    return {"ok": True, "task": existing, "idempotent": True}
             role = self.profile.roles.get(role_name)
             if role is None:
-                return {"ok": False, "code": "role_missing", "error": f"没有这个角色：{role_name!r}"}
+                # profile 没登记的角色：只要 Hub 上有在线 Agent 真的注册了
+                # 这个 capability/action，就允许直接派活；不再要求先补 YAML。
+                return self._dispatch_live_only(
+                    role_name, action, params, agent_id, model_kind,
+                    idempotency_key)
             action = action or (role.actions[0] if role.actions else "")
             if action not in role.actions:
                 return {"ok": False, "code": "action_missing",
@@ -525,6 +724,7 @@ class PanelState:
             wire_params = dict(user_params)
             wire_params.setdefault("_round", round_id)
             wire_params.setdefault("_app", self.profile.name)
+            idempotency_key = idempotency_key or ("panel-" + uuid.uuid4().hex[:12])
             task = {
                 "id": "panel-" + uuid.uuid4().hex[:10], "capability": role_name,
                 "action": action, "params": user_params, "agent_id": owner,
@@ -533,18 +733,146 @@ class PanelState:
                 "model": deployable["model"], "model_kind": model_kind,
                 "requested_agent": agent_id, "routed_agent": target_label,
                 "hub_task": None, "error": "",
+                "idempotency_key": idempotency_key,
             }
             if self.hub.configured:
                 try:
-                    res = self.hub.submit(role_name, action, wire_params, target_label)
+                    res = self._hub_submit(role_name, action, wire_params,
+                                           target_label, idempotency_key)
                     task["hub_task"] = (res.get("task") or {}).get("id") or res.get("id")
                     task["state"] = (res.get("task") or {}).get("state") or "submitted"
                 except Exception as e:
                     task["error"] = f"Hub 提交失败：{type(e).__name__}: {e}"
                     task["state"] = "queued"
+            old_tasks = copy.deepcopy(self._tasks)
             self._tasks.append(task)
-            self._save_state()
+            try:
+                self._save_state()
+            except OSError as e:
+                self._tasks = old_tasks
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"派活状态落盘失败：{e}",
+                        "hub_task": task.get("hub_task"),
+                        "idempotency_key": idempotency_key}
             return {"ok": True, "task": task}
+
+    def _dispatch_live_only(self, role_name: str, action: str,
+                            params: Optional[Dict[str, Any]],
+                            agent_id: str, model_kind: str,
+                            idempotency_key: str) -> Dict[str, Any]:
+        """派给 Hub 在线、但 profile 未登记的角色（attach 自定义 Agent）。"""
+        role_name = str(role_name or "").strip()
+        action = str(action or "").strip()
+        model_kind = str(model_kind or "").strip().lower()
+        if model_kind and model_kind not in ("judge", "think"):
+            return {"ok": False, "code": "bad_request",
+                    "error": "model_kind 只能是 judge / think"}
+        live = self.hub.agents() if self.hub.configured else None
+        if live is None:
+            return {"ok": False, "code": "role_missing",
+                    "error": (f"profile 未登记角色 {role_name!r}，且 Hub 不可用/离线；"
+                              "先接通 Hub 或把角色写进 profile")}
+        alive = [a for a in live if a.get("alive")]
+        role_agents = []
+        available_actions: List[str] = []
+        for a in alive:
+            for r in a.get("roles") or []:
+                if str(r.get("name") or "") != role_name:
+                    continue
+                role_agents.append(a)
+                for act in r.get("actions") or []:
+                    if str(act) not in available_actions:
+                        available_actions.append(str(act))
+        if not role_agents:
+            return {"ok": False, "code": "role_missing",
+                    "error": (f"没有这个角色：{role_name!r}"
+                              "（profile 未登记，Hub 上也没有在线席位）")}
+        if not action:
+            action = available_actions[0] if available_actions else ""
+        if action not in available_actions:
+            return {"ok": False, "code": "action_missing",
+                    "error": (f"角色 {role_name!r} 不支持动作 {action!r}"
+                              f"（在线可选：{available_actions}）")}
+        supports = []
+        for a in role_agents:
+            ok = any(str(r.get("name") or "") == role_name
+                     and action in (r.get("actions") or [])
+                     for r in (a.get("roles") or []))
+            if ok:
+                supports.append(a)
+        if model_kind:
+            supports = [a for a in supports
+                        if str(a.get("model_kind") or "").strip().lower() == model_kind]
+            if not supports:
+                return {"ok": False, "code": "model_kind_mismatch",
+                        "error": (f"任务要求 {model_kind} 模型，但在线席位里没有"
+                                  f"同时支持 {role_name}/{action} 的 {model_kind} Agent")}
+        target = ""
+        if agent_id:
+            target = str(agent_id)
+            if not any(str(a.get("agent_id") or "") == target for a in supports):
+                return {"ok": False, "code": "agent_missing",
+                        "error": (f"在线 Agent {target!r} 不支持 {role_name}/{action}"
+                                  + (f" 且模型类型为 {model_kind}" if model_kind else ""))}
+        elif model_kind:
+            # 指定了模型类型时必须挑一个符合类型的席位；没指定则交给 Hub
+            # `_pick_agent` 按槽位/负载选，避免面板拿着旧快照重复钉同一台。
+            best = sorted(supports, key=lambda a: (
+                1 if int(a.get("available_slots") or 0) <= 0 else 0,
+                -int(a.get("available_slots") or 0),
+                int(a.get("in_use") or 0),
+                str(a.get("agent_id") or "")))
+            target = str(best[0].get("agent_id") or "") if best else ""
+        chosen = next((a for a in supports
+                       if not target or str(a.get("agent_id") or "") == target), {})
+        model_info = {"key": "", "kind": str(chosen.get("model_kind") or model_kind or ""),
+                      "model": str(chosen.get("model") or "")}
+        user_params = dict(params or {})
+        round_id = str(user_params.get("_round") or "round-" + uuid.uuid4().hex[:10])
+        wire_params = dict(user_params)
+        wire_params.setdefault("_round", round_id)
+        wire_params.setdefault("_app", self.profile.name)
+        idempotency_key = idempotency_key or ("panel-" + uuid.uuid4().hex[:12])
+        task = {
+            "id": "panel-" + uuid.uuid4().hex[:10], "capability": role_name,
+            "action": action, "params": user_params, "agent_id": target or agent_id,
+            "round": round_id, "state": "queued", "created": _now(),
+            "source": "panel", "model": model_info, "model_kind": model_kind,
+            "requested_agent": agent_id, "routed_agent": target,
+            "hub_task": None, "error": "", "idempotency_key": idempotency_key,
+            "live_only": True,
+        }
+        if self.hub.configured:
+            try:
+                res = self._hub_submit(role_name, action, wire_params,
+                                       target, idempotency_key)
+                task["hub_task"] = (res.get("task") or {}).get("id") or res.get("id")
+                task["state"] = (res.get("task") or {}).get("state") or "submitted"
+            except Exception as e:  # noqa: BLE001
+                task["error"] = f"Hub 提交失败：{type(e).__name__}: {e}"
+                task["state"] = "queued"
+        old_tasks = copy.deepcopy(self._tasks)
+        self._tasks.append(task)
+        try:
+            self._save_state()
+        except OSError as e:
+            self._tasks = old_tasks
+            return {"ok": False, "code": "state_persist_failed",
+                    "error": f"派活状态落盘失败：{e}",
+                    "hub_task": task.get("hub_task"),
+                    "idempotency_key": idempotency_key}
+        return {"ok": True, "task": task}
+
+    def _hub_submit(self, capability: str, action: str, params: Dict[str, Any],
+                    agent_id: str, idempotency_key: str = "") -> Dict[str, Any]:
+        """调用 HubProbe.submit；兼容测试桩里没有 idempotency_key 参数的 submit。"""
+        try:
+            return self.hub.submit(capability, action, params, agent_id,
+                                   idempotency_key=idempotency_key)
+        except TypeError as e:
+            if "idempotency_key" not in str(e):
+                raise
+            return self.hub.submit(capability, action, params, agent_id)
 
     def create_role(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """在面板上临时建一个角色：写 overlay（不动原 YAML），再重载 profile。"""
@@ -571,30 +899,454 @@ class PanelState:
             entry["skills"] = list(payload["skills"])
         if payload.get("knowledge"):
             entry["knowledge"] = list(payload["knowledge"])
+        for field in ("want_to_do", "can_do"):
+            value = payload.get(field)
+            if isinstance(value, str):
+                value = [x.strip() for x in value.split(",") if x.strip()]
+            if isinstance(value, list) and value:
+                entry[field] = [str(x) for x in value if str(x).strip()]
         with self._lock:
             overlay = self._overlay_file()
+            prior_text: Optional[str] = None
             data = {}
             if overlay.exists():
                 try:
-                    data = json.loads(overlay.read_text(encoding="utf-8")) or {}
+                    prior_text = overlay.read_text(encoding="utf-8")
+                    data = json.loads(prior_text) or {}
                 except ValueError:
                     data = {}
             data.setdefault("roles", [])
             data["roles"] = [r for r in data["roles"] if r.get("name") != name] + [entry]
-            overlay.parent.mkdir(parents=True, exist_ok=True)
-            overlay.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                overlay.parent.mkdir(parents=True, exist_ok=True)
+                overlay.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                   encoding="utf-8")
+            except OSError as e:
+                return {"ok": False, "code": "overlay_persist_failed",
+                        "error": f"overlay 写入失败：{e}"}
             try:
                 self.profile = load_profile(self.profile_path, overlay=str(overlay))
             except ProfileError as e:
-                data["roles"] = [r for r in data["roles"] if r.get("name") != name]
-                overlay.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                   encoding="utf-8")
+                try:
+                    if prior_text is None:
+                        overlay.unlink(missing_ok=True)
+                    else:
+                        overlay.write_text(prior_text, encoding="utf-8")
+                except OSError:
+                    pass
                 return {"ok": False, "code": "profile_invalid", "error": str(e)}
             agent = self.profile.agents.get(agent_id)
             if agent and name not in agent.roles:
                 agent.roles.append(name)
             return {"ok": True, "role": self.profile.role_view(self.profile.roles[name]),
                     "overlay": str(overlay)}
+
+
+    # ---------- 无模板编排：拆分 → 校验 → 按依赖派活 → 归并 ----------
+    def catalog(self) -> List[Dict[str, Any]]:
+        """当前可派能力目录（profile + Hub 在线注册 + 角色自我上报）。"""
+        with self._lock:
+            live = self.hub.agents() if self.hub.configured else None
+            return build_catalog(self.profile, live or [])
+
+    def orchestration(self, run_id: str) -> Dict[str, Any]:
+        with self._lock:
+            run = self._orchestrations.get(str(run_id))
+            if run is None:
+                return {"ok": False, "code": "run_missing",
+                        "error": f"没有这个编排：{run_id!r}"}
+            return {"ok": True, "run": copy.deepcopy(run)}
+
+    def orchestrate(self, goal: str, params: Optional[Dict[str, Any]] = None,
+                    template_id: str = "", planner=None, merger=None, *,
+                    wait: bool = True, poll_interval: float = 0.15,
+                    timeout_s: float = 120.0,
+                    idempotency_key: str = "") -> Dict[str, Any]:
+        """统一编排入口。
+
+        - 给了 `template_id`：按原逻辑直接派给模板经理（不拆单）。
+        - 没给模板：拆成经 `plan_graph` 校验的 DAG；按波次派给能力目录里的
+          角色，全部收口后归并。规划/归并模型不可用时走明确的降级路径。
+        """
+        goal = str(goal or "").strip()
+        params = dict(params or {})
+        template_id = str(template_id or "").strip()
+        if idempotency_key:
+            with self._lock:
+                existing = next((r for r in self._orchestrations.values()
+                                 if r.get("idempotency_key") == idempotency_key), None)
+                if existing:
+                    return {"ok": True, "mode": existing.get("mode") or "template_less",
+                            "run": copy.deepcopy(existing), "idempotent": True}
+        if template_id:
+            tpl = next((t for t in self.profile.tasks if t.id == template_id), None)
+            if tpl is None:
+                return {"ok": False, "code": "template_missing",
+                        "error": f"没有这个模板：{template_id!r}"}
+            merged = dict(tpl.params or {})
+            merged.update(params)
+            res = self.dispatch(tpl.capability, tpl.action, merged,
+                                agent_id=tpl.agent or "", model_kind=tpl.model_kind or "",
+                                idempotency_key=idempotency_key or
+                                ("tpl-" + uuid.uuid4().hex[:12]))
+            if not res.get("ok"):
+                return res
+            return {"ok": True, "mode": "template", "task": res["task"],
+                    "idempotent": bool(res.get("idempotent"))}
+
+        if not goal:
+            return {"ok": False, "code": "bad_request", "error": "需要 goal 或 template_id"}
+        with self._lock:
+            live = self.hub.agents() if self.hub.configured else None
+            catalog = build_catalog(self.profile, live or [])
+        split = split_goal(goal, catalog, planner)
+        if not split.get("ok"):
+            return split
+
+        plan = split["plan"]
+        verified = split["verified"]
+        round_id = str(params.get("_round") or ("round-orch-" + uuid.uuid4().hex[:10]))
+        run_id = "orch-" + uuid.uuid4().hex[:10]
+        nodes: Dict[str, Dict[str, Any]] = {}
+        for node in plan.get("nodes") or []:
+            nid = str(node["id"])
+            nodes[nid] = {
+                "id": nid, "question": node.get("question") or node.get("produces") or "",
+                "produces": node.get("produces") or nid,
+                "capability": node.get("capability") or "",
+                "action": node.get("action") or "",
+                "params": dict(node.get("params") or {}),
+                "depends_on": list(node.get("blocked_by") or []),
+                "accept": node.get("accept"), "refute": node.get("refute"),
+                "state": "pending", "task_id": None, "local_task_id": None,
+                "agent_id": "", "result": None, "summary": "", "error": "",
+                "idempotency_key": f"{run_id}:{nid}",
+            }
+        run = {
+            "id": run_id, "goal": goal, "mode": "template_less",
+            "state": "running", "created": _now(), "updated": _now(),
+            "round": round_id,
+            "plan": plan, "verified": verified,
+            "plan_source": split.get("source") or "",
+            "plan_degraded": bool(split.get("degraded")),
+            "plan_reason": split.get("reason") or "",
+            "waves": list(verified.get("waves") or []),
+            "nodes": nodes, "output": "", "merge": None, "error": "",
+            "idempotency_key": idempotency_key,
+            "persistence_error": "",
+        }
+        with self._lock:
+            old_orchs = copy.deepcopy(self._orchestrations)
+            self._orchestrations[run_id] = run
+            if len(self._orchestrations) > 50:
+                for old_id in sorted(self._orchestrations,
+                                     key=lambda k: float(
+                                         self._orchestrations[k].get("created") or 0)
+                                     )[:-50]:
+                    self._orchestrations.pop(old_id, None)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._orchestrations = old_orchs
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"编排状态落盘失败：{e}"}
+        thread = threading.Thread(
+            target=self._run_orchestration,
+            args=(run_id, params, float(poll_interval), float(timeout_s), merger),
+            name=f"panel-orch-{run_id}", daemon=True)
+        thread.start()
+        if not wait:
+            with self._lock:
+                return {"ok": True, "mode": "template_less",
+                        "run": copy.deepcopy(self._orchestrations[run_id])}
+        deadline = _now() + float(timeout_s) * max(2, len(verified.get("waves") or []) + 1)
+        while _now() < deadline:
+            thread.join(timeout=min(0.2, max(0.01, float(poll_interval))))
+            with self._lock:
+                cur = self._orchestrations.get(run_id) or {}
+                if cur.get("state") in ("succeeded", "partial", "failed", "planned",
+                                        "cancelled"):
+                    return {"ok": cur.get("state") in ("succeeded", "partial",
+                                                       "planned"),
+                            "mode": "template_less", "run": copy.deepcopy(cur)}
+            if not thread.is_alive():
+                break
+        with self._lock:
+            cur = copy.deepcopy(self._orchestrations.get(run_id) or {})
+        return {"ok": cur.get("state") in ("succeeded", "partial", "planned"),
+                "mode": "template_less", "run": cur}
+
+    def _save_orchestration(self, run_id: str) -> None:
+        with self._lock:
+            try:
+                self._save_state()
+                if run_id in self._orchestrations:
+                    self._orchestrations[run_id]["persistence_error"] = ""
+            except OSError as e:
+                if run_id in self._orchestrations:
+                    self._orchestrations[run_id]["persistence_error"] = str(e)
+
+    def _run_orchestration(self, run_id: str, user_params: Dict[str, Any],
+                           poll_interval: float, timeout_s: float,
+                           merger=None) -> None:
+        try:
+            with self._lock:
+                run = self._orchestrations.get(run_id)
+                if run is None:
+                    return
+                plan = copy.deepcopy(run["plan"])
+                waves = [list(w) for w in run.get("waves") or []]
+                goal = run.get("goal") or ""
+                round_id = run.get("round") or ""
+            try:
+                hub_snap = self.hub.snapshot()
+            except Exception as e:  # noqa: BLE001
+                hub_snap = {"configured": self.hub.configured, "online": False,
+                            "error": f"{type(e).__name__}: {e}"}
+            if not self.hub.configured or not hub_snap.get("online"):
+                with self._lock:
+                    run = self._orchestrations.get(run_id)
+                    if run is not None:
+                        run["state"] = "planned"
+                        run["note"] = ("Hub 离线，计划已生成并保存，尚未派发"
+                                       + (f"：{hub_snap.get('error')}"
+                                          if hub_snap.get("error") else ""))
+                        run["updated"] = _now()
+                self._save_orchestration(run_id)
+                return
+
+            # 逐波执行：同层并行提交，等本层节点全部终态后再进入下一层。
+            for wave in waves:
+                with self._lock:
+                    run = self._orchestrations[run_id]
+                    nodes = run["nodes"]
+                    for nid in wave:
+                        node = nodes[nid]
+                        deps = node.get("depends_on") or []
+                        bad = [d for d in deps
+                               if nodes.get(d, {}).get("state") != "succeeded"]
+                        if bad:
+                            node["state"] = "skipped"
+                            node["error"] = "依赖未成功：" + ", ".join(bad)
+                    self._save_orchestration(run_id)
+                    runnable = [nid for nid in wave
+                                if nodes[nid].get("state") == "pending"]
+                for nid in runnable:
+                    self._submit_orch_node(run_id, nid, user_params, round_id)
+                if not runnable:
+                    continue
+                hub_ids = []
+                with self._lock:
+                    nodes = self._orchestrations[run_id]["nodes"]
+                    for nid in runnable:
+                        node = nodes[nid]
+                        if node.get("state") == "running" and node.get("task_id"):
+                            hub_ids.append((nid, str(node["task_id"])))
+                deadline = _now() + max(0.05, timeout_s)
+                pending = {nid: tid for nid, tid in hub_ids}
+                while pending and _now() < deadline:
+                    changed = False
+                    for nid, tid in list(pending.items()):
+                        task = self._lookup_hub_task(tid)
+                        if task is None:
+                            continue
+                        st = str(task.get("state") or "")
+                        if st in TERMINAL:
+                            with self._lock:
+                                node = self._orchestrations[run_id]["nodes"][nid]
+                                node["task_id"] = str(task.get("id") or tid)
+                                node["agent_id"] = str(task.get("agent_id") or "")
+                                node["result"] = task.get("result")
+                                node["summary"] = _result_summary(task.get("result"))
+                                if st == "succeeded":
+                                    node["state"] = "succeeded"
+                                    node["error"] = ""
+                                else:
+                                    node["state"] = "failed"
+                                    node["error"] = _result_summary(
+                                        task.get("error")) or f"任务状态：{st}"
+                                node["finished"] = _now()
+                                changed = True
+                            pending.pop(nid, None)
+                        else:
+                            with self._lock:
+                                node = self._orchestrations[run_id]["nodes"][nid]
+                                if node.get("state") != "running":
+                                    node["state"] = "running"
+                                if task.get("agent_id"):
+                                    node["agent_id"] = str(task.get("agent_id"))
+                    if changed:
+                        self._save_orchestration(run_id)
+                    if pending:
+                        time.sleep(max(0.01, poll_interval))
+                if pending:
+                    with self._lock:
+                        nodes = self._orchestrations[run_id]["nodes"]
+                        for nid in pending:
+                            node = nodes[nid]
+                            if node.get("state") == "running":
+                                node["state"] = "timeout"
+                                node["error"] = f"等待任务结果超时（{timeout_s}s）"
+                                node["finished"] = _now()
+                    self._save_orchestration(run_id)
+
+            with self._lock:
+                run = self._orchestrations[run_id]
+                nodes = run["nodes"]
+                node_results = {
+                    nid: {"state": n.get("state"), "summary": n.get("summary"),
+                          "result": n.get("result"), "error": n.get("error")}
+                    for nid, n in nodes.items()
+                }
+                goal = run.get("goal") or ""
+            merged = merge_results(goal, plan, node_results, merger)
+            with self._lock:
+                run = self._orchestrations[run_id]
+                states = [n.get("state") for n in run["nodes"].values()]
+                if states and all(s == "succeeded" for s in states):
+                    final_state = "succeeded"
+                elif any(s == "succeeded" for s in states):
+                    final_state = "partial"
+                else:
+                    final_state = "failed"
+                run["output"] = merged.get("output") or ""
+                run["merge"] = {"source": merged.get("source"),
+                                "degraded": merged.get("degraded"),
+                                "reason": merged.get("reason") or ""}
+                run["state"] = final_state
+                run["updated"] = _now()
+                if final_state == "failed":
+                    errs = [f"{nid}: {n.get('error')}" for nid, n in run["nodes"].items()
+                            if n.get("error")]
+                    run["error"] = "；".join(errs[:5]) or "所有节点均未成功"
+            self._save_orchestration(run_id)
+        except Exception as e:  # noqa: BLE001 - 后台线程必须收敛状态，不能静默挂死
+            with self._lock:
+                run = self._orchestrations.get(run_id)
+                if run is not None:
+                    run["state"] = "failed"
+                    run["error"] = f"编排执行异常：{type(e).__name__}: {e}"
+                    run["updated"] = _now()
+            self._save_orchestration(run_id)
+
+    def _submit_orch_node(self, run_id: str, nid: str,
+                          user_params: Dict[str, Any], round_id: str) -> None:
+        with self._lock:
+            run = self._orchestrations[run_id]
+            node = run["nodes"][nid]
+            capability = node.get("capability") or ""
+            action = node.get("action") or ""
+            node_params = dict(user_params)
+            node_params.update(node.get("params") or {})
+            node_params["_round"] = round_id
+            node_params["_app"] = self.profile.name
+            node_params["_orchestrate"] = run_id
+            node_params["_node"] = nid
+            idem = node.get("idempotency_key") or f"{run_id}:{nid}"
+        if capability in self.profile.roles:
+            res = self.dispatch(capability, action, node_params,
+                                idempotency_key=idem)
+            task = res.get("task") if res.get("ok") else None
+            with self._lock:
+                run = self._orchestrations[run_id]
+                node = run["nodes"][nid]
+                if not res.get("ok"):
+                    node["state"] = "failed"
+                    node["error"] = str(res.get("error") or res.get("code") or "派发失败")
+                    node["finished"] = _now()
+                    return
+                node["local_task_id"] = task.get("id")
+                node["task_id"] = task.get("hub_task") or task.get("id")
+                node["agent_id"] = task.get("agent_id") or ""
+                node["params"] = node_params
+                if task.get("error"):
+                    node["state"] = "failed"
+                    node["error"] = task["error"]
+                    node["finished"] = _now()
+                else:
+                    node["state"] = "running"
+                    node["started"] = _now()
+            self._save_orchestration(run_id)
+            return
+
+        # Hub 在线但 profile 未登记的角色：按实测在线席位直接派。
+        live = self.hub.agents() or []
+        supports = [a for a in live if a.get("alive")
+                    and any(str(r.get("name")) == capability
+                            and action in (r.get("actions") or [])
+                            for r in (a.get("roles") or []))]
+        if not supports:
+            with self._lock:
+                node = self._orchestrations[run_id]["nodes"][nid]
+                node["state"] = "failed"
+                node["error"] = f"没有在线席位支持 {capability}/{action}"
+                node["finished"] = _now()
+            self._save_orchestration(run_id)
+            return
+        supports.sort(key=lambda a: (
+            1 if int(a.get("available_slots") or 0) <= 0 else 0,
+            -int(a.get("available_slots") or 0),
+            int(a.get("in_use") or 0)))
+        target = str(supports[0].get("agent_id") or "")
+        task: Dict[str, Any] = {
+            "id": "panel-" + uuid.uuid4().hex[:10], "capability": capability,
+            "action": action, "params": node_params, "agent_id": target,
+            "round": round_id, "state": "queued", "created": _now(),
+            "source": "panel-orchestrate", "model": None, "model_kind": "",
+            "requested_agent": target, "routed_agent": target,
+            "hub_task": None, "error": "", "idempotency_key": idem,
+        }
+        try:
+            res = self._hub_submit(capability, action, node_params, target, idem)
+            task["hub_task"] = (res.get("task") or {}).get("id") or res.get("id")
+            task["state"] = (res.get("task") or {}).get("state") or "submitted"
+        except Exception as e:  # noqa: BLE001
+            task["error"] = f"Hub 提交失败：{type(e).__name__}: {e}"
+        with self._lock:
+            old_tasks = copy.deepcopy(self._tasks)
+            self._tasks.append(task)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._tasks = old_tasks
+                node = self._orchestrations[run_id]["nodes"][nid]
+                node["state"] = "failed"
+                node["error"] = f"派活状态落盘失败：{e}"
+                node["finished"] = _now()
+                self._save_orchestration(run_id)
+                return
+            node = self._orchestrations[run_id]["nodes"][nid]
+            node["local_task_id"] = task["id"]
+            node["task_id"] = task.get("hub_task") or task["id"]
+            node["params"] = node_params
+            if task.get("error"):
+                node["state"] = "failed"
+                node["error"] = task["error"]
+                node["finished"] = _now()
+            else:
+                node["state"] = "running"
+                node["started"] = _now()
+        self._save_orchestration(run_id)
+
+    def _lookup_hub_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        if not task_id:
+            return None
+        getter = getattr(self.hub, "task", None)
+        if callable(getter):
+            try:
+                task = getter(task_id)
+                if isinstance(task, dict) and task.get("id"):
+                    return task
+            except Exception:
+                pass
+        try:
+            snap = self.hub.snapshot()
+        except Exception:
+            return None
+        for t in snap.get("tasks") or []:
+            if str(t.get("id") or "") == str(task_id):
+                return t
+        return None
 
     def _overlay_file(self) -> Path:
         if self.overlay_path:
@@ -606,3 +1358,203 @@ class PanelState:
         with self._lock:
             self.profile = load_profile(self.profile_path, overlay=self.overlay_path or None)
             return {"ok": True, "counts": self.profile.counts()}
+
+    # ---------- 接入 Hub / 团队模板 / 外部绑定器 ----------
+    def connect_hub(self, url: str, token: str = "") -> Dict[str, Any]:
+        """面板上填 Hub URL（+ token）并尝试接通。
+
+        只持久化 URL，token 只留在进程内存里；接口和状态文件都不会回显明文 token。
+        已配置同 URL 时可只更新 token；token 留空则保留当前内存里的 token。
+        """
+        new_url = str(url or "").strip().rstrip("/")
+        if not new_url:
+            return {"ok": False, "code": "bad_request", "error": "需要 Hub URL"}
+        if not (new_url.startswith("http://") or new_url.startswith("https://")):
+            return {"ok": False, "code": "bad_request",
+                    "error": "Hub URL 需要以 http:// 或 https:// 开头"}
+        new_token = str(token or "").strip() or str(getattr(self.hub, "token", "") or "")
+        with self._lock:
+            old_url = self._hub_url
+            old_hub = self.hub
+            old_hub_url = getattr(old_hub, "url", "")
+            old_hub_token = getattr(old_hub, "token", "")
+            self._hub_url = new_url
+            if hasattr(old_hub, "url") and hasattr(old_hub, "token"):
+                old_hub.url = new_url
+                old_hub.token = new_token
+                if hasattr(old_hub, "offline"):
+                    old_hub.offline = False
+            else:
+                self.hub = HubProbe(url=new_url, token=new_token)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._hub_url = old_url
+                self.hub = old_hub
+                if hasattr(old_hub, "url"):
+                    old_hub.url = old_hub_url
+                    old_hub.token = old_hub_token
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"Hub 配置落盘失败：{e}"}
+            probe = self.hub.snapshot()
+            return {"ok": True, "hub": {
+                "configured": bool(probe.get("configured")),
+                "online": bool(probe.get("online")),
+                "offline": bool(probe.get("offline")),
+                "error": probe.get("error") or "",
+                "url": new_url,
+                "token_set": bool(new_token),
+                "agents_alive": sum(1 for a in probe.get("agents") or []
+                                    if a.get("alive")),
+            }}
+
+    def teams(self, profile_paths: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        """可接入的团队模板目录（来自 profile YAML），带在线状态与 attach 命令。"""
+        with self._lock:
+            live = self.hub.agents() if self.hub.configured else None
+            paths = list(profile_paths) if profile_paths else \
+                sibling_profile_paths(self.profile_path)
+            if self.profile_path not in paths:
+                paths.insert(0, self.profile_path)
+            return discover_teams(
+                paths, hub_url=str(getattr(self.hub, "url", "") or self._hub_url),
+                live_agents=live or [],
+                registered=self._registered_teams,
+                agent_presets={k: dict(v) for k, v in self._agent_presets.items()},
+                agent_commands={k: dict(v) for k, v in self._agent_commands.items()})
+
+    def register_team(self, team_id: str,
+                      profile_paths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """登记一个团队模板（只记录选择）；真正在线仍需在各机器跑 attach 命令。"""
+        team_id = str(team_id or "").strip()
+        if not team_id:
+            return {"ok": False, "code": "bad_request", "error": "需要 team id"}
+        with self._lock:
+            teams = self.teams(profile_paths)
+            team = next((t for t in teams if t["id"] == team_id), None)
+            if team is None:
+                return {"ok": False, "code": "team_missing",
+                        "error": f"没有这个团队模板：{team_id!r}"}
+            if team_id in self._registered_teams:
+                team["registered"] = True
+                return {"ok": True, "team": team, "idempotent": True,
+                        "note": "团队已登记；Agent 进程需运行 attach 命令后才会在线"}
+            old = list(self._registered_teams)
+            self._registered_teams.append(team_id)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._registered_teams = old
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"团队登记落盘失败：{e}"}
+            team["registered"] = True
+            return {"ok": True, "team": team,
+                    "note": ("团队模板已登记。在对应机器复制各 Agent 的 attach 命令"
+                             "（可选 Claude Code / Codex / OpenClaw 龙虾 / Hermes / DSH / 自定义）"
+                             "运行后才会注册上线；面板不能替远端进程启动")}
+
+    def set_agent_attach(self, team_id: str, agent_id: str, *,
+                         preset: str = "", command: Optional[str] = None,
+                         profile_paths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """保存某个 Agent 的接入运行时预设 / 自定义命令，并返回更新后的团队卡片。"""
+        team_id = str(team_id or "").strip()
+        agent_id = str(agent_id or "").strip()
+        if not team_id or not agent_id:
+            return {"ok": False, "code": "bad_request",
+                    "error": "需要 team_id 和 agent_id"}
+        from ..external import resolve_attach_preset
+        pid = str(preset or "").strip()
+        if pid:
+            try:
+                pid, _meta = resolve_attach_preset(pid)
+            except ValueError as e:
+                return {"ok": False, "code": "bad_request", "error": str(e)}
+        else:
+            old_pid = self._agent_presets.get(team_id, {}).get(agent_id, "")
+            pid = old_pid or "claude"
+        cmd = None if command is None else str(command).strip()
+        if "--token" in str(cmd or ""):
+            return {"ok": False, "code": "bad_request",
+                    "error": "自定义命令不要写 --token 明文；token 由 attach 从 $MULTI_AGENT_TOKEN 读取"}
+        if pid == "custom" and not cmd and command is not None:
+            return {"ok": False, "code": "bad_request",
+                    "error": "自定义接入需要填写命令"}
+        with self._lock:
+            teams = self.teams(profile_paths)
+            team = next((t for t in teams if t["id"] == team_id), None)
+            if team is None:
+                return {"ok": False, "code": "team_missing",
+                        "error": f"没有这个团队模板：{team_id!r}"}
+            if not any(a["id"] == agent_id for a in team.get("agents") or []):
+                return {"ok": False, "code": "agent_missing",
+                        "error": f"团队 {team_id!r} 里没有 Agent {agent_id!r}"}
+            old_presets = {k: dict(v) for k, v in self._agent_presets.items()}
+            old_commands = {k: dict(v) for k, v in self._agent_commands.items()}
+            self._agent_presets.setdefault(team_id, {})[agent_id] = pid
+            if command is not None:
+                if cmd:
+                    self._agent_commands.setdefault(team_id, {})[agent_id] = cmd
+                else:
+                    self._agent_commands.get(team_id, {}).pop(agent_id, None)
+            try:
+                self._save_state()
+            except OSError as e:
+                self._agent_presets = old_presets
+                self._agent_commands = old_commands
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"接入预设落盘失败：{e}"}
+            updated = next((t for t in self.teams(profile_paths)
+                            if t["id"] == team_id), None) or team
+            agent = next((a for a in updated.get("agents") or []
+                          if a["id"] == agent_id), {})
+            return {"ok": True, "team": updated, "agent": agent,
+                    "preset": agent.get("attach_preset", pid),
+                    "attach_command": agent.get("attach_command", ""),
+                    "note": f"{agent_id} 接入方式已保存为 {agent.get('attach_preset', pid)}"}
+
+    def remove_agent(self, agent_id: str, team_id: str = "") -> Dict[str, Any]:
+        """从面板移除/解绑一个 Agent：Hub 拉黑 + 清掉本地接入记录与认领。
+
+        远端 attach 进程会通过心跳/收件箱收到 agent_removed 并自行退出；
+        重新绑定同一 id 时，再次运行 attach 会带 reclaim 自动解除拉黑。
+        """
+        agent_id = str(agent_id or "").strip()
+        team_id = str(team_id or "").strip()
+        if not agent_id:
+            return {"ok": False, "code": "bad_request", "error": "需要 agent_id"}
+        with self._lock:
+            hub_res: Dict[str, Any] = {}
+            if self.hub.configured:
+                try:
+                    hub_res = self.hub.revoke(agent_id)
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "code": "hub_error",
+                            "error": f"Hub 移除失败：{type(e).__name__}: {e}"}
+                if not hub_res.get("ok", True):
+                    return {"ok": False, "code": "hub_error",
+                            "error": str(hub_res.get("error") or "Hub 拒绝移除")}
+            old_presets = {k: dict(v) for k, v in self._agent_presets.items()}
+            old_commands = {k: dict(v) for k, v in self._agent_commands.items()}
+            old_claims = dict(self._claims)
+            for tid in list(self._agent_presets):
+                self._agent_presets[tid].pop(agent_id, None)
+                if not self._agent_presets[tid]:
+                    self._agent_presets.pop(tid, None)
+            for tid in list(self._agent_commands):
+                self._agent_commands[tid].pop(agent_id, None)
+                if not self._agent_commands[tid]:
+                    self._agent_commands.pop(tid, None)
+            self._claims = {r: c for r, c in self._claims.items()
+                            if c.get("agent") != agent_id}
+            try:
+                self._save_state()
+            except OSError as e:
+                self._agent_presets = old_presets
+                self._agent_commands = old_commands
+                self._claims = old_claims
+                return {"ok": False, "code": "state_persist_failed",
+                        "error": f"移除状态落盘失败：{e}"}
+            return {"ok": True, "agent_id": agent_id, "team_id": team_id,
+                    "hub": hub_res,
+                    "note": ("已从 Hub 移除；远端 attach 进程收到 agent_removed "
+                             "后会自行退出。重新绑定同一 id 时再跑 attach 即可。")}

@@ -197,6 +197,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--prefix", default="mcp", help="注册到 Hub 的 capability 名")
     p.add_argument("--token", default=None)
 
+    p = sub.add_parser(
+        "attach", aliases=["binder"],
+        help="出站绑定器：把 Claude Code / Codex / OpenClaw / Hermes / DSH / 自定义命令挂成 Hub Agent")
+    p.add_argument("--hub", required=True, help="Hub 地址，如 http://127.0.0.1:8787")
+    p.add_argument("--id", required=True, help="注册到 Hub 的 agent_id")
+    p.add_argument("--role", action="append", required=True,
+                   help="NAME:action1,action2[:描述]，可重复")
+    p.add_argument("--preset", default="claude",
+                   help="接入预设：claude/codex/openclaw(龙虾)/hermes/dsh/custom")
+    p.add_argument("--command", default=None,
+                   help='本地命令（不做 shell 展开）；默认按 preset；任务走 stdin，'
+                        '命令里含 {prompt} 时替换为任务文本')
+    p.add_argument("--output-format", dest="output_format", default=None,
+                   choices=["json", "jsonl", "text", "auto"],
+                   help="stdout 解析格式；默认按 preset")
+    p.add_argument("--dsh-command", default="dsh", help="DSH CLI 可执行命令")
+    p.add_argument("--dsh-profile", default="sdk", help="DSH SDK profile 名")
+    p.add_argument("--dsh-provider", default="deepseek-official")
+    p.add_argument("--dsh-model", default="", help="DSH 模型（默认 deepseek-flash）")
+    p.add_argument("--permission-mode", default=None, help="DSH 权限模式（如 workspace-write）")
+    p.add_argument("--token", default=None)
+    p.add_argument("--concurrency", type=int, default=1, help="并发执行线程数")
+    p.add_argument("--slots", type=int, default=None,
+                   help="向 Hub 上报的可派槽位（默认等于 concurrency）")
+    p.add_argument("--model", default="", help="主模型名")
+    p.add_argument("--model-kind", default="", help="judge / think")
+    p.add_argument("--models", default="", help="逗号分隔的可用模型列表")
+    p.add_argument("--label", action="append", default=[], help="k=v，可选")
+    p.add_argument("--poll-wait", type=float, default=20)
+    p.add_argument("--ttl", type=float, default=60)
+    p.add_argument("--cwd", default=None, help="命令工作目录")
+    p.add_argument("--timeout", type=float, default=600, help="单次命令超时秒数")
+    p.add_argument("--input", dest="input_mode", choices=["prompt", "json"],
+                   default="prompt", help="传给命令 stdin 的格式：任务说明或整份 JSON")
+    p.add_argument("--no-json", action="store_true",
+                   help="不解析 stdout JSON，整段文本作为 text 结果")
+
     p = sub.add_parser("claude-agents",
                        help="生成 Claude Code subagent 定义（.claude/agents/*.md）")
     p.add_argument("--preset", default=None, choices=["code-review"])
@@ -251,11 +288,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # ---- 管理模式 / 面板模式 ----
     p = sub.add_parser("panel",
-                       help="管理/公司视图：起页面（Agent/角色/技能/知识库/模型 + 认领/派活）")
+                       help="管理/园区视图：起页面（公司部门/角色/技能/知识库/模型 + 认领/派活）")
     p.add_argument("--profile", default="config/profiles/debate_stock.yaml",
                    help="面板配置 YAML（config/profiles/*.yaml）")
     p.add_argument("--workspace", default=None,
-                   help="公司视图配置 YAML（多个应用挂在同一张面板上，"
+                   help="园区视图配置 YAML（多个入驻公司/部门挂在同一张面板上，"
                         "例：config/panel_workspace.yaml）")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8899)
@@ -654,6 +691,56 @@ def main(argv: Optional[List[str]] = None) -> int:
         if a.json:
             argv.append("--json")
         return cs._main(argv)
+
+    if a.cmd in ("attach", "binder"):
+        from .external import CommandAgent, DSHCommandAgent, resolve_attach_preset
+        try:
+            pid, meta = resolve_attach_preset(a.preset)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        roles = parse_roles(a.role)
+        models = [m.strip() for m in (a.models or "").split(",") if m.strip()]
+        common = dict(
+            token=_token(a), concurrency=a.concurrency, slots=a.slots,
+            poll_wait=a.poll_wait, ttl_s=a.ttl, model=a.model,
+            model_kind=a.model_kind, models=models,
+            labels=parse_labels(a.label), cwd=a.cwd, timeout_s=a.timeout,
+            prompt_mode=a.input_mode)
+        if meta.get("backend") == "dsh" and a.command is None:
+            agent = DSHCommandAgent(
+                a.hub, a.id, roles, dsh_command=a.dsh_command,
+                profile=a.dsh_profile, provider=a.dsh_provider,
+                dsh_model=a.dsh_model, permission_mode=a.permission_mode,
+                **common)
+        else:
+            command = (a.command if a.command is not None
+                       else str(meta.get("command") or ""))
+            if not command.strip():
+                print("error: 自定义接入需要 --command", file=sys.stderr)
+                return 2
+            output_format = a.output_format or str(meta.get("output_format") or "json")
+            if a.no_json:
+                output_format = "text"
+            agent = CommandAgent(
+                a.hub, a.id, roles, command,
+                output_format=output_format,
+                parse_json=not a.no_json, **common)
+        info = agent.start()
+        print(f"[attach] {a.id} -> {a.hub} preset={pid} roles="
+              f"{[r['name'] + ':' + ','.join(r['actions']) for r in agent.runtime.manifest()]} "
+              f"command={agent.command}", flush=True)
+        print(json.dumps(info, ensure_ascii=False), flush=True)
+        try:
+            # 面板从 Hub 移除这个 Agent 后，心跳/收件箱会收到 agent_removed；
+            # runtime 停下时这里也退出，而不是占着进程假装还在线。
+            while not getattr(agent.runtime, "stopped", False):
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            agent.stop()
+        return 0
 
     if a.cmd == "mcp-agent":
         mcp_agent = MCPAgent(a.hub, a.id, a.command, token=_token(a), prefix=a.prefix)

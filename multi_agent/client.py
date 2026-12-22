@@ -61,9 +61,18 @@ class HubClient:
     # ---------- API ----------
     def register(self, agent_id: str, roles: List[Dict[str, Any]],
                  endpoint: str = "", labels: Optional[Dict[str, Any]] = None,
-                 ttl_s: float = 60) -> Dict[str, Any]:
+                 ttl_s: float = 60, model: str = "", model_kind: str = "",
+                 models: Optional[List[str]] = None,
+                 slots: Optional[int] = None,
+                 meta: Optional[Dict[str, Any]] = None,
+                 reclaim: bool = False) -> Dict[str, Any]:
         msg = protocol.envelope("register", agent_id=agent_id, roles=roles,
-                                endpoint=endpoint, labels=labels or {}, ttl_s=ttl_s)
+                                endpoint=endpoint, labels=labels or {}, ttl_s=ttl_s,
+                                model=model, model_kind=model_kind,
+                                models=list(models or []),
+                                slots=int(slots or 1),
+                                meta=dict(meta or {}),
+                                reclaim=bool(reclaim))
         return self._request("POST", "/v1/register", msg)
 
     def heartbeat(self, agent_id: str) -> Dict[str, Any]:
@@ -140,11 +149,22 @@ class AgentRuntime:
     def __init__(self, hub_url: str, agent_id: str, roles: List[Dict[str, Any]],
                  token: Optional[str] = None, concurrency: int = 2, poll_wait: float = 20,
                  ttl_s: float = 60, heartbeat_interval: Optional[float] = None,
-                 labels: Optional[Dict[str, Any]] = None, endpoint: str = ""):
+                 labels: Optional[Dict[str, Any]] = None, endpoint: str = "",
+                 model: str = "", model_kind: str = "",
+                 models: Optional[List[str]] = None,
+                 slots: Optional[int] = None,
+                 meta: Optional[Dict[str, Any]] = None):
         self.client = HubClient(hub_url, token=token)
         self.agent_id = agent_id
         self.roles = [protocol.validate_role(r) for r in roles]
         self.concurrency = max(1, int(concurrency))
+        # 可派并发槽位默认等于本地 worker 线程数；显式传 slots 可覆盖（比如
+        # 多个 worker 共享同一个模型配额时按真实配额上报）。
+        self.slots = max(1, int(slots if slots is not None else self.concurrency))
+        self.model = str(model or "")
+        self.model_kind = str(model_kind or "")
+        self.models = [str(x) for x in (models or []) if str(x).strip()]
+        self.meta = dict(meta or {})
         self.poll_wait = max(1.0, min(float(poll_wait), 30.0))
         self.ttl_s = max(5.0, min(float(ttl_s), 600.0))
         self.heartbeat_interval = heartbeat_interval or max(5.0, self.ttl_s / 3)
@@ -158,6 +178,11 @@ class AgentRuntime:
         self._threads: List[threading.Thread] = []
         self._started = False
         self.last_error: Optional[str] = None
+
+    @property
+    def stopped(self) -> bool:
+        """被面板移除 / 本地停止后为 True；attach 主循环据此退出。"""
+        return self._stop.is_set()
 
     # ---------- 注册动作 ----------
     def add_handler(self, capability: str, action: str, fn: Handler) -> "AgentRuntime":
@@ -174,7 +199,9 @@ class AgentRuntime:
             actions = [a for a in role["actions"] if (role["name"], a) in self._handlers]
             if actions:
                 out.append({"name": role["name"], "actions": actions,
-                            "description": role.get("description", "")})
+                            "description": role.get("description", ""),
+                            "want_to_do": list(role.get("want_to_do") or []),
+                            "can_do": list(role.get("can_do") or [])})
         return out
 
     # ---------- 生命周期 ----------
@@ -184,7 +211,7 @@ class AgentRuntime:
         manifest = self.manifest()
         if not manifest:
             raise RuntimeError("没有注册任何 handler：角色动作表为空")
-        resp = self._register_with_retry(manifest)
+        resp = self._register_with_retry(manifest, reclaim=True)
         self._started = True
         self._threads.append(threading.Thread(target=self._heartbeat_loop,
                                               name=f"hb-{self.agent_id}", daemon=True))
@@ -206,14 +233,20 @@ class AgentRuntime:
             pass
         self._started = False
 
-    def _register_with_retry(self, manifest: List[Dict[str, Any]], attempts: int = 5) -> Dict[str, Any]:
+    def _register_with_retry(self, manifest: List[Dict[str, Any]], attempts: int = 5,
+                             reclaim: bool = False) -> Dict[str, Any]:
         last = None
         for i in range(attempts):
             try:
-                return self.client.register(self.agent_id, manifest,
-                                            endpoint=self.endpoint, labels=self.labels,
-                                            ttl_s=self.ttl_s)
+                return self.client.register(
+                    self.agent_id, manifest,
+                    endpoint=self.endpoint, labels=self.labels,
+                    ttl_s=self.ttl_s, model=self.model,
+                    model_kind=self.model_kind, models=self.models,
+                    slots=self.slots, meta=self.meta, reclaim=reclaim)
             except HubError as e:
+                if e.code == "agent_removed":
+                    raise
                 last = e
                 time.sleep(min(5, 0.5 * (2 ** i)))
         raise HubError(f"注册失败（{attempts} 次）：{last}")
@@ -224,11 +257,17 @@ class AgentRuntime:
                 self.client.heartbeat(self.agent_id)
             except HubError as e:
                 self.last_error = str(e)
+                if e.code == "agent_removed":
+                    self._stop.set()
+                    return
                 if e.status == 404:
                     try:
                         self._register_with_retry(self.manifest())
                     except HubError as e2:
                         self.last_error = str(e2)
+                        if e2.code == "agent_removed":
+                            self._stop.set()
+                            return
                 # 网络抖动就等下一拍，不退出
 
     # ---------- 执行 ----------
@@ -238,6 +277,9 @@ class AgentRuntime:
                 msg = self.client.inbox(self.agent_id, wait=self.poll_wait)
             except HubError as e:
                 self.last_error = str(e)
+                if e.code == "agent_removed":
+                    self._stop.set()
+                    return
                 self._stop.wait(2)
                 continue
             if not msg:

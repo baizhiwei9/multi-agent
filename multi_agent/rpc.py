@@ -44,8 +44,16 @@ class RpcMethods:
                     raise RpcError(-32004, "agent 未注册")
                 return {"ok": True}
             if method == "hub.agents":
-                return {"agents": [r.as_dict() for r in self.hub.registry.list()],
+                return {"agents": self.hub.agent_dicts(),
                         "stats": self.hub.stats()}
+            if method == "hub.receipts":
+                return {"receipts": self.hub.store.receipts(
+                    int(p.get("limit") or 100), p.get("method"))}
+            if method == "hub.receipt":
+                rec = self.hub.store.receipt(p["request_id"])
+                if rec is None:
+                    raise RpcError(-32004, "receipt 不存在")
+                return rec
             if method == "hub.inbox":
                 return self.hub.next_message(p["agent_id"], wait_s=float(p.get("wait", 20)))
             if method == "hub.submit":

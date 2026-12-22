@@ -1,6 +1,6 @@
-# 面板规范（管理模式 / 公司视图）
+# 面板规范（管理模式 / 园区视图）
 
-面板是**一个应用**，不是一堆命令的别名：起一个页面，人在这里看清「有多少 Agent、多少角色、
+面板是**一个园区面板**，不是一堆命令的别名：起一个页面，人在这里看清「有多少 Agent、多少角色、
 多少技能、多少知识库、多少模型、谁挂着谁、谁能派活」，然后认领或派活。
 
 它守一份 profile（YAML）。profile 描述**组织关系**，`config/llm.json` 描述**端点**，
@@ -10,7 +10,7 @@
 multi-agent panel --profile config/profiles/debate_stock.yaml
 # [panel] A股多空辩论（投研侦探团） · mode=panel on http://127.0.0.1:8899
 
-# 多个项目挂在同一张公司视图上
+# 多个项目/公司部门挂在同一张园区视图上
 multi-agent panel --workspace config/panel_workspace.yaml
 ```
 
@@ -79,7 +79,35 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
   连同 `_app` 一起交给席位记账；这些内部字段不会进 handler 的 `params`；
 - **嵌套调用**：任务里再 `client.submit()` 会继承同一个 `round` / `_app`，并写
   `_parent`；这些字段由 AgentRuntime 从 handler 参数中摘掉，不进业务入参；
-- **建角色**：写 overlay 再重载 profile，profile 不合法时回滚 overlay 那一条。
+- **建角色**：写 overlay 再重载 profile，profile 不合法时回滚 overlay 那一条；
+  写盘失败时回滚内存里的角色与 overlay；
+- **容量槽位**：Agent 在线注册带 `slots`（别名 `capacity`，默认等于 runtime
+  `concurrency`），Hub 报 `in_use / available_slots`，派活优先有闲槽、其次负载比例低的
+  Agent；多个 `AgentRuntime` 实例或 `models` 列表都按实例/角色分别注册，**可派数量 =
+  在线注册的 runtime 实例数与真实槽位之和**，不是从 profile 猜出来的；
+- **角色自报**：角色可写 `want_to_do` / `can_do`（字符串列表，可自由填写），
+  Hub 注册表、面板与编排规划器都能看到；**自报不授予派活动作**，真正可派仍以
+  handler 注册的 `actions` 为准；
+- **持久化与幂等**：认领/释放/派活/编排落盘采用临时文件原子替换；写盘失败会回滚内存
+  改动并返回 `state_persist_failed`；同一 `idempotency_key` 重放返回已有任务/编排，
+  不再重复派发。
+
+### 4.1 无模板编排：拆 → 按波派 → 统一归并
+
+页面「无模板编排」区块或 `POST /api/orchestrate`：
+
+- 传了 `template_id`：仍走原逻辑，直接派给模板指定角色，不拆单；
+- 没传模板：把 profile 角色 + Hub 在线 Agent 合成能力目录（含模型、槽位、自报），
+  用 `planner` 模型拆成 DAG，交给 `plan_graph.validate` 校验（节点、判定/反证、
+  可复现窗口、未知能力/动作、依赖无环）；不合法会把校验错误回喂规划器重试一次，
+  仍不合法返回 `plan_invalid`；规划模型不可用则明确降级为单节点计划
+  （`source=fallback_single_node`）；
+- 按 DAG 波次派活（同波同 `_round`，带 `_orchestrate` / `_node` 内部字段和每节点
+  幂等键 `orch-xxx:<node>`），前波成功才跑后继；失败/跳过如实记在节点上；
+- 全部收口后由归并模型统一输出；归并模型失败时输出确定性的分节点摘要，
+  `merge.source=fallback` 并带降级原因；
+- Hub 离线时计划仍会生成并保存为 `state=planned`（`note` 写明尚未派发）；
+- 编排记录随面板状态文件持久化（最近 50 条），可用 `/api/orchestration/<id>` 查回。
 
 `agent.claim.enabled` 是给「空闲 Agent 自动认领」留的开关。当前版本只提供手动认领与派活，
 自动认领留给调度侧（`docs/ORCHESTRATION.md`），避免面板偷偷替你派活。
@@ -137,6 +165,8 @@ roles:                       # 一个员工一条
     title: 宏观分析师
     agent: research-a
     actions: [argue]         # 必填，Hub 按 capability/action 派活
+    want_to_do: [写日报]     # 可选，角色自报想做什么（不扩权）
+    can_do: [拆因子, 画图]   # 可选，角色自报能做什么（不扩权）
     model: deep              # 可选，覆盖 Agent
     skills: [evidence-check]
     knowledge: [kb-macro]
@@ -159,16 +189,24 @@ tasks:                       # 面板上的「一键派活」模板
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/` | 页面（公司视图为空壳；`?app=<id>` 看某个应用） |
-| GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings） |
+| GET | `/` | 页面（园区视图为空壳；`?app=<id>` 看某个公司/部门） |
+| GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings / 能力目录 / 编排记录 / 状态落盘） |
+| GET | `/api/catalog` | 当前可派能力目录（profile + Hub 在线合并，含模型/槽位/自报） |
+| GET | `/api/orchestrations` | 最近的无模板编排记录 |
+| GET | `/api/orchestration/<id>` | 单条编排详情（节点/结果/归并） |
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
-| GET | `/api/workspace` | 公司视图：所有应用 + 聚合计数 |
+| GET | `/api/teams` | 可接入团队模板目录（profile YAML + 在线状态 + 各运行时 attach 命令） |
+| GET | `/api/workspace` | 园区视图：所有入驻公司/部门 + 聚合计数 |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
-| POST | `/api/dispatch` | `{role, action, params, agent}` 派活 |
-| POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?}` 建角色 |
+| POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?}` 派活 |
+| POST | `/api/orchestrate` | `{goal, template_id?, params?, wait?, planner?, timeout_s?, idempotency_key?}` 有模板直派 / 无模板拆派归并 |
+| POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?, want_to_do?, can_do?}` 建角色 |
 | POST | `/api/reload` | 重载 profile |
+| POST | `/api/hub` | `{url, token?}` 设置 Hub URL（token 只留内存，不落盘不回显）并探测 |
+| POST | `/api/teams/register` | `{team_id}` 登记团队模板（只记录选择，不代为启动进程） |
+| POST | `/api/teams/preset` | `{team_id, agent_id, preset, command?}` 保存该 Agent 的接入运行时或自定义命令 |
 
 带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`；浏览器也可用 `?token=…`。
 
@@ -177,7 +215,8 @@ tasks:                       # 面板上的「一键派活」模板
 - 位置：`<profile>.overlay.json`（可用 `--overlay` / `MULTI_AGENT_PROFILE_OVERLAY` 改）；
 - 只允许四类改动：改模型档位、加角色、加 Agent、改 Agent 的模型与挂载；
 - 加载顺序：YAML → overlay 覆盖 → 校验。删掉 overlay 就回到模板状态；
-- 状态文件 `<profile>.panel_state.json` 存认领与任务，和 overlay 分开（可清理、可审计）。
+- 状态文件 `<profile>.panel_state.json` 存认领、任务、Hub URL、已登记团队和 Agent 接入预设/自定义命令，
+  和 overlay 分开（可清理、可审计）；**Hub token 只留进程内存，不写入状态文件、不回显**。
 
 ## 8. 示例配置
 
@@ -207,17 +246,17 @@ multi-agent panel --profile config/profiles/debate_stock.yaml \
 - `</script>` 会被转义成 `<\/script>`，描述里写标签不会把页面拆断；
 - 生成的文件不进仓库：它是某一时刻的存档，不是配置。
 
-## 10. 公司视图：多个项目挂到同一张面板
+## 10. 园区视图：一个园区面板托管多个入驻公司/部门
 
-一个页面管多个项目/应用，就像一家公司下挂几个小组：
+面板就是园区；每个项目/AK 应用是入驻园区的公司/部门：
 
 ```yaml
 # config/panel_workspace.yaml
-workspace: company
-title: 我的公司
+workspace: park
+title: 园区管理台
 apps:
   - id: debate_stock
-    title: A股多空辩论（投研侦探团）
+    title: 股票投研部门
     profile: config/profiles/debate_stock.yaml
     connector: hub
   - id: balance_ai
@@ -231,14 +270,14 @@ multi-agent panel --workspace config/panel_workspace.yaml \
     --snapshot company.html --offline
 ```
 
-### 10.1 应用 = profile + 连接器（不是给项目写子类）
+### 10.1 公司/部门 = profile + 连接器（不是给项目写子类）
 
 - **不选子类**：`examples/detective_panel`、`projects/trade/futures_balance.py` 继续是独立项目，
   不继承面板、不反向依赖 UI，换项目不用改类继承链；
 - **不选项目内嵌**：面板只是读方；把 UI 塞进项目会让每个项目都背一份管理页面；
-- **选应用条目 + 连接器**：workspace 里一行就是一个应用，项目能力仍由它自己的 profile 描述；
-  连接器只回答「去哪里看这个应用的角色活动与费用」。当前通用连接器是 `hub`：
-  读该应用 profile 的 Hub 任务历史和 usage 账本。以后要接项目专有数据，
+- **选公司/部门条目 + 连接器**：workspace 里一行就是一个入驻公司/部门，项目能力仍由它自己的 profile 描述；
+  连接器只回答「去哪里看这个公司/部门的角色活动与费用」。当前通用连接器是 `hub`：
+  读该部门 profile 的 Hub 任务历史和 usage 账本。以后要接项目专有数据，
   在连接器层加，不动项目代码，也不用复制页面。
 
 ### 10.2 角色活动：这一轮每个角色做了什么
@@ -256,8 +295,27 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - 面板按 `capability` 与轮次聚合，复用 `UsageLedger` 的单价口径，给出：
   最近一轮费用、窗口合计、按角色分项、按轮次列表；未回 usage 的调用只计次数，
   未定价模型按 0 计并标出来；
-- 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个应用，
-  否则不归入，避免不同应用重复计费。
+- 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个公司/部门，
+  否则不归入，避免不同公司/部门重复计费。
+
+### 10.4 公司/部门入驻 / 园区 Agent 资源 / 公共任务入口
+
+面板就是园区；AK 应用是入驻园区的公司/部门，角色是使用园区 Agent 资源的员工：
+
+- **公司/部门 profile**：无固定 Agent，只声明角色/动作/模型类型；用
+  `POST /api/workspace/companies/register`（字段 `id/title/roles/hub_url`）登记，
+  profile 落到 workspace 的 `companies/` 目录；同 id 登记时带 `replace` 可覆盖静态配置；
+- **园区 Agent 资源**：Agent 是园区提供的公共机器；角色（员工）带自己公司/部门的知识库，
+  不同公司/部门的角色与知识库不能混在一台 Agent 上。同一台 Agent 同一时刻只服务一个
+  公司/部门；系统默认按公司角色清单绑定角色，也允许手动绑定/解绑；绑定角色全部释放后
+  Agent 回空闲池，才能租给下一个公司/部门（整机租约机制后续补）；
+- **公司/部门内任务入口**：`?app=<company_id>` 页面里按角色派活或无模板编排；能力目录在
+  角色没有固定 `agent` 时从园区资源里聚合支持该角色的 Agent 槽位；公司/部门专属页面
+  只看到本公司/部门的角色，不吸收其他公司的在线角色，跨公司任务走公共入口；
+- **公共任务入口**：`POST /api/workspace/orchestrate {goal}` 先用 `planner` 强思考模型
+  从入驻公司/部门目录里选公司/部门，再交给它按角色拆单/编排；模型不可用时只在目标能
+  匹配公司/部门/角色关键词时降级，否则明确返回 `route_unavailable`；
+- `companies/` 里的动态公司/部门在重启后继续生效，并覆盖同 id 的静态 workspace 配置。
 
 ## 11. 团队派活与 DAG 调用图
 
@@ -279,9 +337,34 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   根任务标「根」，节点颜色对应成功 / 失败 / 运行中；同一轮的模型费用一并显示；
 - 没有 Hub 任务的纯本地面板派活，也能点开，显示单节点（不会假装有子任务）。
 
-## 12. 不做什么
+## 12. 接入与注册（面板窗口 + 多运行时 attach）
 
-- 不做任务编排（那是 Coordinator 的活，见 `docs/ORCHESTRATION.md`）；
+页面顶部「接入与注册」是填 Hub 地址和注册团队/Agent 的窗口：
+
+- **Hub URL / Token**：填 `http://…` 或 `https://…`，点「接通 Hub」保存并探测。
+  URL 写进 `<profile>.panel_state.json`；token 只留进程内存，重启后从
+  `MULTI_AGENT_TOKEN`（或 profile 的 `hub.token_env`）读取，不回显、不落盘；
+- **团队模板**：自动列出同目录 / 当前 workspace 的 `config/profiles/*.yaml`
+  （如 `debate_stock`、`meeting`），卡片显示角色、任务模板、模型档、Agent 列表和在线数；
+  点「登记团队」记录选择（落盘 `registered_teams`），页面明确提示**登记不等于在线**；
+- **每个 Agent 的运行时**：下拉选择 Claude Code / Codex / OpenClaw（龙虾）/ Hermes /
+  DSH（DeepSeek Harness）/ 自定义命令，页面即时切换对应的 `multi-agent attach …` 命令，
+  可复制到对应机器运行；选择与自定义命令落盘（`agent_presets` / `agent_commands`）；
+- **出站绑定器，不推绑定器文件**：不需要远端向 Hub 发绑定器或配置公网入口。
+  在 Agent 所在机器跑 `multi-agent attach --hub <URL> --id <agent_id> --preset <runtime> ...`，
+  它会出站 `register → heartbeat → 长轮询 inbox → result`；任务说明/JSON 走 stdin
+  （命令含 `{prompt}` 时替换成参数），stdout 按 JSON / JSONL / 文本整理回传。
+  命令末尾引用 `--token "$MULTI_AGENT_TOKEN"`，不写明文 token；
+- **自定义命令**：其他项目的 Agent（包括其他 DSH 部署、自研脚本）选「自定义命令」，
+  填可执行命令即可（`--token` 不允许写进命令文本）。DSH 预设直接走本仓
+  `DSHSubagentRunner` 的 `dsh --profile sdk` 会话，不经过 shell。
+
+各运行时细节见 [`ATTACH.md`](ATTACH.md)。
+
+## 13. 不做什么
+
+- 不做常驻流程调度（预定义流水线归 Coordinator，见 `docs/ORCHESTRATION.md`）；
+  面板只做即时的一次性无模板编排（拆→派→归并），不替代 Coordinator；
 - 不代替席位执行 handler，不碰模型调用；
 - 不在前端重复一遍可派活规则（页面只显示服务端给的结论与原因）；
 - 不自动认领、不自动派活（开关留着，行为交给人或调度侧）。

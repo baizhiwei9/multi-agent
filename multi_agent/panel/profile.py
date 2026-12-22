@@ -123,12 +123,18 @@ class RoleEntry:
     knowledge: List[str] = field(default_factory=list)
     instances: int = 1
     description: str = ""
+    #: 角色自报：想做啥 / 能做啥。只给编排选人参考，不授予派活权限——真正能接的
+    #: 动作仍以 actions 与实际注册到 Hub 的 handler 为准。
+    want_to_do: List[str] = field(default_factory=list)
+    can_do: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {"name": self.name, "title": self.title, "actions": list(self.actions),
                 "agent": self.agent, "model": self.model, "skills": list(self.skills),
                 "knowledge": list(self.knowledge), "instances": self.instances,
-                "description": self.description}
+                "description": self.description,
+                "want_to_do": list(self.want_to_do),
+                "can_do": list(self.can_do)}
 
 
 @dataclass
@@ -411,6 +417,8 @@ def _parse(raw: Dict[str, Any], source: str) -> Profile:
             knowledge=_str_list(item.get("knowledge"), f"roles.{name}.knowledge"),
             instances=int(item.get("instances") or 1),
             description=str(item.get("description") or ""),
+            want_to_do=_str_list(item.get("want_to_do"), f"roles.{name}.want_to_do"),
+            can_do=_str_list(item.get("can_do"), f"roles.{name}.can_do"),
         )
 
     for item in raw.get("agents") or []:
@@ -467,8 +475,9 @@ def _apply_overlay(prof: Profile, ov: Dict[str, Any]) -> None:
         name = str(item.get("name") or "")
         if not name:
             continue
+        base_role = prof.roles.get(name)
         actions = _str_list(item.get("actions"), f"overlay.roles.{name}.actions") \
-            or (prof.roles[name].actions if name in prof.roles else [])
+            or (base_role.actions if base_role else [])
         prof.roles[name] = RoleEntry(
             name=name, actions=actions,
             agent=str(item.get("agent") or getattr(prof.roles.get(name), "agent", "")),
@@ -480,6 +489,14 @@ def _apply_overlay(prof: Profile, ov: Dict[str, Any]) -> None:
             knowledge=_str_list(item.get("knowledge"), f"overlay.roles.{name}.knowledge"),
             instances=int(item.get("instances") or 1),
             description=str(item.get("description") or ""),
+            want_to_do=(_str_list(item.get("want_to_do"),
+                                  f"overlay.roles.{name}.want_to_do")
+                        if "want_to_do" in item else
+                        (list(base_role.want_to_do) if base_role else [])),
+            can_do=(_str_list(item.get("can_do"),
+                              f"overlay.roles.{name}.can_do")
+                    if "can_do" in item else
+                    (list(base_role.can_do) if base_role else [])),
         )
     for item in ov.get("agents") or []:
         aid = str(item.get("id") or "")

@@ -5,12 +5,24 @@
     GET  /                管理页面
     GET  /healthz         存活
     GET  /api/overview    计数 + Hub 状态 + 模式表
-    GET  /api/panel       整份清单（Agent/角色/技能/知识库/模型/任务/模板）
+    GET  /api/panel       整份清单（Agent/角色/技能/知识库/模型/任务/模板/能力目录）
+    GET  /api/catalog     可派能力目录（含模型、槽位、角色自我上报）
+    GET  /api/orchestrations       编排记录列表
+    GET  /api/orchestration/<id>   单次编排（计划/节点状态/归并结果）
+    GET  /api/teams       团队模板目录（debate_stock / meeting 等 + 在线状态 + attach 命令）
     POST /api/claim       {role, agent}        认领角色
     POST /api/release     {role}               释放
-    POST /api/dispatch    {role, action, params, agent}  派活
+    POST /api/dispatch    {role, action, params, agent, idempotency_key}  派活
+    POST /api/orchestrate {goal, template_id, params, wait, ...}  有模板直派/无模板拆分编排
     POST /api/roles       {name, agent, actions, ...}    建角色（写 overlay）
     POST /api/reload      重载 profile
+    POST /api/hub         {url, token}         接入 Hub（URL 落盘，token 只在内存）
+    POST /api/teams/register {team_id}         登记团队模板并返回各 Agent 的 attach 命令
+    POST /api/teams/preset {team_id, agent_id, preset, command?} 保存 Agent 接入运行时/自定义命令
+    POST /api/agents/remove {agent_id, team_id?} 移除/解绑 Agent（Hub 拉黑 + 清本地记录）
+    POST /api/workspace/companies/register {id,title,roles,hub_url?} 公司/部门入驻园区
+    POST /api/workspace/orchestrate {goal, wait?} 公共任务入口：强思考模型选公司/部门后编排
+    POST /api/workspace/agents/remove {agent_id} 从园区公共 Agent 资源移除机器
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -92,9 +104,22 @@ def _make_handler(state: PanelState, token: Optional[str],
                 supplied = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
             return supplied == token
 
+        def _cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, X-Panel-Token, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send(self, status: int, payload: Any = None) -> None:
             body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
+            self._cors()
             if payload is not None:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -136,6 +161,14 @@ def _make_handler(state: PanelState, token: Optional[str],
                 raise KeyError(f"没有这个应用：{app_id!r}")
             return st
 
+        def _team_profile_paths(self):
+            if workspace is None:
+                return None
+            try:
+                return [str(a.profile_path) for a in workspace.workspace.apps]
+            except AttributeError:
+                return None
+
         # ---------- 路由 ----------
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -167,6 +200,29 @@ def _make_handler(state: PanelState, token: Optional[str],
                     task_id = path.split("/api/task/", 1)[1].strip()
                     res = st.task_graph(task_id)
                     return self._send(200 if res.get("ok") else 404, res)
+                if path == "/api/catalog":
+                    cat = st.catalog()
+                    from .orchestrate import dispatchable_catalog
+                    return self._send(200, {"ok": True, "catalog": cat,
+                                            "dispatchable_actions": dispatchable_catalog(cat)})
+                if path == "/api/orchestrations":
+                    snap = st.snapshot()
+                    return self._send(200, {"ok": True,
+                                            "orchestrations": snap.get("orchestrations") or []})
+                if path.startswith("/api/orchestration/"):
+                    run_id = path.split("/api/orchestration/", 1)[1].strip()
+                    res = st.orchestration(run_id)
+                    return self._send(200 if res.get("ok") else 404, res)
+                if path == "/api/teams":
+                    teams = st.teams(self._team_profile_paths())
+                    hub_url = str(getattr(st.hub, "url", "") or "")
+                    return self._send(200, {
+                        "ok": True, "teams": teams,
+                        "hub": {"url": hub_url, "configured": bool(hub_url),
+                                "token_set": bool(getattr(st.hub, "token", "")),
+                                "online": bool(teams) and any(
+                                    t.get("online_agents") for t in teams)},
+                    })
                 if path == "/api/overview":
                     snap = st.snapshot()
                     return self._send(200, {"ok": True, "profile": snap["profile"],
@@ -191,6 +247,32 @@ def _make_handler(state: PanelState, token: Optional[str],
             except (ValueError, UnicodeDecodeError) as e:
                 return self._error(400, "bad_request", str(e))
             try:
+                if workspace is not None and path in (
+                        "/api/companies/register", "/api/workspace/companies/register",
+                        "/api/parks/register", "/api/workspace/parks/register"):
+                    res = workspace.register_company(body)
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "company_exists" else 400)
+                    return self._send(status, res)
+                if workspace is not None and path == "/api/workspace/orchestrate":
+                    wait = body.get("wait", False)
+                    if isinstance(wait, str):
+                        wait = wait.lower() not in ("0", "false", "no")
+                    res = workspace.orchestrate_global(
+                        str(body.get("goal") or ""),
+                        body.get("params") if isinstance(body.get("params"), dict) else {},
+                        wait=bool(wait),
+                        poll_interval=float(body.get("poll_interval") or 0.15),
+                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        idempotency_key=str(body.get("idempotency_key") or ""))
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") in ("route_unavailable", "no_capability",
+                                                   "plan_invalid", "agent_offline",
+                                                   "state_persist_failed") else 400)
+                    return self._send(status, res)
+                if workspace is not None and path == "/api/workspace/agents/remove":
+                    res = workspace.remove_agent(str(body.get("agent_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
                 st = self._app_state(parsed)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),
@@ -204,13 +286,61 @@ def _make_handler(state: PanelState, token: Optional[str],
                                       str(body.get("action") or ""),
                                       body.get("params") or {},
                                       str(body.get("agent") or ""),
-                                      str(body.get("model_kind") or ""))
+                                      str(body.get("model_kind") or ""),
+                                      str(body.get("idempotency_key") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/orchestrate":
+                    wait = body.get("wait", True)
+                    if isinstance(wait, str):
+                        wait = wait.lower() not in ("0", "false", "no")
+                    res = st.orchestrate(
+                        str(body.get("goal") or ""),
+                        body.get("params") if isinstance(body.get("params"), dict) else {},
+                        str(body.get("template_id") or ""),
+                        wait=bool(wait),
+                        poll_interval=float(body.get("poll_interval") or 0.15),
+                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        idempotency_key=str(body.get("idempotency_key") or ""))
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") in ("plan_invalid", "no_capability",
+                                                   "agent_offline", "template_missing",
+                                                   "state_persist_failed") else 400)
+                    return self._send(status, res)
                 if path == "/api/roles":
                     res = st.create_role(body)
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/reload":
                     return self._send(200, st.reload())
+                if path == "/api/agents/remove":
+                    res = st.remove_agent(str(body.get("agent_id") or ""),
+                                          str(body.get("team_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/hub":
+                    res = st.connect_hub(str(body.get("url") or ""),
+                                         str(body.get("token") or ""))
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "state_persist_failed" else 400)
+                    return self._send(status, res)
+                if path == "/api/teams/register":
+                    res = st.register_team(
+                        str(body.get("team_id") or body.get("id") or ""),
+                        self._team_profile_paths())
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "state_persist_failed" else 404)
+                    return self._send(status, res)
+                if path == "/api/teams/preset":
+                    res = st.set_agent_attach(
+                        str(body.get("team_id") or body.get("id") or ""),
+                        str(body.get("agent_id") or body.get("agent") or ""),
+                        preset=str(body.get("preset") or ""),
+                        command=(body.get("command") if body.get("command") is not None
+                                 else None),
+                        profile_paths=self._team_profile_paths())
+                    status = 200 if res.get("ok") else (
+                        409 if res.get("code") == "state_persist_failed" else
+                        (404 if res.get("code") in ("team_missing", "agent_missing")
+                         else 400))
+                    return self._send(status, res)
             except Exception as e:
                 return self._error(500, "server_error", f"{type(e).__name__}: {e}")
             return self._error(404, "not_found", f"没有这个路径：{path}")

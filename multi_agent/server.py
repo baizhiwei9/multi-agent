@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import protocol
 from .hub import Hub
+from .registry import AgentRevokedError
 from .console import CONSOLE_HTML
 from .mcp import MCPServer
 from .rpc import RpcError, RpcMethods
@@ -133,14 +134,29 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
                 return
             try:
                 if path == "/v1/agents":
-                    self._send(200, {"agents": [r.as_dict() for r in hub.registry.list()],
+                    self._send(200, {"agents": hub.agent_dicts(),
                                      "stats": hub.stats()})
+                elif path == "/v1/receipts":
+                    limit = int(query.get("limit", ["100"])[0])
+                    method = query.get("method", [None])[0]
+                    self._send(200, {"receipts": hub.store.receipts(limit, method)})
+                elif path.startswith("/v1/receipts/"):
+                    rid = path.split("/")[3]
+                    rec = hub.store.receipt(rid)
+                    if rec is None:
+                        self._error(404, "not_found", f"receipt {rid} 不存在")
+                    else:
+                        self._send(200, rec)
                 elif path == "/v1/tasks":
                     limit = int(query.get("limit", ["50"])[0])
                     state = query.get("state", [None])[0]
                     self._send(200, {"tasks": hub.store.list(limit=limit, state=state)})
                 elif path.startswith("/v1/agents/") and path.endswith("/inbox"):
                     agent_id = path.split("/")[3]
+                    if hub.registry.is_revoked(agent_id):
+                        self._error(403, "agent_removed",
+                                    f"Agent {agent_id} 已被移除，停止领取任务")
+                        return
                     wait_s = min(float(query.get("wait", ["20"])[0]), 30.0)
                     msg = hub.next_message(agent_id, wait_s=wait_s)
                     if msg is None:
@@ -190,7 +206,11 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
                     msg = protocol.validate(body)
                     if msg["type"] != "register":
                         raise protocol.ProtocolError("该接口只接受 register 消息")
-                    rec = hub.registry.register(msg)
+                    try:
+                        rec = hub.registry.register(msg)
+                    except AgentRevokedError as e:
+                        self._error(403, "agent_removed", str(e))
+                        return
                     self._send(200, {"ok": True, "agent_id": rec.agent_id,
                                      "ttl_s": rec.ttl_s,
                                      "heartbeat_interval_s": max(5, min(30, rec.ttl_s / 3))})
@@ -198,6 +218,10 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
                     msg = protocol.validate(body)
                     if msg["type"] != "heartbeat":
                         raise protocol.ProtocolError("该接口只接受 heartbeat 消息")
+                    if hub.registry.is_revoked(msg["agent_id"]):
+                        self._error(403, "agent_removed",
+                                    f"Agent {msg['agent_id']} 已被移除")
+                        return
                     ok = hub.registry.heartbeat(msg["agent_id"])
                     if not ok:
                         self._error(404, "not_found", "agent 未注册，请重新 register")
@@ -206,6 +230,10 @@ def _make_handler(hub: Hub, token: Optional[str], rpc: RpcMethods, mcp: MCPServe
                 elif path == "/v1/tasks":
                     task = self._submit(body)
                     self._send(200, task)
+                elif path.startswith("/v1/agents/") and path.endswith("/revoke"):
+                    agent_id = path.split("/")[3]
+                    self._send(200, {"ok": True,
+                                     **hub.revoke_agent(agent_id)})
                 elif path.startswith("/v1/tasks/") and path.endswith("/result"):
                     task_id = path.split("/")[3]
                     msg = protocol.validate(body)

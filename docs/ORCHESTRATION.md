@@ -281,3 +281,27 @@ out = adj.verdict(plan["causes"], evidence_by_cause)
 | `foreach` 扇出 | `multi_agent/coordinator.py`（`_execute_foreach`） | `tests/test_coordinator.py::test_foreach_fanout_collects_ordered_results` |
 | `resume` 续跑 | `multi_agent/coordinator.py`（`resume(force=)` / `_execute(resume=True)`）、CLI `pipeline --resume [--force]` | `tests/test_coordinator.py::test_resume_skips_succeeded_steps`、`test_resume_foreach_uses_fresh_idempotency_keys`、`test_foreach_resume_reuses_succeeded_shards`、`test_resume_reruns_steps_skipped_by_upstream_failure`、`test_resume_force_passthrough_via_hub` |
 | 步骤字段说明 | `multi_agent/pipelines.py` 模块文档 | — |
+
+---
+
+## 附：持久化、幂等与恢复回执（与 Orca 对齐的部分）
+
+- **TaskStore**：任务表带 `request_fingerprint`（capability/action/params/labels 的
+  规范化 SHA-256）。同一 `idempotency_key` 载荷相同直接去重；载荷不同抛
+  `IdempotencyConflict`，Hub 转成 `ProtocolError`；每次提交、结果提交、恢复都写
+  `mutation_receipts`（`submit` / `result` / `recover`，带状态与载荷哈希）；
+- **结果回执**：`complete` 区分 `applied`、`ignored_terminal`、`ignored_not_assigned`，
+  迟到结果不会覆盖终态但留下回执；
+- **恢复判定**：`Hub.recover_report(max_dispatch=...)` 返回 `recovery_id` 与逐任务
+  `disposition`：
+  - `definitely_not_run`（从未派过）可安全重派；
+  - `possibly_executed`（派过又回到队列）只收口/标记，不盲目重派（除非显式允许）；
+  - `possibly_executed_not_retried`（assigned 超 2×timeout 判超时回收）；
+  - `max_dispatch_reached`（预算用尽，留待下次）；
+  `Hub.recover()` 保持兼容，返回重派数量；
+- **Registry**：落盘失败会回滚内存变更并抛 `RegistryPersistError`，不静默吞错；
+- **Coordinator**：`start` / `resume` 初始快照严格落盘，失败回滚并抛错；
+  运行中的 checkpoint 失败记录 `persistence_error` 并进入 `persistence_status()`
+  待补写队列，后台线程重试，可用 `flush_pending()` 立即补写；
+- **PanelState**：认领/释放/派活/编排写盘原子替换，失败回滚并返回
+  `state_persist_failed`；派活与编排均支持 `idempotency_key` 幂等重放。
