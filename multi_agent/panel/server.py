@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
@@ -56,7 +57,12 @@ class PanelServer:
                 raise ValueError("PanelServer 需要 profile_path 或 workspace")
             self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
         self.token = token or None
-        handler = _make_handler(self.state, self.token, self.workspace)
+        base_path = os.environ.get("MULTI_AGENT_PANEL_BASE", "").strip()
+        if base_path and not base_path.startswith("/"):
+            base_path = "/" + base_path
+        self.base_path = base_path.rstrip("/")
+        handler = _make_handler(self.state, self.token, self.workspace,
+                                self.base_path)
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
         self.host = host
@@ -83,7 +89,8 @@ class PanelServer:
 
 
 def _make_handler(state: PanelState, token: Optional[str],
-                  workspace: Optional[WorkspaceState] = None):
+                  workspace: Optional[WorkspaceState] = None,
+                  base_path: str = ""):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MultiAgentPanel/1.0"
         protocol_version = "HTTP/1.1"
@@ -120,6 +127,7 @@ def _make_handler(state: PanelState, token: Optional[str],
             body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
             self._cors()
+            self.send_header("Cache-Control", "no-store")
             if payload is not None:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -130,7 +138,9 @@ def _make_handler(state: PanelState, token: Optional[str],
         def _html(self, text: str) -> None:
             body = text.encode("utf-8")
             self.send_response(200)
+            self._cors()
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -155,7 +165,7 @@ def _make_handler(state: PanelState, token: Optional[str],
             if workspace is None:
                 return state
             q = parse_qs(parsed.query)
-            app_id = (q.get("app") or [workspace.default_app_id()])[0]
+            app_id = (q.get("app") or [""])[0].strip() or workspace.default_app_id()
             st = workspace.app(app_id)
             if st is None:
                 raise KeyError(f"没有这个应用：{app_id!r}")
@@ -173,19 +183,26 @@ def _make_handler(state: PanelState, token: Optional[str],
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            if base_path and (path == base_path or path.startswith(base_path + "/")):
+                suffix = path[len(base_path):] or "/"
+                self.path = suffix + (("?" + parsed.query) if parsed.query else "")
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/") or "/"
             if path in ("/", "/index.html"):
                 if workspace is not None:
                     q = parse_qs(parsed.query)
-                    if not q.get("app"):
+                    if not (q.get("app") or [""])[0].strip():
                         if not self._authorized():
                             return self._error(401, "unauthorized", "需要 X-Panel-Token")
                         try:
                             token_q = (parse_qs(parsed.query).get("token") or [None])[0]
-                            return self._html(render_company_html(workspace.snapshot(), token=token_q))
+                            return self._html(render_company_html(
+                                workspace.snapshot(), token=token_q,
+                                base_path=base_path))
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
-                return self._html(PANEL_HTML)
+                return self._html(PANEL_HTML.replace("__PANEL_BASE__", base_path))
             if path == "/healthz":
                 return self._send(200, {"ok": True})
             if not self._authorized():
@@ -240,6 +257,11 @@ def _make_handler(state: PanelState, token: Optional[str],
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            if base_path and (path == base_path or path.startswith(base_path + "/")):
+                suffix = path[len(base_path):] or "/"
+                self.path = suffix + (("?" + parsed.query) if parsed.query else "")
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/") or "/"
             if not self._authorized():
                 return self._error(401, "unauthorized", "需要 X-Panel-Token")
             try:

@@ -526,9 +526,11 @@ def _money(value: Any, code: str = "CNY") -> str:
 
 def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                         token: Optional[str] = None,
-                        title: str = "园区管理台 · Multi-Agent") -> str:
+                        title: str = "园区管理台 · Multi-Agent",
+                        base_path: str = "") -> str:
     """把 workspace 快照渲染成一张页面（服务端首页；也可直接做离线快照）。"""
     ws_info = ws.get("workspace") or {}
+    base = str(base_path or "").rstrip("/")
     apps = ws.get("apps") or []
     cards: List[str] = []
     for app in apps:
@@ -553,9 +555,9 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                 f"<td class='muted'>{_esc(act.get('summary') or act.get('error') or '')}</td>"
                 f"<td>{_money(role_cost.get(str(role.get('name')), 0), cost.get('currency'))}</td>"
                 "</tr>")
-        link = (f'<a href="/?app={_esc(pid)}&token={_esc(token)}">进入这个部门 →</a>'
+        link = (f'<a href="{base}/?app={_esc(pid)}&token={_esc(token)}">进入这个部门 →</a>'
                 if links and token else
-                (f'<a href="/?app={_esc(pid)}">进入这个部门 →</a>' if links else ""))
+                (f'<a href="{base}/?app={_esc(pid)}">进入这个部门 →</a>' if links else ""))
         cards.append(
             "<section class='card'>"
             f"<h2>{_esc(app.get('title') or pid)} "
@@ -582,17 +584,18 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             + "</tbody></table></div></section>"
         )
     body = "".join(cards) or "<div class='muted'>园区里还没有入驻公司/部门</div>"
-    company_options = "".join(
-        f'<option value="{_esc(a.get("id"))}">{_esc(a.get("title") or a.get("id"))}</option>'
-        for a in apps)
     nav_html = ""
     if links:
+        company_links = " ".join(
+            f'<a class="navlink" href="{base}/?app={_esc(a.get("id"))}'
+            f'{("&token=" + _esc(token)) if token else ""}">'
+            f'{_esc(a.get("title") or a.get("id"))}</a>'
+            for a in apps)
         nav_html = (
             "<div class='companynav'>"
-            "<b>切换公司/部门</b> "
-            f"<select id='companySwitch' onchange=\"switchCompany(this.value)\">"
-            f"<option value=''>— 园区管理台 —</option>{company_options}</select> "
-            f"<a href='/api/workspace{('?token=' + _esc(token)) if token else ''}' target='_blank'>公共资源 JSON</a>"
+            "<b>切换公司/部门：</b> "
+            f"{company_links} "
+            f"<a href='{base}/api/workspace{('?token=' + _esc(token)) if token else ''}' target='_blank'>公共资源 JSON</a>"
             "</div>")
     live = ws.get("live_agents") or []
     pool_rows = []
@@ -648,20 +651,13 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
     if links:
         script_html = """<script>
 const TOKEN = __TOKEN__;
+const BASE = __PANEL_BASE__;
 async function api(path, body) {
   const headers = {"Content-Type": "application/json"};
   if (TOKEN) headers["X-Panel-Token"] = TOKEN;
-  const r = await fetch(path, {method: "POST", headers, body: JSON.stringify(body || {})});
+  const r = await fetch((BASE || "") + path, {method: "POST", headers, body: JSON.stringify(body || {})});
   const t = await r.text();
   try { return JSON.parse(t); } catch (e) { return {ok: false, error: t}; }
-}
-function switchCompany(id) {
-  if (!id) {
-    location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
-    return;
-  }
-  location.href = "/?app=" + encodeURIComponent(id)
-    + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
 }
 async function globalOrchestrate() {
   const goalEl = document.getElementById("globalGoal");
@@ -688,7 +684,7 @@ async function globalOrchestrate() {
       + "\\n编排：" + (run.id || "-") + " / " + (run.state || "-")
       + (run.plan_reason ? "\\n规划说明：" + run.plan_reason : "");
     const link = document.createElement("a");
-    link.href = "/?app=" + encodeURIComponent(company.id || "")
+    link.href = (BASE || "") + "/?app=" + encodeURIComponent(company.id || "")
       + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
     link.textContent = "\\n进入这个部门查看编排 →";
     link.style.whiteSpace = "pre-wrap";
@@ -706,7 +702,8 @@ async function removeAgent(id) {
   if (d.ok) { location.reload(); return; }
   alert("移除失败：" + (d.error || JSON.stringify(d)));
 }
-</script>""".replace("__TOKEN__", json.dumps(token or ""))
+</script>""".replace("__TOKEN__", json.dumps(token or "")).replace(
+            "__PANEL_BASE__", json.dumps(base))
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -745,6 +742,8 @@ textarea {{ width:100%; box-sizing:border-box; font:inherit; padding:8px;
 pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
               border-radius:8px; overflow:auto; white-space:pre-wrap; font-size:12px; }}
 .companynav {{ margin:8px 0 14px; }}
+.companynav a.navlink {{ display:inline-block; margin:2px 4px 2px 0; padding:2px 9px;
+                         border:1px solid var(--line); border-radius:999px; }}
 .banner {{ position:sticky; top:0; z-index:9; background:#fff3cd; color:#5c4400;
            border-bottom:1px solid #e0c98a; padding:6px 22px; font-size:12.5px;
            margin:-18px -22px 12px; }}

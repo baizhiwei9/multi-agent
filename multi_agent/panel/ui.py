@@ -98,6 +98,18 @@ PANEL_HTML = r"""<!doctype html>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
 
+<h2>安排工作 <span class="count">给当前公司/部门输入目标或命令</span></h2>
+<div class="box">
+  <div class="form">
+    <label style="flex:1;min-width:280px">工作内容 / 目标
+      <textarea id="quickGoal" rows="2" placeholder="例如：分析今日半导体板块资金面并给出结论"></textarea>
+    </label>
+    <button class="primary" onclick="quickAssign()">安排</button>
+    <span class="muted" id="quickState"></span>
+  </div>
+  <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
+</div>
+
 <h2>接入与注册 <span class="count">填 Hub 地址接通；团队模板一键登记，按 Agent 选运行时并复制 attach 命令</span></h2>
 <div class="box">
   <div class="form">
@@ -230,6 +242,7 @@ let DATA = null, MODES = [];
 const PARAMS = new URLSearchParams(location.search);
 const APP = PARAMS.get("app") || "";
 const TOKEN = PARAMS.get("token") || "";
+const BASE = "__PANEL_BASE__";
 let TEAMS = [];
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -242,13 +255,14 @@ function toast(msg, bad) {
   clearTimeout(el._t); el._t = setTimeout(() => el.style.display = "none", bad ? 7000 : 3200);
 }
 function goHome() {
-  location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
+  location.href = (BASE || "") + "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
 }
 async function api(path, body) {
   const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},
                       body: JSON.stringify(body)} : {headers: {}};
   if (TOKEN) opt.headers["X-Panel-Token"] = TOKEN;
-  const url = APP ? path + (path.includes("?") ? "&" : "?") + "app=" + encodeURIComponent(APP) : path;
+  let url = APP ? path + (path.includes("?") ? "&" : "?") + "app=" + encodeURIComponent(APP) : path;
+  if (BASE) url = BASE + url;
   const r = await fetch(url, opt);
   const d = await r.json().catch(() => ({ok: false, error: "响应不是 JSON"}));
   if (!r.ok || d.ok === false) throw new Error(d.error || ("HTTP " + r.status));
@@ -813,6 +827,22 @@ function dispatchTemplate(agentId, templateId) {
   post("/api/dispatch", {role: t.capability, action: t.action,
                          params: t.params || {}, agent: agentId,
                          model_kind: t.model_kind || ""});
+}
+async function quickAssign() {
+  const goal = $("quickGoal").value.trim();
+  if (!goal) return toast("请先写要安排的工作", true);
+  const state = $("quickState");
+  state.textContent = "提交中…";
+  try {
+    const r = await api("/api/orchestrate", {goal, wait: false});
+    $("quickGoal").value = "";
+    state.textContent = "已提交：" + ((r.run || {}).id || "");
+    toast("已提交工作");
+    await load();
+  } catch (e) {
+    state.textContent = "提交失败";
+    toast("安排失败：" + e.message, true);
+  }
 }
 async function orchestrateGoal() {
   let params = {};

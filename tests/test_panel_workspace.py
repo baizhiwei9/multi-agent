@@ -324,6 +324,28 @@ def test_register_company_replace_overrides_static_and_survives_reload(tmp_path)
     assert [r["name"] for r in app["roles"]] == ["app1/r1"]
 
 
+def test_panel_base_path_serves_links_and_work_entry(tmp_path, monkeypatch):
+    """挂到 DSH/Caddy 私有入口下时，/akpark 前缀和页面内链接都要自洽。"""
+    monkeypatch.setenv("MULTI_AGENT_PANEL_BASE", "/akpark")
+    ws = _workspace(tmp_path)
+    srv = PanelServer(workspace=str(ws), port=0)
+    srv.start_background()
+    try:
+        with urllib.request.urlopen(srv.url + "/akpark/", timeout=5) as r:  # noqa: S310
+            page = r.read().decode()
+        assert 'href="/akpark/?app=app1"' in page
+        assert "/akpark/api/workspace" in page
+        with urllib.request.urlopen(srv.url + "/akpark/?app=app1", timeout=5) as r:  # noqa: S310
+            app_page = r.read().decode()
+        assert "安排工作" in app_page and 'id="quickGoal"' in app_page
+        assert 'const BASE = "/akpark"' in app_page
+        with urllib.request.urlopen(srv.url + "/akpark/api/workspace", timeout=5) as r:  # noqa: S310
+            data = json.loads(r.read().decode())
+        assert data["ok"] is True and data["apps"][0]["id"] == "app1"
+    finally:
+        srv.stop()
+
+
 def test_company_page_renders_missing_activity_safely():
     html = render_company_html({
         "workspace": {"name": "w", "title": "W"},

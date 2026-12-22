@@ -316,6 +316,9 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   从入驻公司/部门目录里选公司/部门，再交给它按角色拆单/编排；模型不可用时只在目标能
   匹配公司/部门/角色关键词时降级，否则明确返回 `route_unavailable`；
 - `companies/` 里的动态公司/部门在重启后继续生效，并覆盖同 id 的静态 workspace 配置。
+- 反向代理挂载：启动面板时设 `MULTI_AGENT_PANEL_BASE=/前缀`，首页链接与 API 自动带前缀，
+  服务端同时接受带/不带前缀的路径；AK 的 DSH 插件把本机面板挂到 `/akpark`，复用 DSH
+  已暴露的私有 IP/端口（`https://<host>:8443/akpark/?token=...`），不需要额外 Docker 端口映射。
 
 ## 11. 团队派活与 DAG 调用图
 
