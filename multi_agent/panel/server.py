@@ -32,8 +32,10 @@
 from __future__ import annotations
 
 import json
+import html as html_lib
 import mimetypes
 import os
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
@@ -45,6 +47,40 @@ from .ui import PANEL_HTML
 from .workspace import WorkspaceState, render_company_html
 
 MAX_BODY = 1 << 20
+
+_PLUGIN_PAGES = [
+    ("creative-workbench", "创作平台"),
+    ("ai-chain", "AI 产业链跟踪"),
+    ("pharma-invest", "药品投资"),
+    ("ak-agents", "AK Agents"),
+    ("ak-harness", "AK Harness"),
+]
+_PLUGIN_LABELS = dict(_PLUGIN_PAGES)
+
+
+def _render_plugin_page(panel: str, base_path: str, token_q: Optional[str],
+                        dsh_base: str) -> str:
+    """园区面板里的插件页入口：复用 DSH 现有页面/API，不复制数据库。"""
+    label = _PLUGIN_LABELS.get(panel, panel)
+    src = dsh_base.rstrip("/") + "/?panel=" + quote(panel)
+    back = base_path + "/" + (("?token=" + quote(token_q)) if token_q else "")
+    return (
+        "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
+        f"<title>{html_lib.escape(label)} · 园区面板</title>"
+        "<style>html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:#f8fafc}"
+        ".bar{height:42px;display:flex;align-items:center;gap:12px;padding:0 14px;"
+        "background:#fff;border-bottom:1px solid #cbd5e1;font-size:13px}"
+        ".bar a{color:#2563eb;text-decoration:none}.bar b{font-size:14px}"
+        "iframe{display:block;width:100%;height:calc(100% - 43px);border:0}</style></head>"
+        f"<body><div class='bar'><a href='{html_lib.escape(back, quote=True)}'>← 园区</a>"
+        f"<b>{html_lib.escape(label)}</b>"
+        f"<a href='{html_lib.escape(src, quote=True)}' target='_blank' rel='noopener'>新窗口打开</a>"
+        "<span style='color:#64748b'>复用现有插件页面/接口，与插件侧共用同一份项目数据</span></div>"
+        f"<iframe src='{html_lib.escape(src, quote=True)}' title='{html_lib.escape(label, quote=True)}'"
+        " allow='clipboard-read; clipboard-write; fullscreen'></iframe></body></html>"
+    )
+
+
 
 
 class PanelServer:
@@ -255,6 +291,18 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._error(404, "app_missing", str(e))
                 except Exception as e:
                     return self._error(500, "server_error", f"{type(e).__name__}: {e}")
+            if path == "/plugin":
+                if not self._authorized():
+                    return self._error(401, "unauthorized", "需要 X-Panel-Token")
+                q = parse_qs(parsed.query)
+                panel = (q.get("panel") or [""])[0].strip()
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", panel or ""):
+                    return self._error(400, "bad_request", "panel 参数不合法")
+                token_q = (q.get("token") or [None])[0]
+                xfh = (self.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+                dsh_base = ("//" + xfh) if xfh else "http://127.0.0.1:3080"
+                return self._html(_render_plugin_page(
+                    panel, base_path, token_q, dsh_base))
             if path in ("/", "/index.html"):
                 if workspace is not None:
                     q = parse_qs(parsed.query)
@@ -268,6 +316,13 @@ def _make_handler(state: PanelState, token: Optional[str],
                                 base_path=base_path)
                             qs = ("?token=" + quote(str(token_q))) if token_q else ""
                             url = json.dumps(f"{base_path}/api/diagnostics{qs}")
+                            token_suffix = ("&token=" + quote(str(token_q))) if token_q else ""
+                            plugin_links = [
+                                {"name": label,
+                                 "href": (f"{base_path}/plugin?panel={quote(pid)}"
+                                          + token_suffix)}
+                                for pid, label in _PLUGIN_PAGES
+                            ]
                             banner = (
                                 "<script>(function(){"
                                 "var box=document.createElement('div');"
@@ -277,6 +332,17 @@ def _make_handler(state: PanelState, token: Optional[str],
                                 "font:13px sans-serif';"
                                 "box.textContent='数据接口检查中…';"
                                 "document.body.insertBefore(box,document.body.firstChild);"
+                                f"var apps={json.dumps(plugin_links, ensure_ascii=False)};"
+                                "var nav=document.createElement('div');"
+                                "nav.style.cssText='display:flex;flex-wrap:wrap;gap:8px;"
+                                "margin:8px 14px 0;font:13px sans-serif';"
+                                "apps.forEach(function(a){"
+                                "var x=document.createElement('a');"
+                                "x.href=a.href;x.textContent=a.name;"
+                                "x.style.cssText='border:1px solid #cbd5e1;border-radius:999px;"
+                                "padding:5px 10px;background:#fff;color:#2563eb;"
+                                "text-decoration:none';nav.appendChild(x);});"
+                                "document.body.insertBefore(nav,document.body.firstChild);"
                                 f"fetch({url}).then(function(r){{return r.json()}}).then(function(d){{"
                                 "box.style.borderColor=d.ok?'#16a34a':'#dc2626';"
                                 "box.textContent=(d.ok?'✓ 数据接口已接入':'✗ 数据接口未接入')"
