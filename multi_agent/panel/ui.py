@@ -97,6 +97,7 @@ PANEL_HTML = r"""<!doctype html>
 <div class="sub" id="desc"></div>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
+<div id="dataInterface"></div>
 
 <h2>正在执行 <span class="count" id="runningCount"></span></h2>
 <div class="box" id="runningBox"></div>
@@ -110,12 +111,14 @@ PANEL_HTML = r"""<!doctype html>
     <button class="primary" onclick="quickAssign()">安排</button>
     <span class="muted" id="quickState"></span>
   </div>
+  <div class="sub muted">这里原样通过 Hub 协议发给本部门 Agent（和聊天窗口同一套原生 DSH 指令/技能/工具）；
+    需要看逐节点 DAG 时用下方“编排执行”。</div>
   <div style="margin-top:8px">
     <button onclick="requestResource()">申请空闲 Agent 资源</button>
     <span class="muted" id="leaseState"></span>
   </div>
   <div class="sub" id="lastSubmit"></div>
-  <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
+  <div class="sub muted">“安排”会调用本部门原生 Agent；下方“编排执行”才走角色拆单 DAG。</div>
 </div>
 
 <h2>Hub 连接 <span class="count">高级：旧版固定团队模板；新登记请用顶部「登记入口」</span></h2>
@@ -400,6 +403,25 @@ function renderForms(d) {
   }
 }
 
+function renderDataInterface(d) {
+  const box = $("dataInterface");
+  if (!box) return;
+  if (!d) {
+    box.innerHTML = '<div class="sub bad">数据接口状态未返回。</div>';
+    return;
+  }
+  const ok = !!d.ok;
+  const items = (d.items || []).map(x =>
+    `<span class="chip ${x.ok ? "ok" : "bad"}" title="${esc(x.detail || "")}">${x.ok ? "✓" : "✗"} ${esc(x.name)}</span>`
+  ).join(" ");
+  box.innerHTML = `<div class="box ${ok ? "ok" : "bad"}" style="margin-top:7px;border-color:${ok ? "var(--green)" : "var(--red)"}">
+    <b>${ok ? "数据接口已接入" : "数据接口未接入"}</b> ${items}
+    ${d.error ? `<span class="warn"> ${esc(d.error)}</span>` : ""}
+    ${d.datahub ? `<span class="muted mono"> DataHub=${esc(d.datahub)}</span>` : ""}
+    ${d.ak_data ? `<span class="muted mono"> AKData=${esc(d.ak_data)}</span>` : ""}
+  </div>`;
+}
+
 function renderMounts(d) {
   $("mounts").querySelector("tbody").innerHTML = (d.roles || []).map(r => {
     const m = r.effective_model;
@@ -644,14 +666,20 @@ function renderOrchestrations(d) {
   }
   box.innerHTML = runs.slice(0, 8).map(r => {
     const nodes = r.nodes || {};
+    const byTask = (r.cost && r.cost.by_task) || {};
     const nodeRows = (r.plan && r.plan.nodes || []).map(n => {
       const s = nodes[n.id] || {};
+      const nc = byTask[s.task_id] || null;
+      const ncText = nc ? ` · ${fmtMoney(nc.total, (r.cost && r.cost.currency) || "CNY")}` : "";
       return `<tr><td class="mono">${esc(n.id)}</td>
         <td><code>${esc(n.capability || "")}/${esc(n.action || "")}</code></td>
-        <td>${esc(s.state || "pending")}${s.error ? ` · <span class="bad">${esc(s.error).slice(0, 60)}</span>` : ""}</td></tr>`;
+        <td>${esc(s.state || "pending")}${ncText}${s.error ? ` · <span class="bad">${esc(s.error).slice(0, 60)}</span>` : ""}</td></tr>`;
     }).join("");
     const merged = r.merge || {};
     const src = r.mode === "template" ? "模板直派" : (r.plan_source || "");
+    const logArt = (r.artifacts || []).find(a => a.name === "execution-log.md");
+    const logLink = logArt && logArt.href
+      ? `<a class="navlink" href="${esc(panelHref(logArt.href))}" target="_blank">执行日志</a>` : "";
     const artifactLinks = (r.artifacts || []).map(a => {
       const href = panelHref(a.href || "");
       if (!href) return "";
@@ -661,6 +689,8 @@ function renderOrchestrations(d) {
       <h3>${esc(r.goal || r.id)} <code class="muted">${esc(r.id)}</code>
         <span class="chip">${esc(r.state || "")}</span>
         <span class="chip">${esc(src)}</span>
+        ${r.cost ? `<span class="chip">本轮 ${esc(fmtMoney(r.cost.total, r.cost.currency || "CNY"))}</span>` : ""}
+        ${logLink}
         ${r.plan_degraded ? `<span class="warn">降级：${esc(r.plan_reason || "")}</span>` : ""}
       </h3>
       <div class="muted mono">round ${esc(r.round || "")} · ${esc(r.created ? new Date(r.created * 1000).toLocaleString() : "")}
@@ -668,6 +698,7 @@ function renderOrchestrations(d) {
       ${r.persistence_error ? `<div class="bad">状态落盘失败：${esc(r.persistence_error)}</div>` : ""}
       ${nodeRows ? `<table style="margin-top:6px"><thead><tr><th>节点</th><th>能力/动作</th><th>状态</th></tr></thead><tbody>${nodeRows}</tbody></table>` : ""}
       ${r.output ? `<details style="margin-top:6px" open><summary>归并结果（${esc(merged.source || "")}）</summary><pre style="white-space:pre-wrap">${esc(r.output)}</pre></details>` : ""}
+      ${r.execution_log ? `<details style="margin-top:6px"><summary>执行日志</summary><pre style="white-space:pre-wrap">${esc(r.execution_log)}</pre></details>` : ""}
       ${artifactLinks ? `<div class="sub" style="margin-top:6px">输出文件：${artifactLinks}</div>` : ""}
     </div>`;
   }).join("");
@@ -782,6 +813,7 @@ function renderDag(g) {
         ${n.root ? '<span class="chip">根</span>' : ""}</div>
       <div class="muted mono">${esc(n.id)} · ${esc(n.agent_id || "未分配")}</div>
       <div>${esc(n.state)} · ${esc(n.updated_iso || n.created_iso || "")}</div>
+      ${n.cost ? `<div class="muted">费用 ${esc(fmtMoney(n.cost.total, g.currency || "CNY"))}</div>` : ""}
       ${n.error ? `<div class="bad" title="${esc(n.error)}">${esc(n.error).slice(0, 80)}</div>`
         : (n.summary ? `<div class="muted">${esc(n.summary).slice(0, 80)}</div>` : "")}
     </div>`;
@@ -862,12 +894,13 @@ function renderModes() {
 
 async function load() {
   try {
-    const [d, o, t] = await Promise.all([
+    const [d, o, t, diag] = await Promise.all([
       api("/api/panel"), api("/api/overview"),
       api("/api/teams").catch(() => ({ok: true, teams: []})),
+      api("/api/diagnostics").catch(() => null),
     ]);
     DATA = d; MODES = o.modes || [];
-    renderHead(d); renderHubForm(d.hub || {}); renderTeams(t);
+    renderHead(d); renderDataInterface(diag); renderHubForm(d.hub || {}); renderTeams(t);
     renderRunning(d); renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
@@ -922,7 +955,7 @@ async function quickAssign() {
   const state = $("quickState");
   state.textContent = "提交中…";
   try {
-    const r = await api("/api/orchestrate", {goal, wait: false});
+    const r = await api("/api/assign", {goal});
     $("quickGoal").value = "";
     const runId = (r.run || {}).id || "";
     state.textContent = "已提交";

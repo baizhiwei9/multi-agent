@@ -180,6 +180,9 @@ def test_usage_store_persists_and_groups_by_round_and_role(tmp_path, monkeypatch
     by_role = {r["role"]: r for r in cost["roles"]}
     assert by_role["r1"]["calls"] == 2 and by_role["r1"]["total"] > 0
     assert cost["total"] == pytest.approx(sum(r["total"] for r in cost["roles"]))
+    round_one = next(r for r in cost["rounds"] if r["round"] == "round-1")
+    assert round_one["by_task"]["t1"]["calls"] == 2
+    assert round_one["by_task"]["t1"]["total"] > 0
 
 
 # ---------------- workspace / 园区页面 ----------------

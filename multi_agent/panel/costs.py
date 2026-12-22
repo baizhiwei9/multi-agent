@@ -88,6 +88,20 @@ def collect_cost(*, app_name: str, roles: Iterable[str],
     rounds: List[Dict[str, Any]] = []
     for round_id, rows in by_round.items():
         total = usage_store.summarize_events(rows)
+        task_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for ev in rows:
+            task_id = str(ev.get("task_id") or "").strip()
+            if task_id:
+                task_groups.setdefault(task_id, []).append(ev)
+        by_task: Dict[str, Dict[str, Any]] = {}
+        for task_id, task_rows in task_groups.items():
+            task_total = usage_store.summarize_events(task_rows)
+            by_task[task_id] = {
+                "total": task_total.get("total", 0.0),
+                "calls": task_total.get("calls", 0),
+                "events": task_total.get("events", 0),
+                "missing": list(task_total.get("missing") or []),
+            }
         rounds.append({
             "round": round_id,
             "total": total.get("total", 0.0),
@@ -101,6 +115,7 @@ def collect_cost(*, app_name: str, roles: Iterable[str],
             "roles": _roles_in(rows),
             "tasks": sorted({str(e.get("task_id")) for e in rows
                              if e.get("task_id")}),
+            "by_task": by_task,
             "since": min((str(e.get("ts") or "") for e in rows), default=""),
             "until": max((str(e.get("ts") or "") for e in rows), default=""),
         })

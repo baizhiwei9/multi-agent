@@ -370,6 +370,18 @@ def test_merge_results_llm_and_fallback():
     assert "a ·" in bad["output"] and "b ·" in bad["output"]
 
 
+def test_merge_results_passes_external_agent_final_output():
+    plan = _plan(_node("agent", "research_lab/agent", "run"))
+    rows = {"agent": {"state": "succeeded",
+                      "result": {"final_output": "OK"}}}
+
+    def fail(prompt, system):
+        raise AssertionError("外部 Agent 最终文本不应再经过归并模型")
+
+    out = merge_results("目标", plan, rows, merger=fail)
+    assert out["source"] == "agent" and out["output"] == "OK"
+
+
 def test_merge_results_prefers_report_node_markdown():
     plan = _plan(_node("report", "chain_scope/chain_report", "build"))
     rows = {"report": {
@@ -457,6 +469,28 @@ def test_orchestration_artifacts_and_report_links(tmp_path, monkeypatch):
     assert any(a["name"] == "meeting_signal.png"
                and a["href"].endswith("/artifact?app=t&index=0") for a in arts)
     assert st._orchestration_artifact_files(run)[0][2] == report_file.resolve()
+
+
+def test_execution_log_includes_node_cost_and_result(tmp_path):
+    st = _state(tmp_path, RecordingHub())
+    run = {
+        "id": "orch-log", "goal": "跑一个任务", "state": "succeeded",
+        "round": "round-log", "plan_source": "llm",
+        "nodes": {"n1": {
+            "capability": "meeting/meeting_planner", "action": "plan",
+            "state": "succeeded", "agent_id": "agent-meeting",
+            "task_id": "t1", "result": {"ok": True}, "summary": "plan ok",
+        }},
+        "merge": {"source": "report_node", "degraded": False},
+        "output": "# report",
+    }
+    round_cost = {
+        "total": 0.0123, "calls": 1, "currency": "CNY",
+        "by_task": {"t1": {"total": 0.0123, "calls": 1}},
+    }
+    text = st._format_execution_log(run, round_cost)
+    assert "执行日志" in text and "n1" in text
+    assert "¥0.0123" in text and "plan ok" in text
 
 
 # ---------------- 模板直派 / 无模板分波执行 ----------------
