@@ -67,6 +67,12 @@ def remove_usage_sink(fn: Callable[[Dict[str, Any]], None]) -> None:
 
 def emit_usage(event: Dict[str, Any]) -> None:
     """把一次模型调用的 usage 发给所有旁路记录器；任何记录失败不影响调用。"""
+    try:
+        from ..observability.usage_context import current
+        for key, value in current().items():
+            event.setdefault(key, value)
+    except Exception:  # noqa: BLE001 - 上下文只用于记账，不能影响调用
+        pass
     for fn in list(_USAGE_SINKS):
         try:
             fn(event)

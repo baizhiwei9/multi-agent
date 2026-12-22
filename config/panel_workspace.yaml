@@ -1,0 +1,26 @@
+# 公司视图（workspace）：一个面板管多个项目/应用。
+# 用法：multi-agent panel --workspace config/panel_workspace.yaml
+#
+# 每个应用 = 一份 profile（Agent/角色/技能/知识库/模型）+ 一个连接器。
+# 目前连接器只有通用的 hub：读该应用 profile 的 Hub 任务历史与 usage 账本。
+# 以后要展示项目专有数据，在连接器层加，不改项目代码。
+workspace: company
+title: 我的公司
+description: 多个项目的 Agent 小组、角色、知识库与这一轮费用都在这里看
+
+apps:
+  - id: debate_stock
+    title: A股多空辩论（投研侦探团）
+    profile: config/profiles/debate_stock.yaml
+    connector: hub
+    description: 事件 → 研究员分头看 → 经理汇总 → 质询方对辩 → 审计复核 → 报告
+  - id: balance_ai
+    title: 期货平衡表（BalanceAI）
+    profile: config/profiles/balance_ai.yaml
+    connector: hub
+    description: 取数建表 → 期次/库存判定 → 终审 → 多空辩论 → 报告
+  - id: meeting
+    title: 会议分析（政策信号卡）
+    profile: config/profiles/meeting.yaml
+    connector: hub
+    description: 选会议系列 → 取数 → 抽取 → 审计 → 辩证 → 出图

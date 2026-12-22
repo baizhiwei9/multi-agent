@@ -26,17 +26,25 @@ from urllib.parse import parse_qs, urlparse
 from ..modes import list_modes
 from .inventory import PanelState
 from .ui import PANEL_HTML
+from .workspace import WorkspaceState, render_company_html
 
 MAX_BODY = 1 << 20
 
 
 class PanelServer:
-    def __init__(self, profile_path: str, host: str = "127.0.0.1", port: int = 8899,
+    def __init__(self, profile_path: Optional[str] = None, host: str = "127.0.0.1", port: int = 8899,
                  state_path: Optional[str] = None, overlay: Optional[str] = None,
-                 token: Optional[str] = None):
-        self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
+                 token: Optional[str] = None, workspace: Optional[str] = None):
+        self.workspace: Optional[WorkspaceState] = None
+        if workspace:
+            self.workspace = WorkspaceState(workspace)
+            self.state = self.workspace.apps[self.workspace.default_app_id()]
+        else:
+            if not profile_path:
+                raise ValueError("PanelServer 需要 profile_path 或 workspace")
+            self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
         self.token = token or None
-        handler = _make_handler(self.state, self.token)
+        handler = _make_handler(self.state, self.token, self.workspace)
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
         self.host = host
@@ -62,7 +70,8 @@ class PanelServer:
         self._httpd.server_close()
 
 
-def _make_handler(state: PanelState, token: Optional[str]):
+def _make_handler(state: PanelState, token: Optional[str],
+                  workspace: Optional[WorkspaceState] = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MultiAgentPanel/1.0"
         protocol_version = "HTTP/1.1"
@@ -116,21 +125,50 @@ def _make_handler(state: PanelState, token: Optional[str]):
                 raise ValueError("请求体应为 JSON 对象")
             return data
 
+        def _app_state(self, parsed) -> PanelState:
+            """workspace 模式下按 ?app=<id> 选应用；单应用模式固定返回 state。"""
+            if workspace is None:
+                return state
+            q = parse_qs(parsed.query)
+            app_id = (q.get("app") or [workspace.default_app_id()])[0]
+            st = workspace.app(app_id)
+            if st is None:
+                raise KeyError(f"没有这个应用：{app_id!r}")
+            return st
+
         # ---------- 路由 ----------
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path in ("/", "/index.html"):
+                if workspace is not None:
+                    q = parse_qs(parsed.query)
+                    if not q.get("app"):
+                        if not self._authorized():
+                            return self._error(401, "unauthorized", "需要 X-Panel-Token")
+                        try:
+                            token_q = (parse_qs(parsed.query).get("token") or [None])[0]
+                            return self._html(render_company_html(workspace.snapshot(), token=token_q))
+                        except Exception as e:
+                            return self._error(500, "server_error",
+                                               f"{type(e).__name__}: {e}")
                 return self._html(PANEL_HTML)
             if path == "/healthz":
                 return self._send(200, {"ok": True})
             if not self._authorized():
                 return self._error(401, "unauthorized", "需要 X-Panel-Token")
             try:
+                st = self._app_state(parsed)
+                if path == "/api/workspace" and workspace is not None:
+                    return self._send(200, {"ok": True, **workspace.snapshot()})
                 if path == "/api/panel":
-                    return self._send(200, {"ok": True, **state.snapshot()})
+                    return self._send(200, {"ok": True, **st.snapshot()})
+                if path.startswith("/api/task/"):
+                    task_id = path.split("/api/task/", 1)[1].strip()
+                    res = st.task_graph(task_id)
+                    return self._send(200 if res.get("ok") else 404, res)
                 if path == "/api/overview":
-                    snap = state.snapshot()
+                    snap = st.snapshot()
                     return self._send(200, {"ok": True, "profile": snap["profile"],
                                             "counts": snap["counts"], "hub": snap["hub"],
                                             "modes": list_modes()})
@@ -138,13 +176,14 @@ def _make_handler(state: PanelState, token: Optional[str]):
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["100"])[0])
                     return self._send(200, {"ok": True,
-                                            "tasks": state.snapshot()["tasks"][-limit:]})
+                                            "tasks": st.snapshot()["tasks"][-limit:]})
             except Exception as e:
                 return self._error(500, "server_error", f"{type(e).__name__}: {e}")
             return self._error(404, "not_found", f"没有这个路径：{path}")
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path.rstrip("/") or "/"
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
             if not self._authorized():
                 return self._error(401, "unauthorized", "需要 X-Panel-Token")
             try:
@@ -152,24 +191,26 @@ def _make_handler(state: PanelState, token: Optional[str]):
             except (ValueError, UnicodeDecodeError) as e:
                 return self._error(400, "bad_request", str(e))
             try:
+                st = self._app_state(parsed)
                 if path == "/api/claim":
-                    res = state.claim(str(body.get("role") or ""),
-                                      str(body.get("agent") or ""),
-                                      str(body.get("owner") or ""))
+                    res = st.claim(str(body.get("role") or ""),
+                                   str(body.get("agent") or ""),
+                                   str(body.get("owner") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/release":
-                    return self._send(200, state.release(str(body.get("role") or "")))
+                    return self._send(200, st.release(str(body.get("role") or "")))
                 if path == "/api/dispatch":
-                    res = state.dispatch(str(body.get("role") or ""),
-                                         str(body.get("action") or ""),
-                                         body.get("params") or {},
-                                         str(body.get("agent") or ""))
+                    res = st.dispatch(str(body.get("role") or ""),
+                                      str(body.get("action") or ""),
+                                      body.get("params") or {},
+                                      str(body.get("agent") or ""),
+                                      str(body.get("model_kind") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/roles":
-                    res = state.create_role(body)
+                    res = st.create_role(body)
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/reload":
-                    return self._send(200, state.reload())
+                    return self._send(200, st.reload())
             except Exception as e:
                 return self._error(500, "server_error", f"{type(e).__name__}: {e}")
             return self._error(404, "not_found", f"没有这个路径：{path}")

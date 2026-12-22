@@ -125,6 +125,11 @@ def record(event: Any, *, root: Optional[Path] = None,
         "degraded": bool(event.get("degraded", False)),
         "usage": usage,
     }
+    # 调用发生在哪个任务/角色/轮次：由 usage_context 注入，面板据此按轮次算账。
+    for key in ("task_id", "agent_id", "capability", "action", "round", "app"):
+        value = str(event.get(key) or "").strip()
+        if value:
+            rec[key] = value
     if event.get("elapsed_s") is not None:
         try:
             rec["elapsed_s"] = float(event.get("elapsed_s") or 0)
@@ -215,6 +220,20 @@ def range_summary(start: datetime, end: datetime, *, root: Optional[Path] = None
     end = end.astimezone()
     if end <= start:
         return summarize_events([])
+    rows = events_between(start, end, root=root)
+    out = summarize_events(rows)
+    out["since"] = start.isoformat(timespec="seconds")
+    out["until"] = end.isoformat(timespec="seconds")
+    return out
+
+
+def events_between(start: datetime, end: datetime, *,
+                   root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """一个左闭右开时段内的原始事件（按天文件扫描）。"""
+    start = start.astimezone()
+    end = end.astimezone()
+    if end <= start:
+        return []
     rows: List[Dict[str, Any]] = []
     cursor = start.date()
     last = (end - timedelta(microseconds=1)).date()
@@ -224,10 +243,7 @@ def range_summary(start: datetime, end: datetime, *, root: Optional[Path] = None
             if start <= at < end:
                 rows.append(rec)
         cursor += timedelta(days=1)
-    out = summarize_events(rows)
-    out["since"] = start.isoformat(timespec="seconds")
-    out["until"] = end.isoformat(timespec="seconds")
-    return out
+    return rows
 
 
 def last_hours_summary(hours: float = 24, *, now: Optional[datetime] = None,

@@ -57,11 +57,16 @@
 
 这是仓库原来的默认形态，`serve` / `agent` / `coordinator` / `pipeline` 都属于它。
 
-### 管理模式（panel）
+### 管理模式 / 面板模式（panel）
 
 - **模型未配置的角色不可派活**：面板直接拦，不派到席位才 401；
 - 同一角色同时只能被一个 Agent 占用（认领原子，`threading.Lock` 内检查+落盘）；
 - 知识库可挂 Agent / 角色 / 技能三级，取并集，角色级优先；
+- 一次派活 = 一轮：角色活动来自 Hub 任务历史，费用按角色与轮次从 usage 账本汇总；
+- 团队派活先落到 `agents[].manager`，经理 handler 往下拆子任务；面板可点开
+  `/api/task/<id>` 看同一轮的 DAG 调用图；
+- 派活可带 `model_kind`，任务要求判别 / 思考模型与角色模型类型不匹配会被拒绝；
+- 多个项目用 `--workspace` 挂成公司视图（应用 = profile + 连接器）；
 - 面板改动只写 overlay（`<profile>.overlay.json`），**不改原 YAML**——模板要发得出去。
 
 细节见 `docs/PANEL.md`。
@@ -95,4 +100,5 @@
 multi-agent modes                                   # 看对照表
 multi-agent panel --profile config/profiles/debate_stock.yaml
 multi-agent panel --profile config/profiles/balance_ai.yaml --port 8900
+multi-agent panel --workspace config/panel_workspace.yaml
 ```

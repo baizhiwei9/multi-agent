@@ -251,9 +251,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # ---- 管理模式 / 面板模式 ----
     p = sub.add_parser("panel",
-                       help="管理模式：起管理页面（Agent/角色/技能/知识库/模型 + 认领/派活）")
+                       help="管理/公司视图：起页面（Agent/角色/技能/知识库/模型 + 认领/派活）")
     p.add_argument("--profile", default="config/profiles/debate_stock.yaml",
                    help="面板配置 YAML（config/profiles/*.yaml）")
+    p.add_argument("--workspace", default=None,
+                   help="公司视图配置 YAML（多个应用挂在同一张面板上，"
+                        "例：config/panel_workspace.yaml）")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8899)
     p.add_argument("--state", default=None,
@@ -261,6 +264,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--overlay", default=None,
                    help="面板改动写到哪（默认 <profile>.overlay.json）")
     p.add_argument("--print-json", action="store_true", help="启动前先打印一次清单")
+    p.add_argument("--snapshot", default=None, metavar="OUT.html",
+                   help="生成自包含静态快照后退出（数据内联、只读、不需要端口）")
+    p.add_argument("--offline", action="store_true",
+                   help="生成快照时不连 Hub（运行态显示为未知）")
     p.add_argument("--token", default=None)
 
     p = sub.add_parser("modes", help="三种运行模式：plugin / standalone / panel")
@@ -435,9 +442,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if a.cmd == "panel":
+        if a.snapshot:
+            if a.workspace:
+                from .panel.workspace import render_workspace_snapshot
+                res = render_workspace_snapshot(a.workspace, a.snapshot,
+                                                offline=a.offline)
+                print(f"[panel] 公司快照已生成 {res['path']}（{res['bytes']} bytes）"
+                      + ("，离线" if res["offline"] else ""))
+                print("[panel] apps=" + ",".join(res["apps"]))
+                print("[panel] " + json.dumps(res["counts"], ensure_ascii=False))
+                return 0
+            from .panel.snapshot import render_snapshot
+            res = render_snapshot(a.profile, a.snapshot, state_path=a.state,
+                                  overlay=a.overlay, offline=a.offline)
+            print(f"[panel] 快照已生成 {res['path']}（{res['bytes']} bytes）"
+                  + ("，离线" if res["offline"] else ""))
+            print("[panel] " + json.dumps(res["counts"], ensure_ascii=False))
+            return 0
         from .panel.server import PanelServer
-        panel = PanelServer(a.profile, host=a.host, port=a.port, state_path=a.state,
-                            overlay=a.overlay, token=a.token)
+        panel = PanelServer(None if a.workspace else a.profile,
+                            host=a.host, port=a.port, state_path=a.state,
+                            overlay=a.overlay, token=a.token,
+                            workspace=a.workspace)
+        if panel.workspace is not None:
+            ws = panel.workspace.snapshot()
+            print(f"[panel] {ws['workspace']['title'] or ws['workspace']['name']} · "
+                  f"workspace={ws['workspace']['name']} on {panel.url}")
+            print("[panel] apps=" + ",".join(ws["apps"][i]["id"] for i in range(len(ws["apps"]))))
+            print("[panel] " + json.dumps(ws["counts"], ensure_ascii=False))
+            if a.print_json:
+                print(json.dumps(ws, ensure_ascii=False, indent=2))
+            try:
+                panel.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                panel.stop()
+            return 0
         prof = panel.state.profile
         print(f"[panel] {prof.title or prof.name} · mode={prof.mode} on {panel.url}")
         print("[panel] " + json.dumps(prof.counts(), ensure_ascii=False))
