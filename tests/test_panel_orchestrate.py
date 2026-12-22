@@ -61,11 +61,11 @@ def _live(agent_id="a1", slots=2, in_use=0):
 
 
 def test_catalog_aggregates_shared_pool_for_unowned_role(tmp_path):
-    """园区角色没有固定 Agent：catalog 必须从共享池里汇总席位，而不是显示 0。"""
-    src = tmp_path / "park.yaml"
+    """公司/部门角色没有固定 Agent：catalog 必须从园区资源池里汇总席位，而不是显示 0。"""
+    src = tmp_path / "company.yaml"
     src.write_text("""
-profile: park
-title: 测试园区
+profile: company
+title: 测试部门
 models:
   deep: {kind: think, model: m1}
 default_model: deep
@@ -87,27 +87,27 @@ roles:
     assert set(entry["live"]["live_agent_ids"]) == {"shared-1", "shared-2"}
 
 
-def test_park_catalog_does_not_absorb_other_parks_live_roles(tmp_path):
-    src = tmp_path / "park.yaml"
+def test_company_catalog_does_not_absorb_other_companies_live_roles(tmp_path):
+    src = tmp_path / "company.yaml"
     src.write_text("""
-profile: park
-title: 测试园区
-kind: park
+profile: company
+title: 测试部门
+kind: company
 models:
   deep: {kind: think, model: m1}
 default_model: deep
 roles:
-  - {name: "park/r1", actions: [scan]}
+  - {name: "company/r1", actions: [scan]}
 """, encoding="utf-8")
     prof = load_profile(str(src))
     live = [_live("shared-1", slots=2, in_use=0)]
     live[0]["roles"] = [
-        {"name": "park/r1", "actions": ["scan"]},
+        {"name": "company/r1", "actions": ["scan"]},
         {"name": "other/r2", "actions": ["scan"]},
     ]
     cat = build_catalog(prof, live)
     names = {c["role"] for c in cat}
-    assert "park/r1" in names
+    assert "company/r1" in names
     assert "other/r2" not in names
 
 

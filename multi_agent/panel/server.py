@@ -20,9 +20,9 @@
     POST /api/teams/register {team_id}         登记团队模板并返回各 Agent 的 attach 命令
     POST /api/teams/preset {team_id, agent_id, preset, command?} 保存 Agent 接入运行时/自定义命令
     POST /api/agents/remove {agent_id, team_id?} 移除/解绑 Agent（Hub 拉黑 + 清本地记录）
-    POST /api/workspace/parks/register {id,title,roles,hub_url?} 园区入住（登记无固定 Agent 的园区）
-    POST /api/workspace/orchestrate {goal, wait?} 公共任务入口：强思考模型选园区后编排
-    POST /api/workspace/agents/remove {agent_id} 从公共池移除共享 Agent
+    POST /api/workspace/companies/register {id,title,roles,hub_url?} 公司/部门入驻园区
+    POST /api/workspace/orchestrate {goal, wait?} 公共任务入口：强思考模型选公司/部门后编排
+    POST /api/workspace/agents/remove {agent_id} 从园区公共 Agent 资源移除机器
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -248,10 +248,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                 return self._error(400, "bad_request", str(e))
             try:
                 if workspace is not None and path in (
+                        "/api/companies/register", "/api/workspace/companies/register",
                         "/api/parks/register", "/api/workspace/parks/register"):
-                    res = workspace.register_park(body)
+                    res = workspace.register_company(body)
                     status = 200 if res.get("ok") else (
-                        409 if res.get("code") == "park_exists" else 400)
+                        409 if res.get("code") == "company_exists" else 400)
                     return self._send(status, res)
                 if workspace is not None and path == "/api/workspace/orchestrate":
                     wait = body.get("wait", False)

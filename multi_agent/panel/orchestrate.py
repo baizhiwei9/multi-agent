@@ -160,11 +160,12 @@ def build_catalog(profile: Any, live_agents: Optional[List[Dict[str, Any]]] = No
             entry["slots"] += int(a.get("slots") or 1)
             entry["in_use"] += int(a.get("in_use") or 0)
     for name, entry in live_roles.items():
-        park_prefix = (str(getattr(profile, "name", "") or "") + "/"
-                       if str(getattr(profile, "kind", "") or "") == "park" else "")
-        if park_prefix and not name.startswith(park_prefix):
-            # 园区专属入口不能把别的园区的在线角色吸进自己的能力目录；
-            # 跨园区任务只能从公共入口（先选园区）派。
+        company_prefix = (str(getattr(profile, "name", "") or "") + "/"
+                          if str(getattr(profile, "kind", "") or "") in ("company", "park")
+                          else "")
+        if company_prefix and not name.startswith(company_prefix):
+            # 公司/部门专属入口不能把别的公司的在线角色吸进自己的能力目录；
+            # 跨公司任务只能从园区公共入口（先选公司/部门）派。
             continue
         role_obj = getattr(profile, "roles", {}).get(name)
         if role_obj is not None:

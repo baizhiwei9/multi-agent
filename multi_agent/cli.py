@@ -288,11 +288,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # ---- 管理模式 / 面板模式 ----
     p = sub.add_parser("panel",
-                       help="管理/公司视图：起页面（Agent/角色/技能/知识库/模型 + 认领/派活）")
+                       help="管理/园区视图：起页面（公司部门/角色/技能/知识库/模型 + 认领/派活）")
     p.add_argument("--profile", default="config/profiles/debate_stock.yaml",
                    help="面板配置 YAML（config/profiles/*.yaml）")
     p.add_argument("--workspace", default=None,
-                   help="公司视图配置 YAML（多个应用挂在同一张面板上，"
+                   help="园区视图配置 YAML（多个入驻公司/部门挂在同一张面板上，"
                         "例：config/panel_workspace.yaml）")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8899)

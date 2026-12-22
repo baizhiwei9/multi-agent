@@ -1,6 +1,6 @@
-# 面板规范（管理模式 / 公司视图）
+# 面板规范（管理模式 / 园区视图）
 
-面板是**一个应用**，不是一堆命令的别名：起一个页面，人在这里看清「有多少 Agent、多少角色、
+面板是**一个园区面板**，不是一堆命令的别名：起一个页面，人在这里看清「有多少 Agent、多少角色、
 多少技能、多少知识库、多少模型、谁挂着谁、谁能派活」，然后认领或派活。
 
 它守一份 profile（YAML）。profile 描述**组织关系**，`config/llm.json` 描述**端点**，
@@ -10,7 +10,7 @@
 multi-agent panel --profile config/profiles/debate_stock.yaml
 # [panel] A股多空辩论（投研侦探团） · mode=panel on http://127.0.0.1:8899
 
-# 多个项目挂在同一张公司视图上
+# 多个项目/公司部门挂在同一张园区视图上
 multi-agent panel --workspace config/panel_workspace.yaml
 ```
 
@@ -189,14 +189,14 @@ tasks:                       # 面板上的「一键派活」模板
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/` | 页面（公司视图为空壳；`?app=<id>` 看某个应用） |
+| GET | `/` | 页面（园区视图为空壳；`?app=<id>` 看某个公司/部门） |
 | GET | `/api/panel` | 整份清单（Agent / 角色 / 技能 / 知识库 / 模型 / 任务 / 模板 / warnings / 能力目录 / 编排记录 / 状态落盘） |
 | GET | `/api/catalog` | 当前可派能力目录（profile + Hub 在线合并，含模型/槽位/自报） |
 | GET | `/api/orchestrations` | 最近的无模板编排记录 |
 | GET | `/api/orchestration/<id>` | 单条编排详情（节点/结果/归并） |
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
 | GET | `/api/teams` | 可接入团队模板目录（profile YAML + 在线状态 + 各运行时 attach 命令） |
-| GET | `/api/workspace` | 公司视图：所有应用 + 聚合计数 |
+| GET | `/api/workspace` | 园区视图：所有入驻公司/部门 + 聚合计数 |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
@@ -246,17 +246,17 @@ multi-agent panel --profile config/profiles/debate_stock.yaml \
 - `</script>` 会被转义成 `<\/script>`，描述里写标签不会把页面拆断；
 - 生成的文件不进仓库：它是某一时刻的存档，不是配置。
 
-## 10. 公司视图：多个项目挂到同一张面板
+## 10. 园区视图：一个园区面板托管多个入驻公司/部门
 
-一个页面管多个项目/应用，就像一家公司下挂几个小组：
+面板就是园区；每个项目/AK 应用是入驻园区的公司/部门：
 
 ```yaml
 # config/panel_workspace.yaml
-workspace: company
-title: 我的公司
+workspace: park
+title: 园区管理台
 apps:
   - id: debate_stock
-    title: A股多空辩论（投研侦探团）
+    title: 股票投研部门
     profile: config/profiles/debate_stock.yaml
     connector: hub
   - id: balance_ai
@@ -270,14 +270,14 @@ multi-agent panel --workspace config/panel_workspace.yaml \
     --snapshot company.html --offline
 ```
 
-### 10.1 应用 = profile + 连接器（不是给项目写子类）
+### 10.1 公司/部门 = profile + 连接器（不是给项目写子类）
 
 - **不选子类**：`examples/detective_panel`、`projects/trade/futures_balance.py` 继续是独立项目，
   不继承面板、不反向依赖 UI，换项目不用改类继承链；
 - **不选项目内嵌**：面板只是读方；把 UI 塞进项目会让每个项目都背一份管理页面；
-- **选应用条目 + 连接器**：workspace 里一行就是一个应用，项目能力仍由它自己的 profile 描述；
-  连接器只回答「去哪里看这个应用的角色活动与费用」。当前通用连接器是 `hub`：
-  读该应用 profile 的 Hub 任务历史和 usage 账本。以后要接项目专有数据，
+- **选公司/部门条目 + 连接器**：workspace 里一行就是一个入驻公司/部门，项目能力仍由它自己的 profile 描述；
+  连接器只回答「去哪里看这个公司/部门的角色活动与费用」。当前通用连接器是 `hub`：
+  读该部门 profile 的 Hub 任务历史和 usage 账本。以后要接项目专有数据，
   在连接器层加，不动项目代码，也不用复制页面。
 
 ### 10.2 角色活动：这一轮每个角色做了什么
@@ -295,27 +295,27 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - 面板按 `capability` 与轮次聚合，复用 `UsageLedger` 的单价口径，给出：
   最近一轮费用、窗口合计、按角色分项、按轮次列表；未回 usage 的调用只计次数，
   未定价模型按 0 计并标出来；
-- 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个应用，
-  否则不归入，避免不同应用重复计费。
+- 没有上下文的历史调用不会硬塞进某个角色/轮次：能按角色名/任务匹配的才归入这个公司/部门，
+  否则不归入，避免不同公司/部门重复计费。
 
-### 10.4 园区入住 / Agent 资源池 / 公共任务入口
+### 10.4 公司/部门入驻 / 园区 Agent 资源 / 公共任务入口
 
-AK 应用可以按「园区」入住面板。园区是独立租户，角色与知识库互相隔离：
+面板就是园区；AK 应用是入驻园区的公司/部门，角色是使用园区 Agent 资源的员工：
 
-- **园区 profile**：无固定 Agent，只声明角色/动作/模型类型；用
-  `POST /api/workspace/parks/register`（字段 `id/title/roles/hub_url`）登记，
-  profile 落到 workspace 的 `parks/` 目录；同 id 登记时带 `replace` 可覆盖静态配置；
-- **Agent 资源池**：Agent 是资源机器；同一时刻只绑定一个园区，使用该园区的角色与
-  知识库，不能把两个园区的角色混在同一个 Agent 上。面板首页汇总所有在线 `live_agents`
-  （按 agent id 去重）和各 Agent 服务的园区，可查看槽位并移除；机器空闲后租给另一个
-  园区需要切换为那个园区的角色/知识库（租约机制后续补）；
-- **园区内任务入口**：`?app=<park>` 页面里按角色派活或无模板编排，能力目录在园区
-  角色没有固定 `agent` 时，会从公共池里聚合支持该角色的 Agent 槽位；园区专属页面
-  只看到本园区的角色，不会把其他园区的在线角色吸进来，跨园区任务走公共入口；
+- **公司/部门 profile**：无固定 Agent，只声明角色/动作/模型类型；用
+  `POST /api/workspace/companies/register`（字段 `id/title/roles/hub_url`）登记，
+  profile 落到 workspace 的 `companies/` 目录；同 id 登记时带 `replace` 可覆盖静态配置；
+- **园区 Agent 资源**：Agent 是园区提供的公共机器；角色（员工）带自己公司/部门的知识库，
+  不同公司/部门的角色与知识库不能混在一台 Agent 上。同一台 Agent 同一时刻只服务一个
+  公司/部门；系统默认按公司角色清单绑定角色，也允许手动绑定/解绑；绑定角色全部释放后
+  Agent 回空闲池，才能租给下一个公司/部门（整机租约机制后续补）；
+- **公司/部门内任务入口**：`?app=<company_id>` 页面里按角色派活或无模板编排；能力目录在
+  角色没有固定 `agent` 时从园区资源里聚合支持该角色的 Agent 槽位；公司/部门专属页面
+  只看到本公司/部门的角色，不吸收其他公司的在线角色，跨公司任务走公共入口；
 - **公共任务入口**：`POST /api/workspace/orchestrate {goal}` 先用 `planner` 强思考模型
-  从园区目录里选园区，再把目标交给该园区按角色拆单/编排；模型不可用时只在目标能
-  匹配园区/角色关键词时降级，否则明确返回 `route_unavailable`；
-- `parks/` 里的动态园区在重启后继续生效，并覆盖同 id 的静态 workspace 配置。
+  从入驻公司/部门目录里选公司/部门，再交给它按角色拆单/编排；模型不可用时只在目标能
+  匹配公司/部门/角色关键词时降级，否则明确返回 `route_unavailable`；
+- `companies/` 里的动态公司/部门在重启后继续生效，并覆盖同 id 的静态 workspace 配置。
 
 ## 11. 团队派活与 DAG 调用图
 

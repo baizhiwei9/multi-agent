@@ -1,11 +1,11 @@
-"""公司视图（workspace）：把多个项目/应用挂到同一张面板上。
+"""园区视图（workspace）：园区面板托管多个入驻公司/部门（AK 应用等）。
 
-为什么是「应用 + 连接器」而不是给每个项目写子类
+为什么是「公司/部门 + 连接器」而不是给每个项目写子类
 ------------------------------------------------
 - 项目代码（`examples/detective_panel`、`projects/trade/futures_balance.py` …）
   继续独立存在，不继承面板、不反向依赖 UI；
-- 每个应用只需要一份 profile（Agent / 角色 / 技能 / 知识库 / 模型）和
-  一个连接器名，当前只有通用连接器 `hub`：读该应用 profile 的 Hub，
+- 每个入驻公司/部门只需要一份 profile（角色 / 技能 / 知识库 / 模型）和
+  一个连接器名，当前只有通用连接器 `hub`：读该部门 profile 的 Hub，
   按角色取任务历史与 usage 账本；
 - 以后要接某个项目的专有数据（比如 debate 的整局结果），在连接器层加，
   不用动项目本身，也不用复制一份管理页面。
@@ -51,7 +51,7 @@ class Workspace:
     title: str = ""
     description: str = ""
     source: str = ""
-    parks_dir: str = ""
+    companies_dir: str = ""
     apps: List[AppSpec] = field(default_factory=list)
 
 
@@ -91,7 +91,8 @@ def load_workspace(path: str) -> Workspace:
         title=str(raw.get("title") or ""),
         description=str(raw.get("description") or ""),
         source=str(src),
-        parks_dir=str((src.parent / str(raw.get("parks_dir") or "parks")).resolve()),
+        companies_dir=str((src.parent / str(
+            raw.get("companies_dir") or raw.get("parks_dir") or "companies")).resolve()),
     )
     seen: set = set()
     for item in apps_raw:
@@ -127,8 +128,8 @@ class WorkspaceState:
         for app in self.workspace.apps:
             hub = HubProbe("", offline=True) if offline else None
             self.apps[app.id] = PanelState(app.profile_path, hub=hub)
-        self.parks_dir = Path(self.workspace.parks_dir)
-        self._load_parks()
+        self.companies_dir = Path(self.workspace.companies_dir)
+        self._load_companies()
         self._app_meta = {a.id: a for a in self.workspace.apps}
 
     def app(self, app_id: str) -> Optional[PanelState]:
@@ -137,11 +138,11 @@ class WorkspaceState:
     def default_app_id(self) -> str:
         return self.workspace.apps[0].id
 
-    def _load_parks(self) -> None:
-        """读 parks_dir 里由「园区入住」登记的 profile；同 id 时动态园区覆盖静态配置。"""
-        if not self.parks_dir.is_dir():
+    def _load_companies(self) -> None:
+        """读 companies_dir 里由「部门入驻」登记的 profile；同 id 时动态部门覆盖静态配置。"""
+        if not self.companies_dir.is_dir():
             return
-        for path in sorted(self.parks_dir.glob("*.yaml")):
+        for path in sorted(self.companies_dir.glob("*.yaml")):
             try:
                 prof = load_profile(str(path))
             except ProfileError:
@@ -161,14 +162,14 @@ class WorkspaceState:
             self._app_meta[prof.name] = spec
 
     @staticmethod
-    def _park_id_ok(park_id: str) -> bool:
-        return bool(park_id) and all(c.isalnum() or c in "_.-" for c in park_id)
+    def _company_id_ok(company_id: str) -> bool:
+        return bool(company_id) and all(c.isalnum() or c in "_.-" for c in company_id)
 
     @staticmethod
-    def park_capability(park_id: str, role_name: str) -> str:
-        """园区能力命名空间：不同园区的同名角色（risk/logger/auditor）不会串线。"""
+    def company_capability(company_id: str, role_name: str) -> str:
+        """公司/部门能力命名空间：不同公司的同名角色（risk/logger/auditor）不会串线。"""
         text = str(role_name or "")
-        prefix = park_id + "/"
+        prefix = company_id + "/"
         return text if text.startswith(prefix) else prefix + text
 
     def _default_hub_url(self) -> str:
@@ -178,36 +179,36 @@ class WorkspaceState:
                 return url
         return os.environ.get("MULTI_AGENT_HUB_URL", "")
 
-    def register_park(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
-        """「园区入住」：把 AK/项目提供的园区清单写成无固定 Agent 的 profile。
+    def register_company(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
+        """「部门入驻」：把 AK/项目提供的部门清单写成无固定 Agent 的 profile。
 
-        manifest 只需要部门角色/动作/模型类型与 Hub 地址；Agent 不在园区里，
-        由公共资源池 attach 后按 capability 调度。
+        manifest 只需要部门角色/动作/模型类型与 Hub 地址；Agent 是园区公共资源，
+        由系统按公司/部门角色绑定，按 capability 调度。
         """
         if yaml is None:  # pragma: no cover
             return {"ok": False, "code": "yaml_missing",
-                    "error": "需要 PyYAML 才能登记园区"}
+                    "error": "需要 PyYAML 才能登记公司/部门"}
         if not isinstance(manifest, dict):
             return {"ok": False, "code": "bad_request", "error": "manifest 应为映射"}
-        park_id = str(manifest.get("id") or manifest.get("park_id") or "").strip()
-        if not self._park_id_ok(park_id):
+        company_id = str(manifest.get("id") or manifest.get("company_id") or "").strip()
+        if not self._company_id_ok(company_id):
             return {"ok": False, "code": "bad_request",
-                    "error": "园区 id 只能包含字母数字、下划线、点和短横线"}
+                    "error": "公司/部门 id 只能包含字母数字、下划线、点和短横线"}
         replace = bool(manifest.get("replace"))
-        if park_id in self.apps and not replace:
-            return {"ok": False, "code": "park_exists",
-                    "error": f"园区已存在：{park_id}"}
+        if company_id in self.apps and not replace:
+            return {"ok": False, "code": "company_exists",
+                    "error": f"公司/部门已存在：{company_id}"}
         raw_roles = manifest.get("roles") or []
         if not isinstance(raw_roles, list) or not raw_roles:
             return {"ok": False, "code": "bad_request",
-                    "error": "园区至少需要一个角色"}
+                    "error": "公司/部门至少需要一个角色"}
         default_models: Dict[str, Dict[str, Any]] = {
             "think": {"kind": "think", "model": "deepseek-ai/DeepSeek-V4.1-Flash",
                       "provider": "panel", "token_env": "LLM_TOKEN",
-                      "reasoning": False, "note": "园区思考模型（默认档）"},
+                      "reasoning": False, "note": "公司/部门思考模型（默认档）"},
             "judge": {"kind": "judge", "model": "THUDM/GLM-4-9B-0414",
                       "provider": "panel", "token_env": "LLM_TOKEN",
-                      "reasoning": False, "note": "园区判别模型（默认档）"},
+                      "reasoning": False, "note": "公司/部门判别模型（默认档）"},
         }
         models = manifest.get("models") or default_models
         if not isinstance(models, dict) or not models:
@@ -227,7 +228,7 @@ class WorkspaceState:
             if not raw_name:
                 return {"ok": False, "code": "bad_request",
                         "error": f"角色名缺失：{raw_name!r}"}
-            name = self.park_capability(park_id, raw_name)
+            name = self.company_capability(company_id, raw_name)
             if name in used:
                 return {"ok": False, "code": "bad_request",
                         "error": f"角色名重复：{name!r}"}
@@ -256,7 +257,7 @@ class WorkspaceState:
             act = str(raw.get("action") or "").strip()
             if not cap or not act:
                 continue
-            cap = self.park_capability(park_id, cap)
+            cap = self.company_capability(company_id, cap)
             tasks.append({
                 "id": str(raw.get("id") or f"{cap}.{act}"),
                 "title": str(raw.get("title") or ""),
@@ -268,10 +269,10 @@ class WorkspaceState:
         hub_url = str(hub.get("url") or manifest.get("hub_url")
                       or self._default_hub_url())
         profile = {
-            "profile": park_id,
-            "title": str(manifest.get("title") or park_id),
+            "profile": company_id,
+            "title": str(manifest.get("title") or company_id),
             "mode": "panel",
-            "kind": str(manifest.get("kind") or "park"),
+            "kind": str(manifest.get("kind") or "company"),
             "description": str(manifest.get("description") or ""),
             "hub": {
                 "url": hub_url,
@@ -284,8 +285,8 @@ class WorkspaceState:
             "roles": roles,
             "tasks": tasks,
         }
-        self.parks_dir.mkdir(parents=True, exist_ok=True)
-        path = self.parks_dir / f"{park_id}.yaml"
+        self.companies_dir.mkdir(parents=True, exist_ok=True)
+        path = self.companies_dir / f"{company_id}.yaml"
         try:
             path.write_text(yaml.safe_dump(profile, allow_unicode=True,
                                            sort_keys=False), encoding="utf-8")
@@ -295,11 +296,11 @@ class WorkspaceState:
                 path.unlink()
             except OSError:
                 pass
-            return {"ok": False, "code": "park_invalid",
-                    "error": f"园区清单不合法：{e}"}
+            return {"ok": False, "code": "company_invalid",
+                    "error": f"公司/部门清单不合法：{e}"}
         self._install_app(prof, path)
         spec = self._app_meta[prof.name]
-        return {"ok": True, "park": {
+        return {"ok": True, "company": {
             "id": prof.name, "title": spec.title,
             "description": spec.description,
             "roles": [r.name for r in prof.roles.values()],
@@ -307,7 +308,7 @@ class WorkspaceState:
         }, "created": True}
 
     def remove_agent(self, agent_id: str) -> Dict[str, Any]:
-        """从公共池移除 Agent：每个园区清本地绑定，Hub 只会真正撤销一次。"""
+        """从园区公共资源移除 Agent：每个公司/部门清本地绑定，Hub 只会真正撤销一次。"""
         agent_id = str(agent_id or "").strip()
         if not agent_id:
             return {"ok": False, "code": "bad_request", "error": "需要 agent_id"}
@@ -315,7 +316,7 @@ class WorkspaceState:
         for app in list(self.workspace.apps):
             st = self.apps.get(app.id)
             if st is not None:
-                results.append({"park": app.id, **st.remove_agent(agent_id)})
+                results.append({"company": app.id, **st.remove_agent(agent_id)})
         if not any(r.get("ok") for r in results):
             err = next((r for r in results if r.get("error")), None)
             return {"ok": False, "code": "agent_remove_failed",
@@ -323,7 +324,7 @@ class WorkspaceState:
                     "results": results}
         return {"ok": True, "agent_id": agent_id, "results": results}
 
-    def _parks_summary(self) -> List[Dict[str, Any]]:
+    def _companies_summary(self) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for app in self.workspace.apps:
             st = self.apps.get(app.id)
@@ -342,7 +343,7 @@ class WorkspaceState:
                     "description": role.description,
                 })
             rows.append({
-                "park": app.id, "title": app.title or prof.title,
+                "company": app.id, "title": app.title or prof.title,
                 "description": app.description or prof.description,
                 "roles": roles,
                 "tasks": [{"id": t.id, "title": t.title, "capability": t.capability,
@@ -352,19 +353,19 @@ class WorkspaceState:
         return rows
 
     def orchestrate_global(self, goal: str, params: Optional[Dict[str, Any]] = None,
-                           planner=None, park_planner=None, *, wait: bool = False,
+                           planner=None, company_planner=None, *, wait: bool = False,
                            poll_interval: float = 0.15, timeout_s: float = 120.0,
                            idempotency_key: str = "") -> Dict[str, Any]:
-        """公共入口：强思考模型先选园区，再由该园区拆单/派活。"""
+        """公共入口：强思考模型先选公司/部门，再由该公司/部门拆单/派活。"""
         from .orchestrate import _extract_json
 
         goal = str(goal or "").strip()
         if not goal:
             return {"ok": False, "code": "bad_request", "error": "需要 goal"}
-        parks = self._parks_summary()
-        if not parks:
-            return {"ok": False, "code": "no_park",
-                    "error": "还没有登记任何园区"}
+        companies = self._companies_summary()
+        if not companies:
+            return {"ok": False, "code": "no_company",
+                    "error": "还没有登记任何公司/部门"}
         route_fn = planner
         if route_fn is None:
             from ..integrations import llm
@@ -374,14 +375,15 @@ class WorkspaceState:
                                  "prompt": prompt,
                                  "caller": "panel.workspace.route"})
         system = (
-            "你是多园区任务路由器。根据用户目标和各园区职责/角色，选择唯一最合适的园区。"
-            "只输出 JSON：{\"park\":\"<park_id>\",\"reason\":\"简短理由\"}。"
+            "你是园区任务路由器。根据用户目标和各入驻公司/部门的职责/角色，"
+            "选择唯一最合适的公司/部门。"
+            "只输出 JSON：{\"company\":\"<company_id>\",\"reason\":\"简短理由\"}。"
             "不要输出其他文字。"
         )
         prompt = (
             f"用户目标：{goal}\n\n"
-            f"园区目录（JSON）：\n{json.dumps(parks, ensure_ascii=False)}\n\n"
-            "请选择最合适的园区。"
+            f"入驻公司/部门目录（JSON）：\n{json.dumps(companies, ensure_ascii=False)}\n\n"
+            "请选择最合适的公司/部门。"
         )
         source, degraded, reason = "llm", False, ""
         chosen = ""
@@ -394,20 +396,20 @@ class WorkspaceState:
         text = str(res.get("text") or res.get("content") or "")
         if res.get("ok") and not res.get("degraded") and text.strip():
             parsed = _extract_json(text) or {}
-            candidate = str(parsed.get("park") or parsed.get("id") or "").strip()
+            candidate = str(parsed.get("company") or parsed.get("park") or parsed.get("id") or "").strip()
             if candidate in self.apps:
                 chosen = candidate
                 reason = str(parsed.get("reason") or "")
             else:
-                reason = "思考模型没有给出合法园区 id"
+                reason = "思考模型没有给出合法公司/部门 id"
         else:
             reason = str(res.get("reason") or "思考模型不可用")
         if not chosen:
             best, best_score = "", 0
             low = goal.lower()
-            for p in parks:
+            for p in companies:
                 score = 0
-                if p["park"].lower() in low:
+                if p["company"].lower() in low:
                     score += 3
                 if str(p.get("title") or "").lower() in low:
                     score += 3
@@ -418,25 +420,25 @@ class WorkspaceState:
                         if str(act).lower() in low:
                             score += 1
                 if score > best_score:
-                    best, best_score = p["park"], score
+                    best, best_score = p["company"], score
             if best:
                 chosen, source, degraded = best, "fallback", True
-                reason = (reason or "思考模型不可用") + "；按目标中的园区/角色关键词降级匹配"
+                reason = (reason or "思考模型不可用") + "；按目标中的公司/部门/角色关键词降级匹配"
             else:
                 return {"ok": False, "code": "route_unavailable",
-                        "error": "强思考模型未选出园区，且目标里没有可匹配的园区/角色",
+                        "error": "强思考模型未选出公司/部门，且目标里没有可匹配的公司/部门/角色",
                         "reason": reason,
                         "route": {"source": "none", "degraded": True,
                                   "reason": reason}}
         st = self.apps[chosen]
         result = st.orchestrate(
-            goal, params=params or {}, planner=park_planner, wait=wait,
+            goal, params=params or {}, planner=company_planner, wait=wait,
             poll_interval=poll_interval, timeout_s=timeout_s,
             idempotency_key=idempotency_key)
         spec = self._app_meta.get(chosen)
         return {
             "ok": bool(result.get("ok")),
-            "park": {"id": chosen,
+            "company": {"id": chosen,
                      "title": (spec.title if spec else chosen)},
             "route": {"source": source, "degraded": degraded, "reason": reason},
             "result": result,
@@ -469,28 +471,28 @@ class WorkspaceState:
                     if r not in roles:
                         roles.append(r)
                 row["roles"] = roles
-        # 公共池里的 Agent 不属于某个园区：用「能力名 → 园区」反查它能服务哪些园区。
-        role_parks: Dict[str, List[str]] = {}
+        # Agent 是园区公共资源：用「能力名 → 公司/部门」反查它能服务哪些公司/部门。
+        role_companies: Dict[str, List[str]] = {}
         for app in self.workspace.apps:
             state = self.apps.get(app.id)
             if state is None:
                 continue
             for role in state.profile.roles.values():
-                role_parks.setdefault(role.name, [])
-                if app.id not in role_parks[role.name]:
-                    role_parks[role.name].append(app.id)
+                role_companies.setdefault(role.name, [])
+                if app.id not in role_companies[role.name]:
+                    role_companies[role.name].append(app.id)
         for row in live.values():
-            parks: List[str] = []
+            companies: List[str] = []
             for role_name in row.get("roles") or []:
-                for pid in role_parks.get(str(role_name), []):
-                    if pid not in parks:
-                        parks.append(pid)
-            row["parks"] = sorted(parks)
+                for pid in role_companies.get(str(role_name), []):
+                    if pid not in companies:
+                        companies.append(pid)
+            row["companies"] = sorted(companies)
         return {
             "workspace": {"name": self.workspace.name, "title": self.workspace.title,
                           "description": self.workspace.description,
                           "source": self.workspace.source, "offline": self.offline,
-                          "parks_dir": str(self.parks_dir)},
+                          "companies_dir": str(self.companies_dir)},
             "apps": apps,
             "counts": totals,
             "live_agents": list(live.values()),
@@ -524,7 +526,7 @@ def _money(value: Any, code: str = "CNY") -> str:
 
 def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                         token: Optional[str] = None,
-                        title: str = "我的公司 · Multi-Agent") -> str:
+                        title: str = "园区管理台 · Multi-Agent") -> str:
     """把 workspace 快照渲染成一张页面（服务端首页；也可直接做离线快照）。"""
     ws_info = ws.get("workspace") or {}
     apps = ws.get("apps") or []
@@ -551,9 +553,9 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                 f"<td class='muted'>{_esc(act.get('summary') or act.get('error') or '')}</td>"
                 f"<td>{_money(role_cost.get(str(role.get('name')), 0), cost.get('currency'))}</td>"
                 "</tr>")
-        link = (f'<a href="/?app={_esc(pid)}&token={_esc(token)}">进入这个园区 →</a>'
+        link = (f'<a href="/?app={_esc(pid)}&token={_esc(token)}">进入这个部门 →</a>'
                 if links and token else
-                (f'<a href="/?app={_esc(pid)}">进入这个园区 →</a>' if links else ""))
+                (f'<a href="/?app={_esc(pid)}">进入这个部门 →</a>' if links else ""))
         cards.append(
             "<section class='card'>"
             f"<h2>{_esc(app.get('title') or pid)} "
@@ -576,20 +578,20 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             + "<div style='overflow:auto'><table><thead><tr><th>角色</th><th>状态</th>"
               "<th>Agent</th><th>最近动作</th><th>时间</th><th>最近产出</th><th>角色费用</th>"
               "</tr></thead><tbody>"
-            + ("".join(role_rows) or "<tr><td colspan='7' class='muted'>这个应用还没有角色</td></tr>")
+            + ("".join(role_rows) or "<tr><td colspan='7' class='muted'>这个公司/部门还没有角色</td></tr>")
             + "</tbody></table></div></section>"
         )
-    body = "".join(cards) or "<div class='muted'>园区管理台里还没有园区</div>"
-    park_options = "".join(
+    body = "".join(cards) or "<div class='muted'>园区里还没有入驻公司/部门</div>"
+    company_options = "".join(
         f'<option value="{_esc(a.get("id"))}">{_esc(a.get("title") or a.get("id"))}</option>'
         for a in apps)
     nav_html = ""
     if links:
         nav_html = (
-            "<div class='parknav'>"
-            "<b>切换园区</b> "
-            f"<select id='parkSwitch' onchange=\"switchPark(this.value)\">"
-            f"<option value=''>— 园区管理台 —</option>{park_options}</select> "
+            "<div class='companynav'>"
+            "<b>切换公司/部门</b> "
+            f"<select id='companySwitch' onchange=\"switchCompany(this.value)\">"
+            f"<option value=''>— 园区管理台 —</option>{company_options}</select> "
             f"<a href='/api/workspace{('?token=' + _esc(token)) if token else ''}' target='_blank'>公共资源 JSON</a>"
             "</div>")
     live = ws.get("live_agents") or []
@@ -597,7 +599,7 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
     for agent in live:
         aid = str(agent.get("id") or "")
         roles = agent.get("roles") or []
-        parks = agent.get("parks") or []
+        companies = agent.get("companies") or []
         role_badges = " ".join(
             f"<span class='badge'>{_esc(r)}</span>" for r in roles) or "-"
         st = (f"<span class='badge ok'>在线 · 可用 {_esc(agent.get('available_slots'))}/"
@@ -613,16 +615,17 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             f"<td>{_esc(agent.get('model') or '-')}"
             f"{(' · ' + _esc(agent.get('model_kind'))) if agent.get('model_kind') else ''}</td>"
             f"<td>{_esc(agent.get('in_use'))}/{_esc(agent.get('slots'))}</td>"
-            f"<td>{st}<div class='muted'>园区：{_esc('、'.join(parks) or '-')}</div></td>"
+            f"<td>{st}<div class='muted'>公司/部门：{_esc('、'.join(companies) or '-')}</div></td>"
             f"<td>{remove}</td>"
             "</tr>")
     pool_html = (
         "<section class='card' id='pool'>"
-        "<h2>园区 Agent 资源池 <span class='badge'>机器资源</span></h2>"
-        "<div class='muted'>Agent 是资源机器；同一时刻只绑定一个园区，角色与知识库不跨园区混用。"
+        "<h2>园区公共 Agent 资源 <span class='badge'>机器资源</span></h2>"
+        "<div class='muted'>Agent 是园区提供的公共资源；同一时刻只服务一个公司/部门，"
+        "角色（员工）全部释放后才回空闲池；角色与知识库不跨公司混用。"
         "移除会从 Hub 拉黑并停止远端 attach。</div>"
         "<div style='overflow:auto'><table><thead><tr><th>Agent</th><th>角色</th>"
-        "<th>模型</th><th>占用/槽位</th><th>状态 / 所在园区</th><th></th></tr></thead><tbody>"
+        "<th>模型</th><th>占用/槽位</th><th>状态 / 服务公司/部门</th><th></th></tr></thead><tbody>"
         + ("".join(pool_rows) or "<tr><td colspan='6' class='muted'>公共池里还没有在线 Agent</td></tr>")
         + "</tbody></table></div></section>")
     entry_html = ""
@@ -630,10 +633,10 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
         entry_html = (
             "<section class='card' id='globalEntry'>"
             "<h2>公共任务入口 <span class='badge ok'>强思考模型路由</span></h2>"
-            "<div class='muted'>不切换园区，直接输入目标；planner 强思考模型会先选园区，"
-            "再由园区按自身角色拆单派活。</div>"
+            "<div class='muted'>不切换公司/部门，直接输入目标；planner 强思考模型会先选公司/部门，"
+            "再由该公司/部门按自身角色拆单派活。</div>"
             "<textarea id='globalGoal' rows='3' placeholder='例如：帮我看一下这周的流形因子研究'></textarea>"
-            "<div style='margin-top:8px'><button id='globalBtn' onclick='globalOrchestrate()'>派到园区</button> "
+            "<div style='margin-top:8px'><button id='globalBtn' onclick='globalOrchestrate()'>派给公司/部门</button> "
             "<span id='globalState' class='muted'></span></div>"
             "<pre id='globalResult' class='result mono' style='display:none'></pre>"
             "</section>")
@@ -652,7 +655,7 @@ async function api(path, body) {
   const t = await r.text();
   try { return JSON.parse(t); } catch (e) { return {ok: false, error: t}; }
 }
-function switchPark(id) {
+function switchCompany(id) {
   if (!id) {
     location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
     return;
@@ -667,7 +670,7 @@ async function globalOrchestrate() {
   const btn = document.getElementById("globalBtn");
   const goal = (goalEl.value || "").trim();
   if (!goal) { stateEl.textContent = "请先写目标"; return; }
-  btn.disabled = true; stateEl.textContent = "思考模型选园区、拆单中…";
+  btn.disabled = true; stateEl.textContent = "思考模型选公司/部门、拆单中…";
   out.style.display = "block"; out.textContent = "";
   try {
     const d = await api("/api/workspace/orchestrate", {goal: goal, wait: false});
@@ -676,18 +679,18 @@ async function globalOrchestrate() {
       out.textContent = JSON.stringify(d, null, 2);
       return;
     }
-    const park = d.park || {}, route = d.route || {};
+    const company = d.company || {}, route = d.route || {};
     const run = (d.result && d.result.run) || {};
-    stateEl.textContent = "已进入园区：" + (park.title || park.id);
-    out.textContent = "园区：" + (park.title || park.id)
+    stateEl.textContent = "已进入公司/部门：" + (company.title || company.id);
+    out.textContent = "公司/部门：" + (company.title || company.id)
       + "\\n路由：" + (route.source || "-") + (route.degraded ? "（降级）" : "")
       + (route.reason ? "\\n理由：" + route.reason : "")
       + "\\n编排：" + (run.id || "-") + " / " + (run.state || "-")
       + (run.plan_reason ? "\\n规划说明：" + run.plan_reason : "");
     const link = document.createElement("a");
-    link.href = "/?app=" + encodeURIComponent(park.id || "")
+    link.href = "/?app=" + encodeURIComponent(company.id || "")
       + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
-    link.textContent = "\\n进入这个园区查看编排 →";
+    link.textContent = "\\n进入这个部门查看编排 →";
     link.style.whiteSpace = "pre-wrap";
     out.appendChild(link);
   } catch (e) {
@@ -698,7 +701,7 @@ async function globalOrchestrate() {
   }
 }
 async function removeAgent(id) {
-  if (!confirm("从园区公共池移除 " + id + "？\\nHub 会摘除并拉黑它，远端 attach 会退出。")) return;
+  if (!confirm("从园区公共 Agent 资源移除 " + id + "？\\nHub 会摘除并拉黑它，远端 attach 会退出。")) return;
   const d = await api("/api/workspace/agents/remove", {agent_id: id});
   if (d.ok) { location.reload(); return; }
   alert("移除失败：" + (d.error || JSON.stringify(d)));
@@ -741,7 +744,7 @@ textarea {{ width:100%; box-sizing:border-box; font:inherit; padding:8px;
             color:var(--fg); }}
 pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
               border-radius:8px; overflow:auto; white-space:pre-wrap; font-size:12px; }}
-.parknav {{ margin:8px 0 14px; }}
+.companynav {{ margin:8px 0 14px; }}
 .banner {{ position:sticky; top:0; z-index:9; background:#fff3cd; color:#5c4400;
            border-bottom:1px solid #e0c98a; padding:6px 22px; font-size:12.5px;
            margin:-18px -22px 12px; }}
@@ -750,8 +753,8 @@ pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
 {offline_banner}
 <div class="top">
   <h1>{_esc(ws_info.get('title') or ws_info.get('name') or title)}</h1>
-  <span class="badge">workspace {_esc(ws_info.get('name'))}</span>
-  <span class="badge">园区 {len(apps)}</span>
+  <span class="badge">园区 {_esc(ws_info.get('name'))}</span>
+  <span class="badge">入驻公司/部门 {len(apps)}</span>
 </div>
 <div class="muted">{_esc(ws_info.get('description') or '')}</div>
 {nav_html}
@@ -766,7 +769,7 @@ pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
 def render_workspace_snapshot(workspace_path: str, out_path: str, *,
                               offline: bool = False,
                               when: Optional[str] = None) -> Dict[str, Any]:
-    """把公司视图导成单文件 HTML（数据已在生成时读取，打开不再连 Hub）。"""
+    """把园区视图导成单文件 HTML（数据已在生成时读取，打开不再连 Hub）。"""
     state = WorkspaceState(workspace_path, offline=offline)
     snap = state.snapshot()
     snap.setdefault("workspace", {})["generated_at"] = when or datetime.now().strftime(

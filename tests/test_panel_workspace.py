@@ -1,4 +1,4 @@
-"""公司视图 / 应用挂载 / 角色活动 / 轮次费用 / 任务上下文归属。"""
+"""园区视图 / 公司部门挂载 / 角色活动 / 轮次费用 / 任务上下文归属。"""
 from __future__ import annotations
 
 import json
@@ -49,7 +49,7 @@ workspace: demo
 title: 园区管理台
 apps:
   - id: app1
-    title: 基础园区
+    title: 基础部门
     profile: {src}
 """, encoding="utf-8")
     return ws
@@ -181,11 +181,11 @@ def test_usage_store_persists_and_groups_by_round_and_role(tmp_path, monkeypatch
     assert cost["total"] == pytest.approx(sum(r["total"] for r in cost["roles"]))
 
 
-# ---------------- workspace / 公司页面 ----------------
+# ---------------- workspace / 园区页面 ----------------
 
-def test_default_workspace_lists_debate_stock_as_app():
+def test_default_workspace_lists_debate_stock_as_company():
     ws = load_workspace(str(WORKSPACE))
-    assert ws.name == "company"
+    assert ws.name == "park"
     ids = [a.id for a in ws.apps]
     assert "debate_stock" in ids and len(ids) >= 2
     assert all(a.connector == "hub" for a in ws.apps)
@@ -210,7 +210,7 @@ workspace: demo
 title: demo
 apps:
   - id: app1
-    title: 应用一
+    title: 部门一
     profile: {profile}
 """, encoding="utf-8")
     srv = PanelServer(workspace=str(ws), port=0)
@@ -218,7 +218,7 @@ apps:
     try:
         with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310
             body = r.read().decode("utf-8")
-            assert "应用一" in body and "app1" in body
+            assert "部门一" in body and "app1" in body
         with urllib.request.urlopen(srv.url + "/?app=app1", timeout=5) as r:  # noqa: S310
             assert "管理面板" in r.read().decode("utf-8")
         with urllib.request.urlopen(srv.url + "/api/panel?app=app1", timeout=5) as r:  # noqa: S310
@@ -231,12 +231,12 @@ apps:
         srv.stop()
 
 
-def test_register_park_http_persists_and_lists(tmp_path):
+def test_register_company_http_persists_and_lists(tmp_path):
     ws = _workspace(tmp_path)
     srv = PanelServer(workspace=str(ws), port=0)
     srv.start_background()
     manifest = {
-        "id": "research_lab", "title": "研究园区",
+        "id": "research_lab", "title": "研究部门",
         "description": "八角色研究编排",
         "roles": [
             {"name": "research_lab", "actions": ["explore"],
@@ -246,33 +246,33 @@ def test_register_park_http_persists_and_lists(tmp_path):
         ],
     }
     try:
-        code, data = _post_json(srv.url + "/api/workspace/parks/register", manifest)
+        code, data = _post_json(srv.url + "/api/workspace/companies/register", manifest)
         assert code == 200 and data["ok"] is True
-        assert data["park"]["id"] == "research_lab"
+        assert data["company"]["id"] == "research_lab"
         with urllib.request.urlopen(srv.url + "/api/workspace", timeout=5) as r:  # noqa: S310
             snap = json.loads(r.read().decode())
-        park = next(a for a in snap["apps"] if a["id"] == "research_lab")
-        assert park["title"] == "研究园区"
-        assert {r["name"] for r in park["roles"]} == {
+        company = next(a for a in snap["apps"] if a["id"] == "research_lab")
+        assert company["title"] == "研究部门"
+        assert {r["name"] for r in company["roles"]} == {
             "research_lab/research_lab", "research_lab/research_report"}
         # 重名不能静默覆盖
-        code, data = _post_json(srv.url + "/api/workspace/parks/register", manifest)
-        assert code == 409 and data["code"] == "park_exists"
+        code, data = _post_json(srv.url + "/api/workspace/companies/register", manifest)
+        assert code == 409 and data["code"] == "company_exists"
         with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310
             page = r.read().decode()
-        assert "研究园区" in page and "公共任务入口" in page and "园区 Agent 资源池" in page
-        # 重新加载 WorkspaceState 也能看到（登记落盘在 parks/*.yaml）
+        assert "研究部门" in page and "公共任务入口" in page and "园区公共 Agent 资源" in page
+        # 重新加载 WorkspaceState 也能看到（登记落盘在 companies/*.yaml）
         reloaded = WorkspaceState(str(ws))
         assert reloaded.app("research_lab") is not None
     finally:
         srv.stop()
 
 
-def test_global_entry_uses_strong_planner_then_park_orchestration(tmp_path):
+def test_global_entry_uses_strong_planner_then_company_orchestration(tmp_path):
     ws = _workspace(tmp_path)
     st = WorkspaceState(str(ws))
-    res = st.register_park({
-        "id": "research_lab", "title": "研究园区",
+    res = st.register_company({
+        "id": "research_lab", "title": "研究部门",
         "roles": [{"name": "research_lab", "actions": ["explore"]}],
     })
     assert res["ok"] is True
@@ -290,17 +290,17 @@ def test_global_entry_uses_strong_planner_then_park_orchestration(tmp_path):
     def planner(prompt, system):
         prompts.append((prompt, system))
         return {"ok": True, "text": json.dumps(
-            {"park": "research_lab", "reason": "这是研究类目标"})}
+            {"company": "research_lab", "reason": "这是研究类目标"})}
 
     out = st.orchestrate_global("跑一个因子实验", planner=planner, wait=False)
     assert out["ok"] is True
-    assert out["park"]["id"] == "research_lab"
+    assert out["company"]["id"] == "research_lab"
     assert out["route"]["source"] == "llm"
     assert out["route"]["degraded"] is False
     assert "research_lab" in prompts[0][0]
     assert calls and calls[0][0] == "跑一个因子实验"
     assert calls[0][1]["wait"] is False
-    # 强模型不可用且目标没有园区/角色关键词：明确报路由不可用，不瞎选
+    # 强模型不可用且目标没有公司/部门/角色关键词：明确报路由不可用，不瞎选
     out = st.orchestrate_global(
         "今天天气怎么样",
         planner=lambda p, s: {"ok": False, "degraded": True, "reason": "no token"},
@@ -308,19 +308,19 @@ def test_global_entry_uses_strong_planner_then_park_orchestration(tmp_path):
     assert out["ok"] is False and out["code"] == "route_unavailable"
 
 
-def test_register_park_replace_overrides_static_and_survives_reload(tmp_path):
+def test_register_company_replace_overrides_static_and_survives_reload(tmp_path):
     ws = _workspace(tmp_path)
     st = WorkspaceState(str(ws))
-    res = st.register_park({
-        "id": "app1", "title": "重登记园区", "replace": True,
+    res = st.register_company({
+        "id": "app1", "title": "重登记部门", "replace": True,
         "roles": [{"name": "r1", "actions": ["argue"]}],
     })
     assert res["ok"] is True
-    assert next(a for a in st.snapshot()["apps"] if a["id"] == "app1")["title"] == "重登记园区"
+    assert next(a for a in st.snapshot()["apps"] if a["id"] == "app1")["title"] == "重登记部门"
     reloaded = WorkspaceState(str(ws))
     snap = reloaded.snapshot()
     app = next(a for a in snap["apps"] if a["id"] == "app1")
-    assert app["title"] == "重登记园区"
+    assert app["title"] == "重登记部门"
     assert [r["name"] for r in app["roles"]] == ["app1/r1"]
 
 
