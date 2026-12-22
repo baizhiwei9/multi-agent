@@ -8,6 +8,15 @@ workspace: park
 title: 园区管理台
 description: 园区里的入驻公司/部门、角色（员工）、公共 Agent 资源和费用都在这里看
 
+# Server Develop 页面（默认开启；下面字段都可省）：
+# server_develop:
+#   enabled: true
+#   repo_root: examples/server_develop/fixture/repo
+#   max_rounds: 3
+#   stage: release
+#   work_root: /data/.../server-develop
+#   demo_ticket: examples/server_develop/fixture/ticket.json
+
 apps:
   - id: debate_stock
     title: 股票投研部门

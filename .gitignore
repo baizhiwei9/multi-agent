@@ -11,6 +11,7 @@ build/
 *.egg-info/
 examples/game_server/out/
 examples/game_server_bugfix/out/
+examples/server_develop/out/
 examples/login_bug_watch/out/
 examples/go_login_bugfix/out/
 examples/detective_panel/out/

@@ -14,6 +14,7 @@ from multi_agent.integrations import llm as llm_layer
 from multi_agent.observability import usage_context, usage_store
 from multi_agent.panel.costs import collect_cost
 from multi_agent.panel.inventory import HubProbe, PanelState
+from multi_agent.panel.profile import load_profile
 from multi_agent.panel.server import PanelServer
 from multi_agent.panel.workspace import (load_workspace, render_workspace_snapshot,
                                          render_company_html, WorkspaceState)
@@ -322,6 +323,87 @@ def test_register_company_replace_overrides_static_and_survives_reload(tmp_path)
     app = next(a for a in snap["apps"] if a["id"] == "app1")
     assert app["title"] == "重登记部门"
     assert [r["name"] for r in app["roles"]] == ["app1/r1"]
+
+
+def test_panel_base_path_serves_links_and_work_entry(tmp_path, monkeypatch):
+    """挂到 DSH/Caddy 私有入口下时，/akpark 前缀和页面内链接都要自洽。"""
+    monkeypatch.setenv("MULTI_AGENT_PANEL_BASE", "/akpark")
+    ws = _workspace(tmp_path)
+    srv = PanelServer(workspace=str(ws), port=0)
+    srv.start_background()
+    try:
+        with urllib.request.urlopen(srv.url + "/akpark/", timeout=5) as r:  # noqa: S310
+            page = r.read().decode()
+        assert 'href="/akpark/?app=app1"' in page
+        assert "/akpark/api/workspace" in page
+        assert 'id="registration"' in page
+        assert "部门登记" in page and "远程 Agent 登记" in page
+        assert 'id="deptManifest"' in page and 'id="remoteAgentCmd"' in page
+        assert "Agent 名字（唯一 ID）" in page and "资源类型 / 运行时" in page
+        with urllib.request.urlopen(srv.url + "/akpark/?app=app1", timeout=5) as r:  # noqa: S310
+            app_page = r.read().decode()
+        assert "安排工作" in app_page and 'id="quickGoal"' in app_page
+        assert 'id="runningBox"' in app_page and "正在执行" in app_page
+        assert 'const BASE = "/akpark"' in app_page
+        with urllib.request.urlopen(srv.url + "/akpark/api/workspace", timeout=5) as r:  # noqa: S310
+            data = json.loads(r.read().decode())
+        assert data["ok"] is True and data["apps"][0]["id"] == "app1"
+    finally:
+        srv.stop()
+
+
+def test_lease_and_release_agent_resource(tmp_path, monkeypatch):
+    ws = _workspace(tmp_path)
+    st = WorkspaceState(str(ws))
+    calls = []
+    resource = {
+        "id": "resource-1", "roles": ["park/resource"], "companies": [],
+        "in_use": 0, "alive": True, "available_slots": 1,
+    }
+
+    class FakeHub:
+        configured = True
+
+        def submit(self, capability, action, params, agent_id="", labels=None,
+                   idempotency_key=""):
+            calls.append((capability, action, params, agent_id))
+            return {"id": "hub-task", "state": "queued"}
+
+    monkeypatch.setattr(st, "_resources", lambda: [resource])
+    monkeypatch.setattr(st, "_hub_for_resources", lambda: FakeHub())
+    out = st.lease_resource("app1")
+    assert out["ok"] is True and out["agent_id"] == "resource-1"
+    assert calls[-1] == ("park/resource", "lease", {"company_id": "app1"},
+                         "resource-1")
+    # 绑定公司角色后，员工还没释放：申请会被拒绝
+    resource.update({"companies": ["app1"], "roles": ["park/resource", "app1/r1"]})
+    busy = st.lease_resource("app1", "resource-1")
+    assert busy["ok"] is False and busy["code"] == "resource_busy"
+    # 还有占用时不能回池
+    resource["in_use"] = 1
+    assert st.release_resource("resource-1")["code"] == "resource_busy"
+    resource["in_use"] = 0
+    out = st.release_resource("resource-1", "app1")
+    assert out["ok"] is True
+    assert calls[-1] == ("park/resource", "release", {"company_id": "app1"},
+                         "resource-1")
+
+
+def test_company_profile_does_not_warn_unowned_agents(tmp_path):
+    src = tmp_path / "company.yaml"
+    src.write_text("""
+profile: demo
+title: 测试部门
+kind: company
+models:
+  deep: {kind: think, model: m1}
+default_model: deep
+roles:
+  - {name: "demo/r1", actions: [run]}
+""", encoding="utf-8")
+    prof = load_profile(str(src))
+    assert not any("未归属任何 Agent" in w for w in prof.warnings)
+    assert not any("profile 里没有 Agent" in w for w in prof.warnings)
 
 
 def test_company_page_renders_missing_activity_safely():

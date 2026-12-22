@@ -1,0 +1,12 @@
+{
+  "patterns": ["test_*.py", "*_test.py"],
+  "extra_args": ["-o", "addopts="],
+  "stages": {
+    "release": {
+      "shards": 2,
+      "timeout_s": 120,
+      "strict": true,
+      "note": "Server Develop 示例：发布前必须全部通过"
+    }
+  }
+}

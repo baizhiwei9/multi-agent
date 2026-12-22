@@ -98,7 +98,27 @@ PANEL_HTML = r"""<!doctype html>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
 
-<h2>接入与注册 <span class="count">填 Hub 地址接通；团队模板一键登记，按 Agent 选运行时并复制 attach 命令</span></h2>
+<h2>正在执行 <span class="count" id="runningCount"></span></h2>
+<div class="box" id="runningBox"></div>
+
+<h2>安排工作 <span class="count">给当前公司/部门输入目标或命令</span></h2>
+<div class="box">
+  <div class="form">
+    <label style="flex:1;min-width:280px">工作内容 / 目标
+      <textarea id="quickGoal" rows="2" placeholder="例如：分析今日半导体板块资金面并给出结论"></textarea>
+    </label>
+    <button class="primary" onclick="quickAssign()">安排</button>
+    <span class="muted" id="quickState"></span>
+  </div>
+  <div style="margin-top:8px">
+    <button onclick="requestResource()">申请空闲 Agent 资源</button>
+    <span class="muted" id="leaseState"></span>
+  </div>
+  <div class="sub" id="lastSubmit"></div>
+  <div class="sub muted">提交后由当前公司/部门的角色拆单；具体角色/动作派活和结果都在下方。</div>
+</div>
+
+<h2>Hub 连接 <span class="count">高级：旧版固定团队模板；新登记请用顶部「登记入口」</span></h2>
 <div class="box">
   <div class="form">
     <label style="flex:1;min-width:240px">Hub URL
@@ -230,6 +250,7 @@ let DATA = null, MODES = [];
 const PARAMS = new URLSearchParams(location.search);
 const APP = PARAMS.get("app") || "";
 const TOKEN = PARAMS.get("token") || "";
+const BASE = "__PANEL_BASE__";
 let TEAMS = [];
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -242,17 +263,24 @@ function toast(msg, bad) {
   clearTimeout(el._t); el._t = setTimeout(() => el.style.display = "none", bad ? 7000 : 3200);
 }
 function goHome() {
-  location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
+  location.href = (BASE || "") + "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
 }
 async function api(path, body) {
   const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},
                       body: JSON.stringify(body)} : {headers: {}};
   if (TOKEN) opt.headers["X-Panel-Token"] = TOKEN;
-  const url = APP ? path + (path.includes("?") ? "&" : "?") + "app=" + encodeURIComponent(APP) : path;
+  let url = APP ? path + (path.includes("?") ? "&" : "?") + "app=" + encodeURIComponent(APP) : path;
+  if (BASE) url = BASE + url;
   const r = await fetch(url, opt);
   const d = await r.json().catch(() => ({ok: false, error: "响应不是 JSON"}));
   if (!r.ok || d.ok === false) throw new Error(d.error || ("HTTP " + r.status));
   return d;
+}
+
+function panelHref(href) {
+  if (!href) return "";
+  const sep = href.includes("?") ? "&" : "?";
+  return (BASE || "") + href + (TOKEN ? sep + "token=" + encodeURIComponent(TOKEN) : "");
 }
 
 function metric(v, k, cls) {
@@ -472,9 +500,15 @@ function renderTeams(payload) {
   if (!box) return;
   TEAMS = (payload && payload.teams) || [];
   if (!TEAMS.length) {
-    box.innerHTML = '<div class="muted">没有发现可接入的团队模板（检查 config/profiles/*.yaml）</div>';
+    box.innerHTML = '<div class="muted">当前公司/部门没有固定 Agent 模板；Agent 从园区公共资源池租用。</div>';
     return;
   }
+  const usableTeams = TEAMS.filter(t => (t.agents || []).length);
+  if (!usableTeams.length) {
+    box.innerHTML = '<div class="muted">当前公司/部门没有固定 Agent 模板；Agent 从园区公共资源池租用，请在页面顶部「安排工作」里点「申请空闲 Agent 资源」。旧版「登记团队」只给有固定 Agent 的团队模板保存选择并生成 attach 命令，不会把 Agent 叫过来，也不会让 Agent 上线。</div>';
+    return;
+  }
+  TEAMS = usableTeams;
   box.innerHTML = TEAMS.map(t => {
     const presetOptions = (a) => (t.attach_presets || a.attach_presets || [])
       .map(p => `<option value="${esc(p.id)}" ${p.id === a.attach_preset ? "selected" : ""} title="${esc(p.note || "")}">${esc(p.label || p.id)}</option>`).join("");
@@ -516,7 +550,7 @@ function renderTeams(payload) {
         ${t.registered ? '<span class="badge ok">已登记</span>' : '<span class="badge">未登记</span>'}
         <span class="badge ${t.online_agents ? "ok" : ""}">在线 ${esc(t.online_agents)}/${esc(t.total_agents)}</span>
         <span style="flex:1"></span>
-        <button class="primary" onclick="registerTeam('${esc(t.id)}')">${t.registered ? "重新取命令" : "登记团队"}</button>
+        <button class="primary" onclick="registerTeam('${esc(t.id)}')">${t.registered ? "重新生成 attach 命令" : "保存模板并生成 attach 命令"}</button>
       </h3>
       <div class="sub">${esc(t.description || "")}</div>
       <div class="sub muted">角色 ${esc((t.roles || []).length)} · 任务模板 ${esc((t.tasks || []).length)} ·
@@ -618,7 +652,12 @@ function renderOrchestrations(d) {
     }).join("");
     const merged = r.merge || {};
     const src = r.mode === "template" ? "模板直派" : (r.plan_source || "");
-    return `<div class="card" style="margin-top:6px">
+    const artifactLinks = (r.artifacts || []).map(a => {
+      const href = panelHref(a.href || "");
+      if (!href) return "";
+      return `<a class="navlink" href="${esc(href)}" target="_blank">${esc(a.label || a.name || "下载")}</a>`;
+    }).filter(Boolean).join(" ");
+    return `<div class="card" id="${esc(r.id)}" style="margin-top:6px">
       <h3>${esc(r.goal || r.id)} <code class="muted">${esc(r.id)}</code>
         <span class="chip">${esc(r.state || "")}</span>
         <span class="chip">${esc(src)}</span>
@@ -629,11 +668,60 @@ function renderOrchestrations(d) {
       ${r.persistence_error ? `<div class="bad">状态落盘失败：${esc(r.persistence_error)}</div>` : ""}
       ${nodeRows ? `<table style="margin-top:6px"><thead><tr><th>节点</th><th>能力/动作</th><th>状态</th></tr></thead><tbody>${nodeRows}</tbody></table>` : ""}
       ${r.output ? `<details style="margin-top:6px" open><summary>归并结果（${esc(merged.source || "")}）</summary><pre style="white-space:pre-wrap">${esc(r.output)}</pre></details>` : ""}
+      ${artifactLinks ? `<div class="sub" style="margin-top:6px">输出文件：${artifactLinks}</div>` : ""}
     </div>`;
   }).join("");
 }
 
-function closeDag() { $("dagModal").style.display = "none"; }
+const DONE_STATES = new Set(["succeeded", "failed", "cancelled", "canceled",
+                             "timeout", "expired", "partial", "degraded", "planned"]);
+const stateIsActive = s => !!s && !DONE_STATES.has(String(s));
+function renderRunning(d) {
+  const box = $("runningBox");
+  if (!box) return;
+  const runs = (d.orchestrations || []).filter(r => stateIsActive(r.state)).slice().reverse();
+  const tasks = (d.activity || []).filter(a => stateIsActive(a.state));
+  $("runningCount").textContent = `${runs.length} 个编排 · ${tasks.length} 个任务`;
+  let html = "";
+  if (runs.length) {
+    html += '<div class="sub muted">正在跑的编排（每 15 秒自动刷新；点编排 ID 查看节点状态）：</div>';
+    html += runs.map(r => {
+      const nodes = (r.plan && r.plan.nodes) || [];
+      const current = nodes.map(n => {
+        const s = ((r.nodes || {})[n.id] || {});
+        return {n, st: s.state || "pending", err: s.error || ""};
+      }).filter(x => stateIsActive(x.st));
+      const currentHtml = current.length
+        ? current.slice(0, 4).map(x => `<span class="chip">${esc(x.n.id)} · ${esc(x.st)}</span>`).join(" ")
+        : '<span class="muted">等待节点状态</span>';
+      return `<div class="card" style="margin-top:6px">
+        <h3><a href="#${esc(r.id)}">${esc(r.goal || r.id)}</a>
+          <code class="muted">${esc(r.id)}</code>
+          <span class="chip">${esc(r.state || "")}</span>
+          ${r.plan_degraded ? `<span class="warn">降级规划</span>` : ""}</h3>
+        <div class="sub">当前节点：${currentHtml}
+          ${r.error ? ` · <span class="bad">${esc(r.error)}</span>` : ""}</div>
+      </div>`;
+    }).join("");
+  }
+  if (tasks.length) {
+    const rows = tasks.slice(0, 8).map(a => `<tr>
+      <td class="mono"><a href="javascript:void(0)" onclick="openTask('${esc(a.id)}')">${esc(a.id)}</a></td>
+      <td><code>${esc(a.role || "")}/${esc(a.action || "")}</code></td>
+      <td><code>${esc(a.agent_id || "")}</code></td>
+      <td>${esc(a.state || "")}</td>
+      <td class="muted">${esc(a.summary || a.error || "")}</td>
+      <td class="muted">${esc(a.source || "")}</td></tr>`).join("");
+    html += `<table style="margin-top:8px"><thead><tr><th>正在执行的任务</th><th>角色/动作</th>
+      <th>Agent</th><th>状态</th><th>最近信息</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  box.innerHTML = html || '<div class="muted">当前没有正在执行的任务。提交工作后，这里会出现在最前面，并每 15 秒自动刷新；点任务 ID 看 DAG，点编排 ID 看节点执行详情。</div>';
+}
+
+function closeDag() {
+  $("dagModal").style.display = "none";
+  load();
+}
 async function openTask(id) {
   try {
     const g = await api("/api/task/" + encodeURIComponent(id));
@@ -753,7 +841,8 @@ function renderTables(d) {
 
   $("tasksCount").textContent = (d.tasks || []).length + " 条";
   $("tasks").querySelector("tbody").innerHTML = (d.tasks || []).slice().reverse().map(t => `<tr>
-    <td class="mono">${esc(t.id)}</td><td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
+    <td class="mono"><a href="javascript:void(0)" onclick="openTask('${esc(t.hub_task || t.id)}')">${esc(t.id)}</a></td>
+    <td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
     <td><code>${esc(t.agent_id || "")}</code></td><td>${esc(t.state)}</td>
     <td class="muted">${esc(t.model ? t.model.model : "")}</td>
     <td class="bad">${esc(t.error || "")}</td>
@@ -779,7 +868,7 @@ async function load() {
     ]);
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderHubForm(d.hub || {}); renderTeams(t);
-    renderLiveAgents(d);
+    renderRunning(d); renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
     renderOrchestrations(d); renderTables(d); renderModes();
@@ -814,6 +903,51 @@ function dispatchTemplate(agentId, templateId) {
                          params: t.params || {}, agent: agentId,
                          model_kind: t.model_kind || ""});
 }
+function showOrchLink(id) {
+  const box = $("lastSubmit");
+  if (!box) return;
+  box.innerHTML = id
+    ? `最近提交：<a href="#${esc(id)}">${esc(id)}</a> · <a href="#${esc(id)}">查看当前执行详情</a>`
+    : "";
+}
+function showTaskLink(task) {
+  const box = $("lastSubmit");
+  if (!box || !task) return;
+  const graphId = task.hub_task || task.id || "";
+  box.innerHTML = `最近提交：<a href="javascript:void(0)" onclick="openTask('${esc(graphId)}')">${esc(task.id || graphId)}</a> · 打开 DAG 看待执行内容`;
+}
+async function quickAssign() {
+  const goal = $("quickGoal").value.trim();
+  if (!goal) return toast("请先写要安排的工作", true);
+  const state = $("quickState");
+  state.textContent = "提交中…";
+  try {
+    const r = await api("/api/orchestrate", {goal, wait: false});
+    $("quickGoal").value = "";
+    const runId = (r.run || {}).id || "";
+    state.textContent = "已提交";
+    await load();
+    showOrchLink(runId);
+    toast("已提交工作" + (runId ? "：" + runId : ""));
+  } catch (e) {
+    state.textContent = "提交失败";
+    toast("安排失败：" + e.message, true);
+  }
+}
+async function requestResource() {
+  if (!APP) return toast("先切换到具体公司/部门再申请 Agent 资源", true);
+  const state = $("leaseState");
+  state.textContent = "申请中…";
+  try {
+    const r = await api("/api/workspace/resources/lease", {company_id: APP});
+    state.textContent = "已申请：" + (r.agent_id || "");
+    toast("已申请空闲 Agent 资源");
+    await load();
+  } catch (e) {
+    state.textContent = "申请失败";
+    toast("申请失败：" + e.message, true);
+  }
+}
 async function orchestrateGoal() {
   let params = {};
   try { params = JSON.parse($("oParams").value || "{}"); }
@@ -825,6 +959,8 @@ async function orchestrateGoal() {
     });
     toast(r.mode === "template" ? "已按模板直派" : ("已提交编排：" + ((r.run || {}).id || "")));
     await load();
+    if (r.mode === "template" && r.task) showTaskLink(r.task);
+    else showOrchLink((r.run || {}).id || "");
   } catch (e) { toast("编排失败：" + e.message, true); }
 }
 function createRole() {
@@ -851,7 +987,7 @@ async function connectHub() {
 async function registerTeam(teamId) {
   try {
     const r = await api("/api/teams/register", {team_id: teamId});
-    toast(r.note || "团队已登记");
+    toast(r.note || "模板已保存，attach 命令已生成；需要 Agent 机器执行命令后主动注册");
     await load();
   } catch (e) { toast("登记失败：" + e.message, true); }
 }

@@ -236,6 +236,235 @@ def _assistant_result(events: Iterable[Mapping[str, Any]],
     return last_text, reason
 
 
+def _content_text(content: Any) -> str:
+    """把 assistant content blocks 里的文本拼起来；图片等其它块忽略。"""
+    if isinstance(content, str):
+        return content
+    parts: List[str] = []
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+    return "".join(parts)
+
+
+def _subagent_events(events: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+    """从本轮 SDK 通知里提取 DSH 原生 subagent 的 started/finished 事件。
+
+    SDK 只对进程内的 local subagent 发这两个通知；``parentSessionId`` 可能是
+    supervisor 根会话，也可能是另一个子 Agent（嵌套）。保留完整父子关系，
+    调用方可以据此画 DAG。
+    """
+    started: List[Dict[str, Any]] = []
+    finished: List[Dict[str, Any]] = []
+    for message in events:
+        method = message.get("method")
+        if method not in ("subagent.started", "subagent.finished"):
+            continue
+        params = message.get("params") or {}
+        if not isinstance(params, dict):
+            continue
+        if method == "subagent.started":
+            started.append({
+                "parentSessionId": str(params.get("parentSessionId") or ""),
+                "childSessionId": str(params.get("childSessionId") or ""),
+            })
+        else:
+            summary = _content_text(params.get("lastAssistantMessage") or [])
+            finished.append({
+                "provider": str(params.get("provider") or ""),
+                "agentId": str(params.get("agentId") or ""),
+                "parentSessionId": str(params.get("parentSessionId") or ""),
+                "childSessionId": str(params.get("childSessionId") or ""),
+                "status": str(params.get("status") or ""),
+                "stopReason": params.get("stopReason"),
+                "summary": _tail(summary, 1000),
+            })
+    return {"started": started, "finished": finished}
+
+
+class DSHChatSession:
+    """一个可多轮续聊的 DSH SDK 会话（同一进程/同一 sessionId）。
+
+    与 ``DSHSubagentRunner`` 的区别：runner 每个任务起一个独立进程、一轮就关；
+    这里保留 DSH 进程和会话，把评审/测试发现通过下一轮 ``session/prompt``
+    发回**同一个 harness 会话**继续修，直到通过或达到轮次上限。
+
+    典型用法::
+
+        session = DSHChatSession(cwd=repo, permission_mode="workspace-write").start()
+        try:
+            first = session.prompt("实现需求……")
+            second = session.prompt("评审发现问题，请继续修：" + findings)
+        finally:
+            session.close()
+
+    边界与 runner 相同：不绕过 DSH 权限策略，不复制/打印凭据，失败明确返回
+    ``ok=False``；子会话的审批请求在无人值守时按取消处理，不会伪装成成功。
+    """
+
+    def __init__(self, *, command: Any = "dsh", profile: Optional[str] = "sdk",
+                 cwd: Any = None, provider: str = "deepseek-official",
+                 model: str = "deepseek-flash",
+                 reasoning_effort: Optional[str] = None,
+                 max_tokens: Optional[int] = None,
+                 permission_mode: Optional[str] = None,
+                 timeout_s: float = 600.0, env: Optional[Mapping[str, str]] = None,
+                 dsh_home: Any = None, session_id: Optional[str] = None):
+        if isinstance(command, str):
+            self.command = shlex.split(command)
+        else:
+            self.command = [str(x) for x in command]
+        if not self.command:
+            raise ValueError("dsh 命令不能为空")
+        self.profile = profile
+        self.cwd = str(cwd) if cwd is not None else None
+        if self.cwd and not Path(self.cwd).is_dir():
+            raise ValueError(f"cwd 不存在或不是目录：{self.cwd}")
+        self.provider = str(provider)
+        self.model = str(model)
+        self.reasoning_effort = reasoning_effort
+        self.max_tokens = max_tokens
+        self.permission_mode = permission_mode
+        self.timeout_s = max(0.1, float(timeout_s))
+        self.env = dict(env or {})
+        self.dsh_home = str(dsh_home) if dsh_home is not None else None
+        self.session_id = session_id or f"session-{uuid.uuid4()}"
+        self._process: Optional[_SdkProcess] = None
+        self._closed = False
+        self._turns = 0
+
+    @property
+    def started(self) -> bool:
+        return self._process is not None and not self._closed
+
+    def _env(self) -> Dict[str, str]:
+        env = dict(os.environ)
+        env.update({str(k): str(v) for k, v in self.env.items()})
+        if self.dsh_home:
+            env["DSH_HOME"] = self.dsh_home
+        if self.permission_mode:
+            env.setdefault("DSH_PERMISSION_MODE", str(self.permission_mode))
+        return env
+
+    def _command(self) -> List[str]:
+        cmd = [*self.command]
+        if self.profile:
+            cmd.extend(["--profile", str(self.profile)])
+        return cmd
+
+    def start(self) -> "DSHChatSession":
+        """启动 SDK 进程并完成 initialize；返回自身便于链式调用。"""
+        if self._closed:
+            raise RuntimeError("DSH 会话已关闭")
+        if self._process is not None:
+            return self
+        try:
+            self._process = _SdkProcess(self._command(), cwd=self.cwd, env=self._env())
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"dsh 命令不存在：{exc}") from exc
+        except OSError as exc:
+            raise RuntimeError(f"启动 DSH 失败：{type(exc).__name__}: {exc}") from exc
+        initialize: Dict[str, Any] = {
+            "cwd": str(Path(self.cwd).resolve()) if self.cwd else os.getcwd(),
+            "provider": self.provider,
+            "model": self.model,
+        }
+        if self.reasoning_effort:
+            initialize["reasoningEffort"] = self.reasoning_effort
+        if self.max_tokens is not None:
+            initialize["maxTokens"] = int(self.max_tokens)
+        try:
+            self._process.request("initialize", initialize, self.timeout_s)
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def prompt(self, text: str, *, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """在同一个会话里提交一轮输入并等待该轮结束。
+
+        返回 ``{ok, text, error?, reason?, session_id, turn, duration_ms}``；
+        不会因为模型/工具失败而抛异常，失败原因显式写入返回值。
+        """
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "error": "empty_prompt", "text": "",
+                    "session_id": self.session_id, "turn": self._turns,
+                    "subagents": {"started": [], "finished": []}}
+        if self._closed:
+            return {"ok": False, "error": "closed", "text": "",
+                    "session_id": self.session_id, "turn": self._turns,
+                    "subagents": {"started": [], "finished": []}}
+        if self._process is None:
+            try:
+                self.start()
+            except Exception as exc:  # noqa: BLE001 - 启动失败要能显示给页面
+                return {"ok": False, "error": "dsh_not_started", "detail": str(exc),
+                        "text": "", "session_id": self.session_id, "turn": self._turns,
+                        "subagents": {"started": [], "finished": []}}
+        timeout = self.timeout_s if timeout_s is None else max(0.1, float(timeout_s))
+        self._turns += 1
+        started = time.time()
+        before = len(self._process.notifications)
+        try:
+            self._process.request("session/prompt", {
+                "sessionId": self.session_id,
+                "contentBlocks": [{"type": "text", "text": text}],
+            }, timeout)
+            self._process.request("session/wait", {"sessionId": self.session_id}, timeout)
+        except TimeoutError:
+            return {"ok": False, "error": "timeout", "text": "",
+                    "detail": f"超过 {timeout}s", "session_id": self.session_id,
+                    "turn": self._turns,
+                    "subagents": {"started": [], "finished": []},
+                    "duration_ms": int((time.time() - started) * 1000)}
+        except _RpcError as exc:
+            return {"ok": False, "error": "dsh_error", "text": "",
+                    "detail": str(exc), "session_id": self.session_id,
+                    "turn": self._turns,
+                    "subagents": {"started": [], "finished": []},
+                    "duration_ms": int((time.time() - started) * 1000)}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": "dsh_error", "text": "",
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "session_id": self.session_id, "turn": self._turns,
+                    "subagents": {"started": [], "finished": []},
+                    "duration_ms": int((time.time() - started) * 1000)}
+        events = self._process.notifications[before:]
+        text_out, reason = _assistant_result(events, self.session_id)
+        subagents = _subagent_events(events)
+        duration = int((time.time() - started) * 1000)
+        if reason is not None and reason.get("kind") != "completed":
+            return {"ok": False, "error": "turn_failed", "text": text_out,
+                    "detail": reason, "session_id": self.session_id,
+                    "turn": self._turns, "duration_ms": duration,
+                    "subagents": subagents}
+        if not text_out.strip():
+            return {"ok": False, "error": "empty_output", "text": "",
+                    "detail": "本轮结束但没有 assistant 文本",
+                    "session_id": self.session_id, "turn": self._turns,
+                    "duration_ms": duration, "subagents": subagents}
+        return {"ok": True, "text": text_out, "session_id": self.session_id,
+                "turn": self._turns, "duration_ms": duration,
+                "subagents": subagents}
+
+    def close(self, timeout: float = 5.0) -> int:
+        if self._closed:
+            return -1
+        self._closed = True
+        process, self._process = self._process, None
+        if process is None:
+            return -1
+        try:
+            return process.close(timeout=timeout)
+        except Exception:  # noqa: BLE001 - 清理阶段不能覆盖原错误
+            return -1
+
+
 class DSHSubagentRunner:
     """用 DSH SDK stdio runtime 无交互跑一个子代理，返回结构化结果。
 
@@ -515,7 +744,7 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     return 2
 
 
-__all__ = ["DSHSubagentRunner", "DSHSubagentBridge",
+__all__ = ["DSHSubagentRunner", "DSHSubagentBridge", "DSHChatSession",
            "SubagentDefinition", "definitions_from_roles",
            "code_review_definitions", "local_action"]
 

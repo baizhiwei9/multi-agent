@@ -30,7 +30,8 @@
       "_doc": "规划档：任务拆解 / 规划草图 / 拆解校验。用 V4-Pro 而不是 Flash——拆解比单点判断更吃长链推理。reasoning_effort 由端点决定：端点不认识这个字段时 llm.py 会自动去掉、重发一次并记住该档不支持，不会因此失败。",
       "model": "deepseek-ai/DeepSeek-V4-Pro",
       "token": "${ENV:LLM_TOKEN}",
-      "reasoning_effort": "high"
+      "reasoning_effort": "high",
+      "max_tokens": 16000
     },
     "judge_pro": {
       "_doc": "裁决档：风控闸门（Risk Manager）、审计驳回理由。错一次代价大，不省。",

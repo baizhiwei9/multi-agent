@@ -23,6 +23,8 @@
     POST /api/workspace/companies/register {id,title,roles,hub_url?} 公司/部门入驻园区
     POST /api/workspace/orchestrate {goal, wait?} 公共任务入口：强思考模型选公司/部门后编排
     POST /api/workspace/agents/remove {agent_id} 从园区公共 Agent 资源移除机器
+    POST /api/workspace/resources/lease {company_id, agent_id?} 公司/部门申请空闲 Agent
+    POST /api/workspace/resources/release {agent_id} 员工全部释放后让 Agent 回空闲池
 
 写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
 角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
@@ -30,13 +32,18 @@
 from __future__ import annotations
 
 import json
+import mimetypes
+import os
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from ..modes import list_modes
 from .inventory import PanelState
+from .server_develop import render_server_develop_html
 from .ui import PANEL_HTML
 from .workspace import WorkspaceState, render_company_html
 
@@ -56,7 +63,12 @@ class PanelServer:
                 raise ValueError("PanelServer 需要 profile_path 或 workspace")
             self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
         self.token = token or None
-        handler = _make_handler(self.state, self.token, self.workspace)
+        base_path = os.environ.get("MULTI_AGENT_PANEL_BASE", "").strip()
+        if base_path and not base_path.startswith("/"):
+            base_path = "/" + base_path
+        self.base_path = base_path.rstrip("/")
+        handler = _make_handler(self.state, self.token, self.workspace,
+                                self.base_path)
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
         self.host = host
@@ -83,7 +95,8 @@ class PanelServer:
 
 
 def _make_handler(state: PanelState, token: Optional[str],
-                  workspace: Optional[WorkspaceState] = None):
+                  workspace: Optional[WorkspaceState] = None,
+                  base_path: str = ""):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MultiAgentPanel/1.0"
         protocol_version = "HTTP/1.1"
@@ -120,6 +133,7 @@ def _make_handler(state: PanelState, token: Optional[str],
             body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
             self._cors()
+            self.send_header("Cache-Control", "no-store")
             if payload is not None:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -130,10 +144,26 @@ def _make_handler(state: PanelState, token: Optional[str],
         def _html(self, text: str) -> None:
             body = text.encode("utf-8")
             self.send_response(200)
+            self._cors()
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _download(self, path: Path, filename: str) -> None:
+            size = path.stat().st_size
+            safe_name = Path(filename).name.replace('"', "").replace("\r", "").replace("\n", "")
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{safe_name}"')
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with path.open("rb") as fh:
+                shutil.copyfileobj(fh, self.wfile)
 
         def _error(self, status: int, code: str, message: str) -> None:
             self._send(status, {"ok": False, "code": code, "error": message})
@@ -155,7 +185,7 @@ def _make_handler(state: PanelState, token: Optional[str],
             if workspace is None:
                 return state
             q = parse_qs(parsed.query)
-            app_id = (q.get("app") or [workspace.default_app_id()])[0]
+            app_id = (q.get("app") or [""])[0].strip() or workspace.default_app_id()
             st = workspace.app(app_id)
             if st is None:
                 raise KeyError(f"没有这个应用：{app_id!r}")
@@ -173,24 +203,126 @@ def _make_handler(state: PanelState, token: Optional[str],
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            if base_path and (path == base_path or path.startswith(base_path + "/")):
+                suffix = path[len(base_path):] or "/"
+                self.path = suffix + (("?" + parsed.query) if parsed.query else "")
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/") or "/"
+            if path.startswith("/api/orchestration/"):
+                if not self._authorized():
+                    return self._error(401, "unauthorized", "需要 X-Panel-Token")
+                try:
+                    st = self._app_state(parsed)
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 4 and parts[2] and parts[3] in ("report", "artifact"):
+                        run_id, action = parts[2], parts[3]
+                        if action == "report":
+                            run = st.get_orchestration(run_id)
+                            if run is None:
+                                return self._error(404, "run_missing",
+                                                   f"没有这次编排：{run_id!r}")
+                            output = str(run.get("output") or "")
+                            if not output.strip():
+                                return self._error(404, "output_missing",
+                                                   "这次编排还没有可下载的输出")
+                            data = output.encode("utf-8")
+                            self.send_response(200)
+                            self._cors()
+                            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                            self.send_header("Content-Disposition",
+                                             f'attachment; filename="report-{run_id}.md"')
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            return self.wfile.write(data)
+                        q = parse_qs(parsed.query)
+                        art = st.orchestration_artifact_path(
+                            run_id, (q.get("index") or [""])[0])
+                        if art is None:
+                            return self._error(404, "artifact_missing",
+                                               "没有这个产出文件")
+                        data = art.read_bytes()
+                        mime = mimetypes.guess_type(str(art))[0] or "application/octet-stream"
+                        safe_name = art.name.replace('"', "").replace("\r", "").replace("\n", "")
+                        ascii_name = (safe_name.encode("ascii", "ignore").decode()
+                                      or f"artifact-{q.get('index', ['0'])[0]}{art.suffix}")
+                        self.send_response(200)
+                        self._cors()
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Disposition",
+                                         f"attachment; filename=\"{ascii_name}\"; "
+                                         f"filename*=UTF-8''{quote(safe_name)}")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        return self.wfile.write(data)
+                except KeyError as e:
+                    return self._error(404, "app_missing", str(e))
+                except Exception as e:
+                    return self._error(500, "server_error", f"{type(e).__name__}: {e}")
             if path in ("/", "/index.html"):
                 if workspace is not None:
                     q = parse_qs(parsed.query)
-                    if not q.get("app"):
+                    if not (q.get("app") or [""])[0].strip():
                         if not self._authorized():
                             return self._error(401, "unauthorized", "需要 X-Panel-Token")
                         try:
                             token_q = (parse_qs(parsed.query).get("token") or [None])[0]
-                            return self._html(render_company_html(workspace.snapshot(), token=token_q))
+                            return self._html(render_company_html(
+                                workspace.snapshot(), token=token_q,
+                                base_path=base_path))
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
-                return self._html(PANEL_HTML)
+                return self._html(PANEL_HTML.replace("__PANEL_BASE__", base_path))
             if path == "/healthz":
                 return self._send(200, {"ok": True})
             if not self._authorized():
                 return self._error(401, "unauthorized", "需要 X-Panel-Token")
             try:
+                if path == "/server-develop":
+                    if workspace is None or not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    manager = workspace.server_develop_manager()
+                    token_q = (parse_qs(parsed.query).get("token") or [None])[0] or token
+                    return self._html(render_server_develop_html(
+                        config=manager.config_snapshot(), token=token_q,
+                        base_path=base_path, title=str(manager.title or "Server Develop")))
+                if workspace is not None and path == "/api/server-develop/runs":
+                    if not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    manager = workspace.server_develop_manager()
+                    q = parse_qs(parsed.query)
+                    limit = int((q.get("limit") or ["30"])[0] or 30)
+                    return self._send(200, {"ok": True,
+                                            "runs": manager.summaries(limit)})
+                if (workspace is not None
+                        and path.startswith("/api/server-develop/download/")):
+                    if not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    run_id = path.split("/api/server-develop/download/", 1)[1].strip()
+                    manager = workspace.server_develop_manager()
+                    run = manager.run(run_id)
+                    if run is None:
+                        return self._error(404, "run_missing",
+                                           f"没有这次运行：{run_id!r}")
+                    archive = str((run.get("release") or {}).get("archive") or "")
+                    if not archive or not Path(archive).is_file():
+                        return self._error(404, "archive_missing",
+                                           "这次运行还没有可下载的压缩包")
+                    resolved = Path(archive).resolve()
+                    root = manager.work_root.resolve()
+                    if resolved != root and root not in resolved.parents:
+                        return self._error(403, "forbidden", "压缩包不在运行目录内")
+                    return self._download(resolved, resolved.name)
+                if (workspace is not None
+                        and path.startswith("/api/server-develop/run/")):
+                    if not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    run_id = path.split("/api/server-develop/run/", 1)[1].strip()
+                    run = workspace.server_develop_manager().run(run_id)
+                    if run is None:
+                        return self._error(404, "run_missing",
+                                           f"没有这次运行：{run_id!r}")
+                    return self._send(200, {"ok": True, "run": run})
                 st = self._app_state(parsed)
                 if path == "/api/workspace" and workspace is not None:
                     return self._send(200, {"ok": True, **workspace.snapshot()})
@@ -240,6 +372,11 @@ def _make_handler(state: PanelState, token: Optional[str],
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            if base_path and (path == base_path or path.startswith(base_path + "/")):
+                suffix = path[len(base_path):] or "/"
+                self.path = suffix + (("?" + parsed.query) if parsed.query else "")
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/") or "/"
             if not self._authorized():
                 return self._error(401, "unauthorized", "需要 X-Panel-Token")
             try:
@@ -263,7 +400,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                         body.get("params") if isinstance(body.get("params"), dict) else {},
                         wait=bool(wait),
                         poll_interval=float(body.get("poll_interval") or 0.15),
-                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        timeout_s=float(body.get("timeout_s") or 300.0),
                         idempotency_key=str(body.get("idempotency_key") or ""))
                     status = 200 if res.get("ok") else (
                         409 if res.get("code") in ("route_unavailable", "no_capability",
@@ -273,6 +410,41 @@ def _make_handler(state: PanelState, token: Optional[str],
                 if workspace is not None and path == "/api/workspace/agents/remove":
                     res = workspace.remove_agent(str(body.get("agent_id") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
+                if workspace is not None and path == "/api/workspace/resources/lease":
+                    res = workspace.lease_resource(
+                        str(body.get("company_id") or ""),
+                        str(body.get("agent_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if workspace is not None and path == "/api/workspace/resources/release":
+                    res = workspace.release_resource(
+                        str(body.get("agent_id") or ""),
+                        str(body.get("company_id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if workspace is not None and path == "/api/server-develop/start":
+                    if not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    res = workspace.server_develop_manager().start(
+                        str(body.get("requirement") or ""),
+                        repo_root=str(body.get("repo_root") or ""),
+                        max_rounds=body.get("max_rounds"),
+                        demo=bool(body.get("demo")),
+                        accept_missing=bool(body.get("accept_missing")))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if workspace is not None and path == "/api/server-develop/preflight":
+                    if not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    res = workspace.server_develop_manager().preflight(
+                        str(body.get("requirement") or ""),
+                        str(body.get("repo_root") or ""))
+                    return self._send(400 if res.get("error") else 200, res)
+                if workspace is not None and path == "/api/server-develop/install":
+                    if not workspace.server_develop_enabled:
+                        return self._error(404, "not_found", "Server Develop 未启用")
+                    res = workspace.server_develop_manager().install(
+                        body.get("tool_ids") or [],
+                        str(body.get("requirement") or ""),
+                        str(body.get("repo_root") or ""))
+                    return self._send(200 if "preflight" in res else 400, res)
                 st = self._app_state(parsed)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),
@@ -299,7 +471,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                         str(body.get("template_id") or ""),
                         wait=bool(wait),
                         poll_interval=float(body.get("poll_interval") or 0.15),
-                        timeout_s=float(body.get("timeout_s") or 120.0),
+                        timeout_s=float(body.get("timeout_s") or 300.0),
                         idempotency_key=str(body.get("idempotency_key") or ""))
                     status = 200 if res.get("ok") else (
                         409 if res.get("code") in ("plan_invalid", "no_capability",

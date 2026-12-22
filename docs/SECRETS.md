@@ -6,7 +6,7 @@
 
 | 类型 | 放哪 | 进 git 吗 |
 |---|---|---|
-| 模型 Key（`sk-…`） | `config/llm.local.json`（已 gitignore）或 `export LLM_TOKEN=…` | ❌ |
+| 模型 Key（`sk-…`） | 面板 `config/llm.local.json`；每个 AK app 的 `config/llm.local.json`（已 gitignore）或 `export LLM_TOKEN=…` | ❌ |
 | GitHub Token | 本机 `.secrets/`、`gh auth`、CI secret | ❌ |
 | 飞书/企微/Slack webhook | 环境变量或本机凭据文件 | ❌ |
 
@@ -14,10 +14,13 @@
 
 ```text
 内置默认 ← config/llm.json ← config/llm.local.json（同目录，gitignore）
+                                      ← MULTI_AGENT_LLM_LOCAL（每个 app 的私有多一层覆盖）
                                       ↑ Key 放这里，主配置只留 ${ENV:LLM_TOKEN} 占位
 ```
 
 `config/llm.local.json` 已被 `.gitignore` 忽略；`config/llm.local.example.json` 只放占位符。
+`MULTI_AGENT_LLM_LOCAL` 指向的文件用于多 app 共用框架但每个 app 各自一份私有 Key；
+它同样必须被对应项目的 `.gitignore` 忽略。
 
 ## 2. 上传前跑一遍
 
