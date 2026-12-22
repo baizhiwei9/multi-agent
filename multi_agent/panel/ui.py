@@ -1,0 +1,383 @@
+"""管理面板页面（单文件、无外部依赖，塞进服务端直接吐）。
+
+页面按「人怎么用」排，不按数据结构排：
+1. 先看家底：多少 Agent / 角色 / 技能 / 知识库 / 模型，谁能派活、谁不能（为什么不能）；
+2. 再看小组：每个 Agent 一行，角色=员工，标出忙/空闲/已认领，能直接认领或派活；
+3. 挂载关系单独一张表：角色 → Agent → 模型 → 技能 → 知识库，一眼看出挂在哪一级；
+4. 最后是任务与模板：派过的活、待认领的活。
+
+所有能力开关都走服务端判断（`PanelState`），页面只负责把失败原因原样显示出来——
+不在前端重复一遍「模型有没有配」的规则，否则两边迟早不一致。
+"""
+from __future__ import annotations
+
+PANEL_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-Agent 管理面板</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --fg:#1b1c1f; --card:#fff; --line:#8883;
+          --muted:#6a6b70; --blue:#0b6bcb; --green:#1a7f37; --red:#b42318; --amber:#9a6700; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#141416; --fg:#e9e9ec; --card:#1d1d21; --muted:#9a9aa2; --line:#5554; }
+  }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.55 -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+         margin: 0; padding: 18px 22px 70px; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 19px; margin: 0; }
+  h2 { font-size: 15px; margin: 24px 0 10px; display: flex; align-items: center; gap: 8px; }
+  h2 .count { font-weight: 400; font-size: 12px; color: var(--muted); }
+  .top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
+           color: var(--muted); white-space: nowrap; }
+  .badge.mode { color: var(--blue); border-color: var(--blue); }
+  .badge.ok { color: var(--green); border-color: var(--green); }
+  .badge.bad { color: var(--red); border-color: var(--red); }
+  .sub { color: var(--muted); margin: 6px 0 4px; }
+  button { font: inherit; font-size: 12.5px; padding: 4px 10px; border-radius: 6px;
+           border: 1px solid var(--line); background: var(--card); color: var(--fg);
+           cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--blue); color: var(--blue); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { border-color: var(--blue); color: var(--blue); }
+  code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--amber); }
+  .metrics { display: flex; gap: 9px; flex-wrap: wrap; margin-top: 10px; }
+  .metric { background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+            padding: 7px 13px; min-width: 92px; }
+  .metric b { display: block; font-size: 19px; line-height: 1.3; }
+  .metric span { font-size: 11.5px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          padding: 11px 13px; }
+  .card h3 { font-size: 14px; margin: 0 0 2px; display: flex; align-items: center; gap: 7px;
+             flex-wrap: wrap; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .roles { margin: 7px 0 6px; display: flex; flex-direction: column; gap: 4px; }
+  .role { display: flex; gap: 7px; align-items: center; padding: 3px 7px;
+          border: 1px dashed var(--line); border-radius: 7px; flex-wrap: wrap; }
+  .role .nm { font-weight: 600; }
+  .chip { font-size: 11.5px; padding: 1px 7px; border-radius: 999px;
+          background: color-mix(in srgb, var(--blue) 9%, transparent);
+          border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .st-idle { color: var(--green); } .st-claimed { color: var(--amber); } .st-busy { color: var(--blue); }
+  table { width: 100%; border-collapse: collapse; background: var(--card); font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; }
+  input, select, textarea { font: inherit; font-size: 13px; padding: 5px 7px; border-radius: 6px;
+                            border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  textarea { width: 100%; min-height: 54px; font-family: ui-monospace, Menlo, monospace; }
+  .form { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  #toast { position: fixed; right: 18px; bottom: 18px; max-width: 460px; padding: 9px 13px;
+           border-radius: 9px; background: var(--card); border: 1px solid var(--line);
+           box-shadow: 0 6px 22px #0003; display: none; white-space: pre-wrap; }
+  .hidden { display: none; }
+  details > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1 id="title">管理面板</h1>
+  <span class="badge mode" id="mode">panel</span>
+  <span class="badge" id="hub">Hub 未配置</span>
+  <span class="badge" id="src"></span>
+  <span style="flex:1"></span>
+  <button onclick="load()">刷新</button>
+  <button onclick="reloadProfile()">重载 profile</button>
+</div>
+<div class="sub" id="desc"></div>
+<div class="metrics" id="metrics"></div>
+<div id="warnings"></div>
+
+<h2>Agent 小组 <span class="count" id="agentsCount"></span></h2>
+<div class="grid" id="agents"></div>
+
+<h2>派活 <span class="count">派给具体角色；模型没配的角色会被直接拦下</span></h2>
+<div class="box">
+  <div class="form">
+    <label>角色<select id="dRole"></select></label>
+    <label>动作<select id="dAction"></select></label>
+    <label>Agent（可选）<select id="dAgent"></select></label>
+    <label style="flex:1;min-width:220px">参数（JSON）
+      <input id="dParams" class="mono" value='{"topic":"今日A股"}'>
+    </label>
+    <button class="primary" onclick="dispatchTask()">派活</button>
+  </div>
+</div>
+
+<h2>新建角色 <span class="count">写 overlay，不动原 YAML</span></h2>
+<div class="box">
+  <div class="form">
+    <label>角色名<input id="rName" placeholder="analyst_flow"></label>
+    <label>所属 Agent<select id="rAgent"></select></label>
+    <label>动作（逗号分隔）<input id="rActions" placeholder="argue"></label>
+    <label>模型档（可选）<select id="rModel"></select></label>
+    <label>标题<input id="rTitle" placeholder="资金面分析师"></label>
+    <button onclick="createRole()">创建</button>
+  </div>
+</div>
+
+<h2>挂载关系 <span class="count">角色=员工，Agent=小组；知识库可挂 Agent / 角色 / 技能，取并集</span></h2>
+<div class="box" style="padding:0;overflow:auto">
+  <table id="mounts">
+    <thead><tr><th>角色</th><th>Agent</th><th>模型（判别/思考）</th><th>技能</th>
+      <th>知识库</th><th>可派活</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</div>
+
+<h2>技能 <span class="count" id="skillsCount"></span></h2>
+<div class="box" style="padding:0;overflow:auto"><table id="skills">
+  <thead><tr><th>技能</th><th>类型</th><th>路径</th><th>工具</th><th>自带知识库</th><th>说明</th></tr></thead>
+  <tbody></tbody></table></div>
+
+<h2>知识库 <span class="count" id="kbCount"></span></h2>
+<div class="box" style="padding:0;overflow:auto"><table id="kb">
+  <thead><tr><th>知识库</th><th>类型</th><th>路径 / 配置</th><th>存在</th><th>挂给</th><th>说明</th></tr></thead>
+  <tbody></tbody></table></div>
+
+<h2>模型 <span class="count" id="modelsCount"></span></h2>
+<div class="box" style="padding:0;overflow:auto"><table id="models">
+  <thead><tr><th>档位</th><th>类别</th><th>模型</th><th>思考</th><th>provider</th>
+    <th>Token 环境变量</th><th>已配置</th><th>谁在用</th></tr></thead>
+  <tbody></tbody></table></div>
+
+<h2>任务 <span class="count" id="tasksCount"></span></h2>
+<div class="box" style="padding:0;overflow:auto"><table id="tasks">
+  <thead><tr><th>任务</th><th>角色/动作</th><th>Agent</th><th>状态</th><th>模型</th><th>错误</th></tr></thead>
+  <tbody></tbody></table></div>
+
+<h2>模式对照 <span class="count">插件 / 独立 / 面板</span></h2>
+<details class="box"><summary>展开三模式与规则</summary><div id="modes"></div></details>
+
+<div id="toast"></div>
+<script>
+let DATA = null, MODES = [];
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function toast(msg, bad) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  el.style.borderColor = bad ? "var(--red)" : "var(--green)";
+  clearTimeout(el._t); el._t = setTimeout(() => el.style.display = "none", bad ? 7000 : 3200);
+}
+async function api(path, body) {
+  const opt = body ? {method: "POST", headers: {"Content-Type": "application/json"},
+                      body: JSON.stringify(body)} : {};
+  const r = await fetch(path, opt);
+  const d = await r.json().catch(() => ({ok: false, error: "响应不是 JSON"}));
+  if (!r.ok || d.ok === false) throw new Error(d.error || ("HTTP " + r.status));
+  return d;
+}
+
+function metric(v, k, cls) {
+  return `<div class="metric"><b class="${cls || ""}">${esc(v)}</b><span>${esc(k)}</span></div>`;
+}
+function renderHead(d) {
+  const p = d.profile, c = d.counts, h = d.hub;
+  $("title").textContent = p.title || p.name || "管理面板";
+  $("mode").textContent = p.mode + (p.kind ? " · " + p.kind : "");
+  $("src").textContent = p.source ? p.source.split("/").slice(-2).join("/") : "";
+  $("desc").textContent = p.description || "";
+  const hub = $("hub");
+  hub.textContent = !h.configured ? "Hub 未配置（只看组织关系）"
+    : (h.online ? `Hub 在线 · ${h.agents_alive} 个 Agent · ${h.tasks_running} 个任务在跑`
+                : "Hub 离线 · " + (h.error || ""));
+  hub.className = "badge " + (!h.configured ? "" : (h.online ? "ok" : "bad"));
+  $("metrics").innerHTML =
+    metric(c.agents, "Agent 小组") + metric(c.roles, "角色（员工）")
+    + metric(`${c.deployable_roles}/${c.roles}`, "可派活角色",
+             c.deployable_roles < c.roles ? "warn" : "ok")
+    + metric(c.skills, "技能") + metric(c.knowledge, "知识库")
+    + metric(`${c.judge_models}`, "判别模型") + metric(`${c.think_models}`, "思考模型")
+    + metric(c.tasks, "任务模板");
+  $("warnings").innerHTML = (d.warnings || []).length
+    ? `<div class="sub warn">注意：${d.warnings.map(esc).join("；")}</div>` : "";
+}
+
+function roleRow(r, agentId) {
+  const d = r.deployable || {};
+  const st = r.state === "busy" ? "st-busy" : (r.state === "claimed" ? "st-claimed" : "st-idle");
+  const stText = r.state === "busy" ? "在跑" : (r.state === "claimed" ? "已认领" : "空闲");
+  const model = r.effective_model
+    ? `${esc(r.effective_model.model)} <span class="muted">(${esc(r.effective_model.kind === "think" ? "思考" : "判别")})</span>`
+    : '<span class="bad">无模型</span>';
+  return `<div class="role">
+    <span class="nm">${esc(r.name)}</span>
+    <span class="chip mono">${esc((r.actions || []).join("/"))}</span>
+    <span class="${st}">${stText}</span>
+    ${model}
+    ${d.ok ? "" : `<span class="bad" title="${esc(d.reason)}">不可派活</span>`}
+    <span style="flex:1"></span>
+    ${r.state === "idle"
+      ? `<button ${d.ok ? "" : "disabled"} onclick="claimRole('${esc(r.name)}','${esc(agentId)}')">认领</button>`
+      : `<button onclick="releaseRole('${esc(r.name)}')">释放</button>`}
+    <button ${d.ok ? "" : "disabled"} onclick="quickDispatch('${esc(r.name)}')">派活</button>
+  </div>`;
+}
+function renderAgents(agents) {
+  $("agentsCount").textContent = agents.length + " 个";
+  $("agents").innerHTML = agents.map(a => {
+    const roles = a.role_views || [];
+    const live = a.registered ? (a.alive ? '<span class="ok">在线</span>' : '<span class="warn">注册过期</span>')
+                              : '<span class="muted">未注册进程</span>';
+    const claim = a.claim || {};
+    return `<div class="card">
+      <h3>${esc(a.title || a.id)} <code class="muted">${esc(a.id)}</code>
+        ${live}
+        <span class="badge">认领${claim.enabled ? "开" : "关"} · 上限 ${claim.max_inflight || 1}</span>
+      </h3>
+      <div class="sub">${roles.length} 个角色 · ${(a.skills || []).length} 个技能 ·
+        ${(a.knowledge || []).length} 个知识库 · ${a.deployable ? '<span class="ok">可派活</span>' : '<span class="bad">有角色不可派活</span>'}</div>
+      <div class="roles">${roles.map(r => roleRow(r, a.id)).join("") || '<span class="muted">没有角色</span>'}</div>
+      <div class="row">${(a.skills || []).map(s => `<span class="chip">技能 ${esc(s)}</span>`).join("")}
+        ${(a.knowledge || []).map(k => `<span class="chip">知识库 ${esc(k)}</span>`).join("")}</div>
+    </div>`;
+  }).join("") || '<div class="muted">这份 profile 里没有 Agent</div>';
+}
+
+function renderForms(d) {
+  const roles = d.roles || [];
+  $("dRole").innerHTML = roles.map(r =>
+    `<option value="${esc(r.name)}">${esc(r.name)}${r.deployable && r.deployable.ok ? "" : "（不可派活）"}</option>`).join("");
+  $("dAction").innerHTML = (roles[0] ? roles[0].actions : []).map(a =>
+    `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+  $("dRole").onchange = () => {
+    const r = roles.find(x => x.name === $("dRole").value);
+    $("dAction").innerHTML = ((r && r.actions) || []).map(a =>
+      `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+  };
+  const agents = d.agents || [];
+  $("dAgent").innerHTML = '<option value="">（按角色归属）</option>' +
+    agents.map(a => `<option value="${esc(a.id)}">${esc(a.id)}</option>`).join("");
+  $("rAgent").innerHTML = agents.map(a =>
+    `<option value="${esc(a.id)}">${esc(a.id)} · ${esc(a.title || "")}</option>`).join("");
+  $("rModel").innerHTML = '<option value="">（继承 Agent / 默认）</option>' +
+    (d.models || []).map(m => `<option value="${esc(m.key)}">${esc(m.key)} · ${esc(m.model || "未填模型")}</option>`).join("");
+}
+
+function renderMounts(d) {
+  $("mounts").querySelector("tbody").innerHTML = (d.roles || []).map(r => {
+    const m = r.effective_model;
+    const mk = m ? `${esc(m.model)} <span class="muted">${esc(m.kind === "think" ? "思考" : "判别")}${m.reasoning ? "·开思考" : ""}</span>` : '<span class="bad">无</span>';
+    const ok = r.deployable || {};
+    return `<tr>
+      <td><b>${esc(r.name)}</b><div class="muted">${esc((r.actions || []).join("/"))}</div></td>
+      <td><code>${esc(r.agent || "-")}</code></td>
+      <td>${mk}<div class="muted">档位 ${esc(r.deployable && r.deployable.model_key || "-")}</div></td>
+      <td>${(r.effective_skills || []).map(s => `<span class="chip">${esc(s)}</span>`).join(" ") || '<span class="muted">-</span>'}</td>
+      <td>${(r.effective_knowledge || []).map(k => `<span class="chip">${esc(k)}</span>`).join(" ") || '<span class="muted">-</span>'}</td>
+      <td class="${ok.ok ? "ok" : "bad"}" title="${esc(ok.reason || "")}">${ok.ok ? "可以" : "不行"}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="6" class="muted">没有角色</td></tr>';
+}
+
+function renderTables(d) {
+  $("skillsCount").textContent = (d.skills || []).length + " 个";
+  $("skills").querySelector("tbody").innerHTML = (d.skills || []).map(s => `<tr>
+    <td><b>${esc(s.name)}</b></td><td>${esc(s.kind)}</td>
+    <td class="mono muted">${esc(s.path || "-")}</td>
+    <td>${(s.tools || []).map(t => `<span class="chip">${esc(t)}</span>`).join(" ") || "-"}</td>
+    <td>${(s.knowledge || []).map(k => `<span class="chip">${esc(k)}</span>`).join(" ") || "-"}</td>
+    <td class="muted">${esc(s.description || "")}</td></tr>`).join("")
+    || '<tr><td colspan="6" class="muted">没有技能</td></tr>';
+
+  const mountOf = kb => {
+    const out = [];
+    (d.agents || []).forEach(a => { if ((a.knowledge || []).includes(kb)) out.push("Agent " + a.id); });
+    (d.roles || []).forEach(r => {
+      if ((r.knowledge || []).includes(kb)) out.push("角色 " + r.name);
+      if ((r.effective_knowledge || []).includes(kb)) out.push("→" + r.name);
+    });
+    (d.skills || []).forEach(s => { if ((s.knowledge || []).includes(kb)) out.push("技能 " + s.name); });
+    return [...new Set(out)];
+  };
+  $("kbCount").textContent = (d.knowledge || []).length + " 个";
+  $("kb").querySelector("tbody").innerHTML = (d.knowledge || []).map(k => `<tr>
+    <td><b>${esc(k.name)}</b></td><td>${esc(k.kind)}</td>
+    <td class="mono muted">${esc(k.path || k.config || "-")}</td>
+    <td class="${k.exists === false ? "bad" : (k.exists ? "ok" : "muted")}">${k.exists === false ? "缺失" : (k.exists ? "在" : "未判")}</td>
+    <td>${mountOf(k.name).map(x => `<span class="chip">${esc(x)}</span>`).join(" ") || '<span class="muted">未挂</span>'}</td>
+    <td class="muted">${esc(k.description || "")}</td></tr>`).join("")
+    || '<tr><td colspan="6" class="muted">没有知识库</td></tr>';
+
+  const usersOf = key => (d.roles || []).filter(r => r.deployable && r.deployable.model_key === key)
+    .map(r => r.name);
+  $("modelsCount").textContent = (d.models || []).length + " 个";
+  $("models").querySelector("tbody").innerHTML = (d.models || []).map(m => `<tr>
+    <td><code>${esc(m.key)}</code></td>
+    <td>${m.kind === "think" ? "思考模型" : "判别模型"}</td>
+    <td>${esc(m.model || "-")}</td><td>${m.reasoning ? "开" : "关"}</td>
+    <td>${esc(m.provider || "-")}</td><td class="mono muted">${esc(m.token_env || "-")}</td>
+    <td class="${m.configured ? "ok" : "bad"}">${m.configured ? "已配置" : "空"}</td>
+    <td>${usersOf(m.key).map(x => `<span class="chip">${esc(x)}</span>`).join(" ") || '<span class="muted">没人用</span>'}</td></tr>`).join("")
+    || '<tr><td colspan="8" class="muted">没有模型档位</td></tr>';
+
+  $("tasksCount").textContent = (d.tasks || []).length + " 条";
+  $("tasks").querySelector("tbody").innerHTML = (d.tasks || []).slice().reverse().map(t => `<tr>
+    <td class="mono">${esc(t.id)}</td><td><code>${esc(t.capability)}/${esc(t.action)}</code></td>
+    <td><code>${esc(t.agent_id || "")}</code></td><td>${esc(t.state)}</td>
+    <td class="muted">${esc(t.model ? t.model.model : "")}</td>
+    <td class="bad">${esc(t.error || "")}</td></tr>`).join("")
+    || '<tr><td colspan="6" class="muted">还没有派过活</td></tr>';
+}
+
+function renderModes() {
+  $("modes").innerHTML = MODES.map(m => `<div style="margin:8px 0">
+    <b>${esc(m.title)}</b> <code class="muted">${esc(m.name)}</code>
+    <div class="muted">谁持有会话：${esc(m.owner)}</div>
+    <div class="muted">任务从哪来：${esc(m.dispatch)} · 人：${esc(m.human_in_loop)}</div>
+    <div class="muted">入口：<code>${esc(m.entry)}</code></div>
+    <div>${m.rules.map(r => `<span class="chip">${esc(r)}</span>`).join(" ")}</div>
+  </div>`).join("");
+}
+
+async function load() {
+  try {
+    const [d, o] = await Promise.all([api("/api/panel"), api("/api/overview")]);
+    DATA = d; MODES = o.modes || [];
+    renderHead(d); renderAgents(d.agents || []); renderForms(d);
+    renderMounts(d); renderTables(d); renderModes();
+  } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
+}
+async function post(path, body) {
+  try {
+    const r = await api(path, body);
+    toast("完成：" + JSON.stringify(r).slice(0, 200));
+    await load();
+  } catch (e) { toast("失败：" + e.message, true); }
+}
+const claimRole = (role, agent) => post("/api/claim", {role, agent});
+const releaseRole = role => post("/api/release", {role});
+function quickDispatch(role) {
+  const r = (DATA.roles || []).find(x => x.name === role);
+  const action = (r && r.actions && r.actions[0]) || "";
+  post("/api/dispatch", {role, action, params: {source: "panel"}});
+}
+function dispatchTask() {
+  let params = {};
+  try { params = JSON.parse($("dParams").value || "{}"); }
+  catch (e) { return toast("参数不是合法 JSON：" + e.message, true); }
+  post("/api/dispatch", {role: $("dRole").value, action: $("dAction").value,
+                         params, agent: $("dAgent").value});
+}
+function createRole() {
+  post("/api/roles", {name: $("rName").value.trim(), agent: $("rAgent").value,
+                      actions: $("rActions").value, model: $("rModel").value,
+                      title: $("rTitle").value});
+}
+const reloadProfile = () => post("/api/reload", {});
+load();
+setInterval(() => { if (document.visibilityState === "visible") load(); }, 15000);
+</script>
+</body>
+</html>
+"""

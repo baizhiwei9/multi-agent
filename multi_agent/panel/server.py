@@ -1,0 +1,175 @@
+"""面板服务：一个只读为主、写操作很少的管理端（stdlib HTTP，不引框架）。
+
+路由表（全部 JSON，除 `/` 给 HTML）
+----------------------------------
+    GET  /                管理页面
+    GET  /healthz         存活
+    GET  /api/overview    计数 + Hub 状态 + 模式表
+    GET  /api/panel       整份清单（Agent/角色/技能/知识库/模型/任务/模板）
+    POST /api/claim       {role, agent}        认领角色
+    POST /api/release     {role}               释放
+    POST /api/dispatch    {role, action, params, agent}  派活
+    POST /api/roles       {name, agent, actions, ...}    建角色（写 overlay）
+    POST /api/reload      重载 profile
+
+写操作只有四类，且都必须过 `PanelState` 里的判断（模型可派活、占用原子、
+角色归属正确）。HTTP 层不做业务判断，避免两边口径不一致。
+"""
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+from ..modes import list_modes
+from .inventory import PanelState
+from .ui import PANEL_HTML
+
+MAX_BODY = 1 << 20
+
+
+class PanelServer:
+    def __init__(self, profile_path: str, host: str = "127.0.0.1", port: int = 8899,
+                 state_path: Optional[str] = None, overlay: Optional[str] = None,
+                 token: Optional[str] = None):
+        self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
+        self.token = token or None
+        handler = _make_handler(self.state, self.token)
+        self._httpd = ThreadingHTTPServer((host, port), handler)
+        self._httpd.daemon_threads = True
+        self.host = host
+        self.port = self._httpd.server_address[1]
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def url(self) -> str:
+        host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
+        return f"http://{host}:{self.port}"
+
+    def serve_forever(self) -> None:
+        self._httpd.serve_forever()
+
+    def start_background(self) -> threading.Thread:
+        self._thread = threading.Thread(target=self._httpd.serve_forever,
+                                        name="panel-http", daemon=True)
+        self._thread.start()
+        return self._thread
+
+    def stop(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def _make_handler(state: PanelState, token: Optional[str]):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "MultiAgentPanel/1.0"
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        # ---------- 基础 ----------
+        def _authorized(self) -> bool:
+            if not token:
+                return True
+            supplied = self.headers.get("X-Panel-Token") or ""
+            if not supplied:
+                auth = self.headers.get("Authorization", "")
+                if auth.startswith("Bearer "):
+                    supplied = auth[7:]
+            return supplied == token
+
+        def _send(self, status: int, payload: Any = None) -> None:
+            body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(status)
+            if payload is not None:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _html(self, text: str) -> None:
+            body = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _error(self, status: int, code: str, message: str) -> None:
+            self._send(status, {"ok": False, "code": code, "error": message})
+
+        def _body(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            if length > MAX_BODY:
+                raise ValueError("请求体过大")
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("请求体应为 JSON 对象")
+            return data
+
+        # ---------- 路由 ----------
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path in ("/", "/index.html"):
+                return self._html(PANEL_HTML)
+            if path == "/healthz":
+                return self._send(200, {"ok": True})
+            if not self._authorized():
+                return self._error(401, "unauthorized", "需要 X-Panel-Token")
+            try:
+                if path == "/api/panel":
+                    return self._send(200, {"ok": True, **state.snapshot()})
+                if path == "/api/overview":
+                    snap = state.snapshot()
+                    return self._send(200, {"ok": True, "profile": snap["profile"],
+                                            "counts": snap["counts"], "hub": snap["hub"],
+                                            "modes": list_modes()})
+                if path == "/api/tasks":
+                    q = parse_qs(parsed.query)
+                    limit = int((q.get("limit") or ["100"])[0])
+                    return self._send(200, {"ok": True,
+                                            "tasks": state.snapshot()["tasks"][-limit:]})
+            except Exception as e:
+                return self._error(500, "server_error", f"{type(e).__name__}: {e}")
+            return self._error(404, "not_found", f"没有这个路径：{path}")
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            if not self._authorized():
+                return self._error(401, "unauthorized", "需要 X-Panel-Token")
+            try:
+                body = self._body()
+            except (ValueError, UnicodeDecodeError) as e:
+                return self._error(400, "bad_request", str(e))
+            try:
+                if path == "/api/claim":
+                    res = state.claim(str(body.get("role") or ""),
+                                      str(body.get("agent") or ""),
+                                      str(body.get("owner") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/release":
+                    return self._send(200, state.release(str(body.get("role") or "")))
+                if path == "/api/dispatch":
+                    res = state.dispatch(str(body.get("role") or ""),
+                                         str(body.get("action") or ""),
+                                         body.get("params") or {},
+                                         str(body.get("agent") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/roles":
+                    res = state.create_role(body)
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/reload":
+                    return self._send(200, state.reload())
+            except Exception as e:
+                return self._error(500, "server_error", f"{type(e).__name__}: {e}")
+            return self._error(404, "not_found", f"没有这个路径：{path}")
+
+    return Handler
