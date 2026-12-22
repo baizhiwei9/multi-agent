@@ -412,6 +412,11 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     else:
         ok = failed == 0 and errors == 0 and all_rows_ok
         verdict = "pass" if ok else "fail"
+    # 三态证据裁决（口径引自 pstack 的 verify-this，cursor/plugins, MIT）：
+    #   pass -> VERIFIED、fail -> NOT VERIFIED、empty/不完整 -> INCONCLUSIVE。
+    # 退出码不变（0/1/2），只多一层“证据到不到底”的语义。
+    evidence_state = ("VERIFIED" if verdict == "pass"
+                      else "NOT VERIFIED" if verdict == "fail" else "INCONCLUSIVE")
 
     out_dir = Path(params.get("out_dir") or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -422,6 +427,7 @@ def report(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
           f"- 仓库：`{repo}`",
           f"- 触发阶段：`{policy['name']}`（{policy.get('note', '')}）",
           f"- 结论：**{'通过' if ok else ('未找到测试' if verdict == 'empty' else '未通过')}**",
+          f"- 证据结论：**{evidence_state}**（{verdict}）",
           f"- 用例：{passed} passed / {failed} failed / {errors} errors / {skipped} skipped",
           f"- 分片：{len(rows)} 片，耗时合计 {duration}s", "",
           "## 分片明细", "", "| 分片 | 文件 | passed | failed | errors | 耗时 | 结论 |",
@@ -468,7 +474,8 @@ td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c
 <h1>{esc(title)}</h1>
 <div class="summary">结论：<b class="{'ok' if ok else 'bad'}">{'通过' if ok else '未通过'}</b>　
 用例 {passed} passed / {failed} failed / {errors} errors / {skipped} skipped　
-分片 {len(rows)}，耗时合计 {duration}s</div>
+分片 {len(rows)}，耗时合计 {duration}s　
+证据结论：<b>{evidence_state}</b>（{verdict}）</div>
 <div>仓库：<code>{esc(repo)}</code></div>
 <table><thead><tr><th>分片</th><th>文件</th><th>passed</th><th>failed</th><th>errors</th>
 <th>耗时</th><th>结论</th></tr></thead><tbody>{html_rows}</tbody></table>
@@ -480,7 +487,8 @@ td,th{{border:1px solid #ddd;padding:6px 10px}} .ok{{color:#0a7}} .bad{{color:#c
     summary_path = out_dir / "release_test_summary.json"
     md_path.write_text(md_text, encoding="utf-8")
     html_path.write_text(html, encoding="utf-8")
-    summary = {"ok": ok, "verdict": verdict, "stage": policy["name"],
+    summary = {"ok": ok, "verdict": verdict, "evidence_state": evidence_state,
+               "stage": policy["name"],
                "passed": passed, "failed": failed,
                "errors": errors, "skipped": skipped, "duration_s": duration,
                "shards": len(rows), "expected_shards": expected,
