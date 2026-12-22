@@ -147,7 +147,8 @@ def _make_handler(state: PanelState, token: Optional[str],
                         if not self._authorized():
                             return self._error(401, "unauthorized", "需要 X-Panel-Token")
                         try:
-                            return self._html(render_company_html(workspace.snapshot()))
+                            token_q = (parse_qs(parsed.query).get("token") or [None])[0]
+                            return self._html(render_company_html(workspace.snapshot(), token=token_q))
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")

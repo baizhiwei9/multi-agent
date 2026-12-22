@@ -182,6 +182,7 @@ def _money(value: Any, code: str = "CNY") -> str:
 
 
 def render_company_html(ws: Dict[str, Any], *, links: bool = True,
+                        token: Optional[str] = None,
                         title: str = "我的公司 · Multi-Agent") -> str:
     """把 workspace 快照渲染成一张页面（服务端首页；也可直接做离线快照）。"""
     ws_info = ws.get("workspace") or {}
@@ -209,7 +210,9 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                 f"<td class='muted'>{_esc(act.get('summary') or act.get('error') or '')}</td>"
                 f"<td>{_money(role_cost.get(str(role.get('name')), 0), cost.get('currency'))}</td>"
                 "</tr>")
-        link = (f'<a href="/?app={_esc(pid)}">进入这个应用 →</a>' if links else "")
+        link = (f'<a href="/?app={_esc(pid)}&token={_esc(token)}">进入这个应用 →</a>'
+                if links and token else
+                (f'<a href="/?app={_esc(pid)}">进入这个应用 →</a>' if links else ""))
         cards.append(
             "<section class='card'>"
             f"<h2>{_esc(app.get('title') or pid)} "

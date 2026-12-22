@@ -212,3 +212,13 @@ def test_company_page_renders_missing_activity_safely():
         "counts": {},
     }, links=False)
     assert "X" in html and "还没有角色" in html
+
+
+def test_company_links_keep_panel_token():
+    html = render_company_html({
+        "workspace": {"name": "w", "title": "W"},
+        "apps": [{"id": "x", "title": "X", "profile": {}, "counts": {},
+                  "hub": {"configured": False}, "roles": [], "cost": {}}],
+        "counts": {},
+    }, links=True, token="tok123")
+    assert "/?app=x&token=tok123" in html
