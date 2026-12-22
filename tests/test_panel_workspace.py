@@ -339,6 +339,7 @@ def test_panel_base_path_serves_links_and_work_entry(tmp_path, monkeypatch):
         assert 'id="registration"' in page
         assert "部门登记" in page and "远程 Agent 登记" in page
         assert 'id="deptManifest"' in page and 'id="remoteAgentCmd"' in page
+        assert "Agent 名字（唯一 ID）" in page and "资源类型 / 运行时" in page
         with urllib.request.urlopen(srv.url + "/akpark/?app=app1", timeout=5) as r:  # noqa: S310
             app_page = r.read().decode()
         assert "安排工作" in app_page and 'id="quickGoal"' in app_page

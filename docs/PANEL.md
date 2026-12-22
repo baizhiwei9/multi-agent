@@ -358,10 +358,13 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - **部门登记（整队 / 本机 Agent 资源）**：粘贴包含 `id`、`title`、`roles`（全部角色）
   的部门清单，登记后自动从本机空闲 `resource-*` 资源池申请一台并绑定整个团队；
   没有空闲资源时部门仍登记成功，但会明确提示资源申请失败；
-- **远程 Agent 登记**：远程 Agent 不能从面板直接拉起，必须在远程机器执行生成的
-  `shared.companies resource`（空闲资源）或 `serve --company <id>`（直接服务部门）命令，
-  让 Agent 主动连接 Hub；命令只在远程机器能访问 Hub 时可用，页面会提示 Hub 地址是否
-  为 `127.0.0.1` 本机回环。Hub token 走环境变量 `MULTI_AGENT_TOKEN`，不写入页面。
+- **远程 Agent 登记**：远程 Agent 不能从面板直接拉起，必须填唯一的 Agent 名字/ID 和
+  **资源类型 / 运行时**（当前本机 `agent-*`/`resource-*` 是 AK Python + DeepSeek，不是
+  DSH 子 Agent，也不是 Claude/Codex）。AK Python 资源用 `shared.companies resource`
+  （空闲资源）或 `serve --company <id>`（直接服务部门）；DSH/Claude Code/Codex/OpenClaw/
+  Hermes 用 `multi-agent attach --preset … --role …` 按固定角色远程接入，需要远程机有对应
+  CLI。命令只在远程机器能访问 Hub 时可用，页面会提示 Hub 地址是否为 `127.0.0.1` 本机
+  回环。Hub token 走环境变量 `MULTI_AGENT_TOKEN`，不写入页面。
 
 - **Hub URL / Token**：填 `http://…` 或 `https://…`，点「接通 Hub」保存并探测。
   URL 写进 `<profile>.panel_state.json`；token 只留进程内存，重启后从

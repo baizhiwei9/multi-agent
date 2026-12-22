@@ -788,26 +788,41 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
   </section>
   <section class="card" id="agentRegister">
     <h2>远程 Agent 登记 <span class="badge">它在远程机器主动出站注册</span></h2>
-    <div class="muted">远程 Agent <strong>不是从这个面板拉进来</strong>，也不能靠填一个名字就上线：
-    要在 Agent 所在机器执行下面的登记命令，让它主动连接 Hub。注册成功后它会出现在「园区公共 Agent 资源」，
-    再由部门页点「申请空闲 Agent 资源」把它租走。</div>
+    <div class="muted"><strong>当前本机 Agent</strong>（<code>agent-*</code>、<code>resource-*</code>）是
+    <strong>AK Python 角色 Agent + DeepSeek</strong>（经 DSH 模型桥），不是 DSH 子 Agent，也不是 Claude/Codex。
+    远程 Agent <strong>不是从面板拉进来</strong>；要在它所在机器执行登记命令，让它主动连接 Hub。
+    远程集群就是每个实例用一个唯一的 Agent 名字/ID 重复登记。</div>
     <div class="reg-form">
-      <label>Agent ID<input id="remoteAgentId" value="remote-1"></label>
-      <label>登记方式<select id="remoteAgentMode" onchange="remoteModeChanged()">
+      <label>Agent 名字（唯一 ID）<input id="remoteAgentId" value="remote-1"></label>
+      <label>资源类型 / 运行时<select id="remoteAgentType" onchange="remoteTypeChanged()">
+        <option value="ak">AK Python（DeepSeek / DSH 桥）</option>
+        <option value="dsh">DSH（DeepSeek Harness）</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+        <option value="openclaw">OpenClaw（龙虾）</option>
+        <option value="hermes">Hermes</option>
+      </select></label>
+      <label id="remoteModeWrap">登记方式（AK Python）<select id="remoteAgentMode" onchange="remoteModeChanged()">
         <option value="resource">空闲资源（推荐）</option>
         <option value="serve">直接服务一个部门</option>
       </select></label>
       <label id="remoteCompanyWrap" hidden>直接服务部门<select id="remoteCompany">{company_options}</select></label>
       <label>槽位<input id="remoteAgentSlots" type="number" min="1" value="1"></label>
       <label>远程可达 Hub 地址<input id="remoteHubUrl" value="{_esc(hub_url)}" placeholder="http://..."></label>
+      <label id="remoteRolesWrap" hidden style="flex:1;min-width:220px">角色（每行一个 NAME:act1,act2[:描述]）
+        <textarea id="remoteAgentRoles" rows="2" placeholder="research_lab/research_intake:clarify"></textarea></label>
     </div>
     <button class="primary" onclick="genRemoteAgentCmd()">生成远程登记命令</button>
     <button onclick="copyRemoteAgentCmd()">复制命令</button>
     <span class="muted" id="remoteAgentState"></span>
-    <pre id="remoteAgentCmd" class="result mono">先填 Agent ID 和 Hub 地址，再点“生成远程登记命令”。</pre>
-    <div class="sub muted">远程机器需要装好 AK 仓库（在仓库根目录执行）并装好 multi-agent 依赖，且能访问上面的 Hub 地址。
+    <pre id="remoteAgentCmd" class="result mono">先填 Agent 名字和 Hub 地址，再点“生成远程登记命令”。</pre>
+    <div class="sub muted">AK Python 模式需要在远程机器有 AK 仓库（在仓库根目录执行）；
+    DSH / Claude / Codex 等外部运行时需要装 multi-agent 和对应 CLI，且能访问上面的 Hub 地址。
     命令里的 Hub token 用环境变量 <code>MULTI_AGENT_TOKEN</code> 传入，不要写明文。
-    远程资源登记后，部门页点「申请空闲 Agent 资源」即可租用。</div>
+    <strong>AK Python</strong> 的 <code>resource</code> 模式登记后进入空闲资源池，部门页点
+    「申请空闲 Agent 资源」即可租用；<strong>DSH / Claude / Codex 等外部运行时</strong>用
+    <code>multi-agent attach</code> 按固定角色接入，需要远程机装对应 CLI（Claude Code、Codex、DSH 等），
+    当前不会进入 AK Python 的租约池。</div>
     <div class="sub warn">{_esc(hub_warning)}</div>
   </section>
 </div>
@@ -866,28 +881,54 @@ async function registerDepartment() {
   }
 }
 function remoteModeChanged() {
-  const serve = $("remoteAgentMode").value === "serve";
+  const serve = $("remoteAgentType").value === "ak" && $("remoteAgentMode").value === "serve";
   $("remoteCompanyWrap").hidden = !serve;
+}
+function remoteTypeChanged() {
+  const ak = $("remoteAgentType").value === "ak";
+  $("remoteModeWrap").hidden = !ak;
+  $("remoteRolesWrap").hidden = ak;
+  remoteModeChanged();
 }
 function genRemoteAgentCmd() {
   const state = $("remoteAgentState");
   const id = ($("remoteAgentId").value || "").trim();
   const hub = ($("remoteHubUrl").value || "").trim();
+  const type = $("remoteAgentType").value;
   const mode = $("remoteAgentMode").value;
   const slots = Math.max(1, parseInt($("remoteAgentSlots").value || "1", 10) || 1);
   if (!id) { state.textContent = "先填 Agent ID"; return; }
   if (!hub) { state.textContent = "先填远程可达的 Hub 地址"; return; }
-  if (mode === "serve" && !$("remoteCompany").value) {
-    state.textContent = "直接服务部门时需要选择部门"; return;
+  let cmd = "";
+  if (type === "ak") {
+    if (mode === "serve" && !$("remoteCompany").value) {
+      state.textContent = "直接服务部门时需要选择部门"; return;
+    }
+    cmd = "python -m shared.companies "
+      + (mode === "serve" ? "serve" : "resource")
+      + " --hub-url " + shellQuote(hub)
+      + " --hub-token \\"$MULTI_AGENT_TOKEN\\""
+      + " --agent-id " + shellQuote(id)
+      + " --slots " + slots
+      + " --concurrency " + slots;
+    if (mode === "serve") cmd += " --company " + shellQuote($("remoteCompany").value);
+  } else {
+    const roles = ($("remoteAgentRoles").value || "").split(/\\r?\\n/)
+      .map(s => s.trim()).filter(Boolean);
+    if (!roles.length) {
+      state.textContent = "外部运行时需要至少填一行角色（如 research_lab/research_intake:clarify）";
+      return;
+    }
+    cmd = "multi-agent attach --hub " + shellQuote(hub)
+      + " --id " + shellQuote(id)
+      + " --preset " + shellQuote(type)
+      + " --token \\"$MULTI_AGENT_TOKEN\\""
+      + " --slots " + slots
+      + " --concurrency " + slots
+      + " --label " + shellQuote("display_name=" + id)
+      + " --label " + shellQuote("runtime=" + type);
+    for (const role of roles) cmd += " --role " + shellQuote(role);
   }
-  let cmd = "python -m shared.companies "
-    + (mode === "serve" ? "serve" : "resource")
-    + " --hub-url " + shellQuote(hub)
-    + " --hub-token \\"$MULTI_AGENT_TOKEN\\""
-    + " --agent-id " + shellQuote(id)
-    + " --slots " + slots
-    + " --concurrency " + slots;
-  if (mode === "serve") cmd += " --company " + shellQuote($("remoteCompany").value);
   $("remoteAgentCmd").textContent = cmd;
   state.textContent = "命令已生成；在远程机器执行后回到这里刷新资源池。";
 }
