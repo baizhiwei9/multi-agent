@@ -44,12 +44,27 @@ def test_stale_assigned_is_timed_out_instead_of_redispatched():
         hub.store.close()
 
 
-def test_fresh_assigned_is_still_redispatched():
+def test_fresh_assigned_defaults_to_no_redispatch():
+    """issue #204：刚派出去的任务也可能已产生副作用，默认只标记不重派。"""
     hub = Hub(db_path=":memory:")
     try:
         task_id = _task(hub, "assigned", timeout_s=10, age_s=0, attempts=1)
 
-        assert hub.recover() == 1                     # 刚派出去就重启：重派
+        assert hub.recover() == 0
+
+        snap = hub.store.get(task_id)
+        assert snap["state"] == "failed"
+        assert snap["error"]["code"] == "recover_possibly_executed"
+    finally:
+        hub.store.close()
+
+
+def test_fresh_assigned_is_redispatched_with_allow_reexecute():
+    hub = Hub(db_path=":memory:")
+    try:
+        task_id = _task(hub, "assigned", timeout_s=10, age_s=0, attempts=1)
+
+        assert hub.recover(allow_reexecute=True) == 1
 
         deadline = time.time() + 5
         while time.time() < deadline:

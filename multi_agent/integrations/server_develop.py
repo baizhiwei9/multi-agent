@@ -34,6 +34,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -51,8 +52,15 @@ MAX_ROUNDS = 8
 
 #: 复制仓库时跳过的目录/文件；`.env` 等敏感文件不进入工作副本
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", "out",
-             ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"}
-SKIP_FILE_PATTERNS = (".env", ".env.", "id_rsa", "id_ed25519", ".pem", ".key")
+             ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build",
+             ".secrets"}
+# 前缀匹配（`.env`、`.env.local`、`id_rsa`）与后缀匹配（`server.key`、`cert.pem`）
+# 必须分开，否则 `startswith(".key")` 匹配不到 `server.key`。
+SKIP_FILE_PREFIXES = (".env", "id_rsa", "id_ed25519")
+SKIP_FILE_SUFFIXES = (".pem", ".key")
+SKIP_FILE_NAMES = {"llm.local.json"}
+# 兼容旧引用：保留合并后的模式元组（按前缀语义），新代码用上下面的显式判断。
+SKIP_FILE_PATTERNS = SKIP_FILE_PREFIXES + SKIP_FILE_SUFFIXES
 
 SUPERVISOR_SYSTEM = """# Server Develop · 开发经理（Supervisor）
 
@@ -117,15 +125,47 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_sensitive_name(name: str) -> bool:
+    """敏感文件/目录判断：前缀、后缀与精确文件名分开匹配。"""
+    if name in SKIP_DIRS or name in SKIP_FILE_NAMES:
+        return True
+    if any(name == p or name.startswith(p) for p in SKIP_FILE_PREFIXES):
+        return True
+    return any(name.endswith(p) for p in SKIP_FILE_SUFFIXES)
+
+
+def _is_sensitive_rel(rel: Path) -> bool:
+    return any(_is_sensitive_name(part) for part in rel.parts)
+
+
 def _ignore_for_copy(_dir: str, names: Sequence[str]) -> set:
-    ignored = set()
-    for name in names:
-        if name in SKIP_DIRS:
-            ignored.add(name)
+    return {name for name in names if _is_sensitive_name(name)}
+
+
+def _source_files_for_copy(src: Path) -> Optional[List[Path]]:
+    """取源仓库应复制的文件（已跟踪 + 未忽略的未跟踪文件，遵循 .gitignore）。
+
+    非 git 仓库或命令失败时返回 None，由调用方回退到目录遍历。
+    """
+    probe = _git(src, "rev-parse", "--is-inside-work-tree")
+    if probe.returncode != 0 or (probe.stdout or "").strip() != "true":
+        return None
+    proc = _git(src, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+    if proc.returncode != 0:
+        return None
+    files: List[Path] = []
+    for raw in (proc.stdout or "").split("\0"):
+        if not raw:
             continue
-        if any(name == p or name.startswith(p) for p in SKIP_FILE_PATTERNS):
-            ignored.add(name)
-    return ignored
+        rel = Path(raw)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        if _is_sensitive_rel(rel):
+            continue
+        p = src / rel
+        if p.is_file() and not p.is_symlink():
+            files.append(rel)
+    return files
 
 
 def _git(repo: Path, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
@@ -145,8 +185,16 @@ def prepare_repo(source_repo: str, work_repo: str) -> Dict[str, Any]:
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.copytree(src, dst, ignore=_ignore_for_copy)
-    except OSError as exc:
+        allowed = _source_files_for_copy(src)
+        if allowed is None:
+            shutil.copytree(src, dst, ignore=_ignore_for_copy)
+        else:
+            dst.mkdir(parents=True, exist_ok=True)
+            for rel in allowed:
+                target = dst / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / rel, target)
+    except (OSError, shutil.Error) as exc:
         return {"ok": False, "error": f"复制仓库失败：{type(exc).__name__}: {exc}"}
     # 评审的 workspace 模式要求仓库是 git 仓库；给副本建一个基线 commit。
     for args in (("init", "-q"), ("config", "user.email", "server-develop@local"),
@@ -156,7 +204,10 @@ def prepare_repo(source_repo: str, work_repo: str) -> Dict[str, Any]:
         if proc.returncode != 0:
             return {"ok": False, "error": "准备 git 基线失败：" +
                     _short(proc.stderr or proc.stdout, 1000)}
-    return {"ok": True, "source_repo": str(src.resolve()), "work_repo": str(dst.resolve())}
+    rev = _git(dst, "rev-parse", "HEAD")
+    baseline_sha = (rev.stdout or "").strip() if rev.returncode == 0 else ""
+    return {"ok": True, "source_repo": str(src.resolve()),
+            "work_repo": str(dst.resolve()), "baseline_sha": baseline_sha}
 
 
 def changed_files(repo: Path) -> List[Dict[str, str]]:
@@ -175,15 +226,19 @@ def changed_files(repo: Path) -> List[Dict[str, str]]:
     return rows
 
 
-def _review(repo: Path, round_dir: Path) -> Dict[str, Any]:
-    """调用 code-review 技能对应的确定性实现（只审本次工作区改动）。"""
-    res = REVIEW.review({
+def _review(repo: Path, round_dir: Path,
+            baseline_sha: str = "") -> Dict[str, Any]:
+    """调用 code-review 技能对应的确定性实现（审相对初始基线的累计改动）。"""
+    params: Dict[str, Any] = {
         "repo_root": str(repo),
         "mode": "workspace",
         # 在面板的后台线程里跑；显式 thread 避免线程里再起 spawn 进程池。
         "executor": "thread",
         "concurrency": 2,
-    })
+    }
+    if baseline_sha:
+        params["base"] = baseline_sha
+    res = REVIEW.review(params)
     round_dir.mkdir(parents=True, exist_ok=True)
     path = round_dir / "code_review.json"
     path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -433,10 +488,16 @@ class TicketDeveloper:
 
 def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
     """评审+测试通过后出发布包：最终补丁、报告、manifest、证据文件。"""
+    _git(repo, "add", "-A")
+    # 打包前先扫密钥：命中即拒绝，不能先写补丁/报告/证据到 release 目录。
+    scan = _scan_release_secrets(repo)
+    if not scan.get("ok"):
+        raise RuntimeError("密钥扫描未通过，拒绝打包：" +
+                           _short(scan.get("output") or "", 2000))
     release = out_dir / "release"
     release.mkdir(parents=True, exist_ok=True)
-    _git(repo, "add", "-A")
-    patch_proc = _git(repo, "diff", "--cached", "HEAD", "--binary")
+    baseline = str(run.get("baseline_sha") or "") or "HEAD"
+    patch_proc = _git(repo, "diff", "--cached", baseline, "--binary")
     patch = patch_proc.stdout or ""
     patch_path = release / "patch.diff"
     patch_path.write_text(patch, encoding="utf-8")
@@ -446,6 +507,8 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("review", "test"):
         src = str((last_round.get(key) or {}).get("artifact") or "")
         if key == "test":
+            if not src:
+                continue
             for p in (Path(src), Path(src).with_suffix(".html"),
                       Path(src).with_name("release_test_summary.json")):
                 if p.is_file():
@@ -539,10 +602,8 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
     usage = _bundle_usage(run, review, test)
     try:
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for path in sorted(repo.rglob("*")):
-                rel = path.relative_to(repo)
-                if any(part in SKIP_DIRS for part in rel.parts):
-                    continue
+            for rel in _packaged_files(repo):
+                path = repo / rel
                 if path.is_file():
                     zf.write(path, "app/" + rel.as_posix())
             for path in files:
@@ -567,6 +628,38 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
         "report_markdown": _short("\n".join(lines), 12000),
         "files": [str(p) for p in files],
     }
+
+
+def _scan_release_secrets(repo: Path) -> Dict[str, Any]:
+    """在最终暂存文件上运行 scripts/scan_secrets.py（失败即拒绝打包）。"""
+    script = Path(__file__).resolve().parents[2] / "scripts" / "scan_secrets.py"
+    if not script.is_file():
+        return {"ok": False, "output": f"找不到密钥扫描脚本：{script}"}
+    proc = subprocess.run([sys.executable, str(script), "--root", str(repo)],
+                          capture_output=True, text=True, timeout=120)
+    return {"ok": proc.returncode == 0,
+            "output": (proc.stdout or "") + (proc.stderr or "")}
+
+
+def _packaged_files(repo: Path) -> List[Path]:
+    """发布包 app/ 的文件集合：git 已跟踪/未忽略文件，过滤敏感路径。"""
+    proc = _git(repo, "ls-files", "-z")
+    if proc.returncode == 0 and (proc.stdout or "").strip():
+        out: List[Path] = []
+        for raw in proc.stdout.split("\0"):
+            if not raw:
+                continue
+            rel = Path(raw)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            if _is_sensitive_rel(rel):
+                continue
+            if (repo / rel).is_file():
+                out.append(rel)
+        return sorted(out)
+    return sorted(
+        p.relative_to(repo) for p in repo.rglob("*")
+        if p.is_file() and not _is_sensitive_rel(p.relative_to(repo)))
 
 
 def _bundle_usage(run: Dict[str, Any], review: Dict[str, Any],
@@ -665,6 +758,7 @@ def run_server_develop(
         emit()
         return run
     run["work_repo"] = prep["work_repo"]
+    run["baseline_sha"] = str(prep.get("baseline_sha") or "")
     run.update({"status": "running", "phase": "starting"})
     emit()
     developer: Any = None
@@ -742,7 +836,8 @@ def run_server_develop(
                 break
             run["phase"] = "review"
             emit()
-            review = _review(work_repo, round_dir)
+            review = _review(work_repo, round_dir,
+                             str(run.get("baseline_sha") or ""))
             round_rec["review"] = review
             run["phase"] = "test"
             emit()

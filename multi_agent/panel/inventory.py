@@ -23,7 +23,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import quote, urljoin
 
 from .costs import collect_cost
@@ -527,13 +527,14 @@ class PanelState:
             prof = self.profile
             activities = self._activity_rows(hub.get("tasks") or [])
             latest_root = ""
-            for t in sorted(hub.get("tasks") or [],
+            owned_hub_tasks = self._owned_hub_tasks(hub.get("tasks") or [])
+            for t in sorted(owned_hub_tasks,
                             key=lambda x: float(x.get("created") or 0), reverse=True):
                 params = t.get("params") if isinstance(t.get("params"), dict) else {}
                 if params.get("_round") and not params.get("_parent"):
                     latest_root = str(t.get("id") or "")
                     break
-            task_ids = {str(t.get("id")) for t in hub.get("tasks") or [] if t.get("id")}
+            task_ids = {str(t.get("id")) for t in owned_hub_tasks if t.get("id")}
             task_ids.update(str(t.get("hub_task")) for t in self._tasks
                             if t.get("hub_task"))
             cost = collect_cost(app_name=prof.name, roles=prof.roles.keys(),
@@ -864,9 +865,25 @@ class PanelState:
                 return None
             return files[idx][2]
 
+    def _task_owned_by_profile(self, task: Dict[str, Any]) -> bool:
+        """Hub 任务是否属于当前面板/公司：优先 params._app，缺省按公司前缀兜底。"""
+        params = task.get("params") if isinstance(task.get("params"), dict) else {}
+        app = str(params.get("_app") or "").strip()
+        cap = str(task.get("capability") or "")
+        if app:
+            return app == str(self.profile.name)
+        if str(getattr(self.profile, "kind", "") or "") in ("company", "park"):
+            return cap.startswith(str(self.profile.name) + "/")
+        # 旧任务没有 _app：静态 app 面板沿用历史行为（保留测试/旧任务可见性）；
+        # 公司/园区面板上面已按本公司 capability 前缀隔离。
+        return True
+
+    def _owned_hub_tasks(self, tasks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [t for t in tasks or [] if self._task_owned_by_profile(t)]
+
     def _busy_by_role(self, hub: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         busy: Dict[str, Dict[str, Any]] = {}
-        for t in hub.get("tasks") or []:
+        for t in self._owned_hub_tasks(hub.get("tasks") or []):
             if t.get("state") in TERMINAL:
                 continue
             cap = t.get("capability")
@@ -1033,6 +1050,7 @@ class PanelState:
 
     def _activity_rows(self, hub_tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Hub 历史任务 + 本面板本地任务，按角色活动合并（同一条 Hub 任务只出现一次）。"""
+        hub_tasks = self._owned_hub_tasks(hub_tasks)
         hub_ids = {str(t.get("id")) for t in hub_tasks if t.get("id")}
         rows: List[Dict[str, Any]] = []
         for t in hub_tasks:
@@ -1251,6 +1269,12 @@ class PanelState:
         role_name = str(role_name or "").strip()
         action = str(action or "").strip()
         model_kind = str(model_kind or "").strip().lower()
+        if str(getattr(self.profile, "kind", "") or "") in ("company", "park"):
+            own_prefix = str(self.profile.name) + "/"
+            if not role_name.startswith(own_prefix):
+                return {"ok": False, "code": "role_missing",
+                        "error": (f"角色 {role_name!r} 不属于当前公司/部门 "
+                                  f"{self.profile.name!r}（需要 {own_prefix} 前缀）")}
         if model_kind and model_kind not in ("judge", "think"):
             return {"ok": False, "code": "bad_request",
                     "error": "model_kind 只能是 judge / think"}
@@ -1379,6 +1403,12 @@ class PanelState:
             actions = [a.strip() for a in actions.split(",") if a.strip()]
         if not name or not agent_id:
             return {"ok": False, "code": "bad_request", "error": "需要 name 与 agent"}
+        if str(getattr(self.profile, "kind", "") or "") in ("company", "park"):
+            own_prefix = str(self.profile.name) + "/"
+            if not name.startswith(own_prefix):
+                return {"ok": False, "code": "bad_request",
+                        "error": (f"公司/部门角色必须带本公司前缀 {own_prefix}，"
+                                  f"收到 {name!r}")}
         if name in self.profile.roles:
             return {"ok": False, "code": "role_exists", "error": f"角色已存在：{name!r}"}
         if agent_id not in self.profile.agents:

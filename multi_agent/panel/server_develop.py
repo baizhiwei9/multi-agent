@@ -65,6 +65,29 @@ class ServerDevelopManager:
         default_repo = repo_root / "examples" / "server_develop" / "fixture" / "repo"
         default_ticket = repo_root / "examples" / "server_develop" / "fixture" / "ticket.json"
         self.source_repo = _resolve_path(raw.get("repo_root") or default_repo, self._bases)
+        # repo_root 白名单：默认 workspace 父目录与框架仓库根，配置可追加；
+        # 所有 HTTP 传入的 repo_root 都必须 resolve 后落在允许根内（防符号链接逃逸）。
+        allowed_raw = raw.get("allowed_repo_roots")
+        if isinstance(allowed_raw, str):
+            allowed_raw = [allowed_raw]
+        elif not isinstance(allowed_raw, (list, tuple)):
+            allowed_raw = []
+        allowed_roots: List[Path] = []
+        for item in list(allowed_raw) + [ws_path.parent, repo_root]:
+            if not str(item or "").strip():
+                continue
+            try:
+                candidate = _resolve_path(item, self._bases)
+                if candidate is not None and candidate.exists():
+                    allowed_roots.append(candidate.resolve())
+            except OSError:
+                continue
+        if self.source_repo is not None and self.source_repo.exists():
+            allowed_roots.append(self.source_repo.resolve())
+        self._allowed_repo_roots: List[Path] = []
+        for root in allowed_roots:
+            if root not in self._allowed_repo_roots:
+                self._allowed_repo_roots.append(root)
         self.demo_ticket = _resolve_path(raw.get("demo_ticket") or default_ticket, self._bases)
         self.work_root = _resolve_path(
             raw.get("work_root") or (ws_path.parent / "server-develop"), self._bases)
@@ -185,12 +208,50 @@ class ServerDevelopManager:
             return {"ok": False, "error": "示例补丁里没有 edits"}
         return {"ok": True, "ticket": ticket, "edits": edits}
 
+    def _repo_path_allowed(self, resolved: Path) -> bool:
+        for root in self._allowed_repo_roots:
+            if resolved == root or root in resolved.parents:
+                return True
+        return False
+
+    def _resolve_repo_input(self, raw: Any) -> tuple[Optional[Path], str]:
+        """把 repo_root 输入解析成受信任目录：不允许越出允许根或符号链接逃逸。"""
+        text = str(raw or "").strip()
+        if not text:
+            if self.source_repo is None:
+                return None, "未配置仓库目录"
+            try:
+                resolved = self.source_repo.expanduser().resolve(strict=True)
+            except OSError:
+                return None, f"仓库目录不存在：{self.source_repo}"
+            if not resolved.is_dir():
+                return None, f"仓库目录不存在：{self.source_repo}"
+            if not self._repo_path_allowed(resolved):
+                return None, f"仓库路径不在允许根内：{self.source_repo}"
+            return resolved, ""
+        p = Path(text).expanduser()
+        candidates = [p] if p.is_absolute() else [base / p for base in self._bases]
+        existing: List[Path] = []
+        for cand in candidates:
+            try:
+                if cand.exists():
+                    resolved = cand.resolve(strict=True)
+                    if resolved.is_dir():
+                        existing.append(resolved)
+            except OSError:
+                continue
+        if not existing:
+            return None, f"仓库目录不存在：{text}"
+        for resolved in existing:
+            if self._repo_path_allowed(resolved):
+                return resolved, ""
+        return None, f"仓库路径不在允许根内：{text}（允许根：{self._allowed_repo_roots}）"
+
     def preflight(self, requirement: str = "", repo_root: str = "",
                   *, include_dsh: bool = True) -> Dict[str, Any]:
-        src_raw = str(repo_root or "").strip() or str(self.source_repo or "")
-        src = Path(src_raw).expanduser()
-        if not src.is_dir():
-            return {"ok": False, "error": f"仓库目录不存在：{src_raw}", "tools": [],
+        src, err = self._resolve_repo_input(repo_root)
+        if err or src is None:
+            return {"ok": False, "error": err or "仓库目录不存在", "tools": [],
                     "missing": []}
         return SD_TOOLS.analyze(str(src), str(requirement or ""),
                                 include_dsh=include_dsh)
@@ -223,11 +284,10 @@ class ServerDevelopManager:
         requirement = str(requirement or "").strip()
         if not requirement:
             return {"ok": False, "code": "bad_request", "error": "请先写开发需求"}
-        src_raw = str(repo_root or "").strip() or str(self.source_repo or "")
-        src = Path(src_raw).expanduser()
-        if not src.is_dir():
-            return {"ok": False, "code": "repo_missing",
-                    "error": f"仓库目录不存在：{src_raw}"}
+        src, repo_err = self._resolve_repo_input(repo_root)
+        if repo_err or src is None:
+            return {"ok": False, "code": "repo_invalid",
+                    "error": repo_err or "仓库目录不存在"}
         pre = self.preflight(requirement, str(src), include_dsh=not demo)
         if pre.get("error"):
             return {"ok": False, "code": "preflight_error",
