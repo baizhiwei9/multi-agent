@@ -1009,6 +1009,8 @@ pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
   <h1>{_esc(ws_info.get('title') or ws_info.get('name') or title)}</h1>
   <span class="badge">园区 {_esc(ws_info.get('name'))}</span>
   <span class="badge">入驻公司/部门 {len(apps)}</span>
+  <span style="flex:1"></span>
+  <button onclick="location.reload()">刷新</button>
 </div>
 <div class="muted">{_esc(ws_info.get('description') or '')}</div>
 {nav_html}
