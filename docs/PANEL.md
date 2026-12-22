@@ -327,6 +327,7 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 - 页面可读性：公司/部门 profile 没有固定 Agent 属正常（角色由园区资源池租用），不再提示
   “角色未归属任何 Agent”；安排工作/派活返回的编排/任务 ID 可点开看当前节点或 DAG；
   “保存模板并生成 attach 命令”只用于旧版有固定 Agent 的团队模板，不会拉起 Agent。
+  页面最前面有“正在执行”区域，列出未终态的编排和 Hub 任务并每 15 秒刷新。
 
 ## 11. 团队派活与 DAG 调用图
 

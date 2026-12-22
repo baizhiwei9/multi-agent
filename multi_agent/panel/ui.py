@@ -98,6 +98,9 @@ PANEL_HTML = r"""<!doctype html>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
 
+<h2>正在执行 <span class="count" id="runningCount"></span></h2>
+<div class="box" id="runningBox"></div>
+
 <h2>安排工作 <span class="count">给当前公司/部门输入目标或命令</span></h2>
 <div class="box">
   <div class="form">
@@ -658,6 +661,51 @@ function renderOrchestrations(d) {
   }).join("");
 }
 
+const DONE_STATES = new Set(["succeeded", "failed", "cancelled", "canceled",
+                             "timeout", "expired", "partial", "degraded", "planned"]);
+const stateIsActive = s => !!s && !DONE_STATES.has(String(s));
+function renderRunning(d) {
+  const box = $("runningBox");
+  if (!box) return;
+  const runs = (d.orchestrations || []).filter(r => stateIsActive(r.state)).slice().reverse();
+  const tasks = (d.activity || []).filter(a => stateIsActive(a.state));
+  $("runningCount").textContent = `${runs.length} 个编排 · ${tasks.length} 个任务`;
+  let html = "";
+  if (runs.length) {
+    html += '<div class="sub muted">正在跑的编排（每 15 秒自动刷新；点编排 ID 查看节点状态）：</div>';
+    html += runs.map(r => {
+      const nodes = (r.plan && r.plan.nodes) || [];
+      const current = nodes.map(n => {
+        const s = ((r.nodes || {})[n.id] || {});
+        return {n, st: s.state || "pending", err: s.error || ""};
+      }).filter(x => stateIsActive(x.st));
+      const currentHtml = current.length
+        ? current.slice(0, 4).map(x => `<span class="chip">${esc(x.n.id)} · ${esc(x.st)}</span>`).join(" ")
+        : '<span class="muted">等待节点状态</span>';
+      return `<div class="card" style="margin-top:6px">
+        <h3><a href="#${esc(r.id)}">${esc(r.goal || r.id)}</a>
+          <code class="muted">${esc(r.id)}</code>
+          <span class="chip">${esc(r.state || "")}</span>
+          ${r.plan_degraded ? `<span class="warn">降级规划</span>` : ""}</h3>
+        <div class="sub">当前节点：${currentHtml}
+          ${r.error ? ` · <span class="bad">${esc(r.error)}</span>` : ""}</div>
+      </div>`;
+    }).join("");
+  }
+  if (tasks.length) {
+    const rows = tasks.slice(0, 8).map(a => `<tr>
+      <td class="mono"><a href="javascript:void(0)" onclick="openTask('${esc(a.id)}')">${esc(a.id)}</a></td>
+      <td><code>${esc(a.role || "")}/${esc(a.action || "")}</code></td>
+      <td><code>${esc(a.agent_id || "")}</code></td>
+      <td>${esc(a.state || "")}</td>
+      <td class="muted">${esc(a.summary || a.error || "")}</td>
+      <td class="muted">${esc(a.source || "")}</td></tr>`).join("");
+    html += `<table style="margin-top:8px"><thead><tr><th>正在执行的任务</th><th>角色/动作</th>
+      <th>Agent</th><th>状态</th><th>最近信息</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  box.innerHTML = html || '<div class="muted">当前没有正在执行的任务。提交工作后，这里会出现在最前面，并每 15 秒自动刷新；点任务 ID 看 DAG，点编排 ID 看节点执行详情。</div>';
+}
+
 function closeDag() { $("dagModal").style.display = "none"; }
 async function openTask(id) {
   try {
@@ -805,7 +853,7 @@ async function load() {
     ]);
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderHubForm(d.hub || {}); renderTeams(t);
-    renderLiveAgents(d);
+    renderRunning(d); renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
     renderOrchestrations(d); renderTables(d); renderModes();

@@ -339,6 +339,7 @@ def test_panel_base_path_serves_links_and_work_entry(tmp_path, monkeypatch):
         with urllib.request.urlopen(srv.url + "/akpark/?app=app1", timeout=5) as r:  # noqa: S310
             app_page = r.read().decode()
         assert "安排工作" in app_page and 'id="quickGoal"' in app_page
+        assert 'id="runningBox"' in app_page and "正在执行" in app_page
         assert 'const BASE = "/akpark"' in app_page
         with urllib.request.urlopen(srv.url + "/akpark/api/workspace", timeout=5) as r:  # noqa: S310
             data = json.loads(r.read().decode())
