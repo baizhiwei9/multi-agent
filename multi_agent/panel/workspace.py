@@ -18,6 +18,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,8 @@ except ImportError:  # pragma: no cover
 
 from .inventory import HubProbe, PanelState
 from .profile import ProfileError, load_profile
+
+RESOURCE_ROLE = "park/resource"
 
 
 class WorkspaceError(ValueError):
@@ -53,6 +56,7 @@ class Workspace:
     source: str = ""
     companies_dir: str = ""
     apps: List[AppSpec] = field(default_factory=list)
+    server_develop: Dict[str, Any] = field(default_factory=dict)
 
 
 def _resolve_path(raw: str, workspace_dir: Path) -> Path:
@@ -94,6 +98,15 @@ def load_workspace(path: str) -> Workspace:
         companies_dir=str((src.parent / str(
             raw.get("companies_dir") or raw.get("parks_dir") or "companies")).resolve()),
     )
+    sd_raw = raw.get("server_develop")
+    if sd_raw is False:
+        ws.server_develop = {"enabled": False}
+    elif sd_raw in (None, True):
+        ws.server_develop = {}
+    elif isinstance(sd_raw, dict):
+        ws.server_develop = dict(sd_raw)
+    else:
+        raise WorkspaceError("server_develop 应为映射或布尔值")
     seen: set = set()
     for item in apps_raw:
         if not isinstance(item, dict):
@@ -124,6 +137,8 @@ class WorkspaceState:
     def __init__(self, workspace_path: str, *, offline: bool = False):
         self.workspace = load_workspace(workspace_path)
         self.offline = bool(offline)
+        self._server_develop_manager = None
+        self._server_develop_lock = threading.RLock()
         self.apps: Dict[str, PanelState] = {}
         for app in self.workspace.apps:
             hub = HubProbe("", offline=True) if offline else None
@@ -324,6 +339,95 @@ class WorkspaceState:
                     "results": results}
         return {"ok": True, "agent_id": agent_id, "results": results}
 
+    def _hub_for_resources(self) -> Optional[HubProbe]:
+        for st in self.apps.values():
+            if getattr(st.hub, "configured", False):
+                return st.hub
+        return None
+
+    def _resources(self) -> List[Dict[str, Any]]:
+        rows = []
+        for agent in (self.snapshot().get("live_agents") or []):
+            if RESOURCE_ROLE in (agent.get("roles") or []):
+                rows.append(agent)
+        return rows
+
+    def lease_resource(self, company_id: str, agent_id: str = "") -> Dict[str, Any]:
+        """公司/部门申请一台空闲 Agent；系统默认绑定该公司的全部角色。"""
+        company_id = str(company_id or "").strip()
+        if company_id not in self.apps:
+            return {"ok": False, "code": "company_missing",
+                    "error": f"没有这个公司/部门：{company_id!r}"}
+        resources = self._resources()
+        if not resources:
+            return {"ok": False, "code": "no_resource",
+                    "error": "园区还没有公共 Agent 资源（先启动 resource 资源）"}
+        target = None
+        if agent_id:
+            target = next((a for a in resources if a.get("id") == agent_id), None)
+            if target is None:
+                return {"ok": False, "code": "resource_missing",
+                        "error": f"没有这个 Agent 资源：{agent_id!r}"}
+            if target.get("companies"):
+                return {"ok": False, "code": "resource_busy",
+                        "error": f"Agent {agent_id} 仍绑定 {target.get('companies')}，"
+                                 "全部员工释放后才能借给下一个公司/部门"}
+            if int(target.get("in_use") or 0) > 0:
+                return {"ok": False, "code": "resource_busy",
+                        "error": f"Agent {agent_id} 还有任务在占用，不能申请"}
+        else:
+            idle = [a for a in resources
+                    if a.get("alive") and not a.get("companies")
+                    and int(a.get("in_use") or 0) == 0
+                    and int(a.get("available_slots") or 0) > 0]
+            if not idle:
+                return {"ok": False, "code": "no_idle_resource",
+                        "error": "没有空闲 Agent 资源；等当前占用释放后再申请"}
+            target = idle[0]
+        target_id = str(target.get("id") or "")
+        hub = self._hub_for_resources()
+        if hub is None:
+            return {"ok": False, "code": "hub_missing", "error": "没有接通 Hub"}
+        try:
+            task = hub.submit(RESOURCE_ROLE, "lease",
+                              {"company_id": company_id}, agent_id=target_id)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "lease_failed",
+                    "error": f"申请失败：{type(e).__name__}: {e}"}
+        return {"ok": True, "agent_id": target_id, "company_id": company_id,
+                "task": task, "note": "已申请空闲 Agent；系统会绑定该公司的全部角色"}
+
+    def release_resource(self, agent_id: str, company_id: str = "") -> Dict[str, Any]:
+        """资源占用全部释放后，把整台 Agent 还回园区空闲池。"""
+        agent_id = str(agent_id or "").strip()
+        if not agent_id:
+            return {"ok": False, "code": "bad_request", "error": "需要 agent_id"}
+        target = next((a for a in self._resources() if a.get("id") == agent_id), None)
+        if target is None:
+            return {"ok": False, "code": "resource_missing",
+                    "error": f"没有这个 Agent 资源：{agent_id!r}"}
+        companies = list(target.get("companies") or [])
+        if not companies:
+            return {"ok": True, "agent_id": agent_id, "already_idle": True}
+        if company_id and company_id not in companies:
+            return {"ok": False, "code": "resource_mismatch",
+                    "error": f"Agent {agent_id} 当前服务 {companies}，不是 {company_id}"}
+        if int(target.get("in_use") or 0) > 0:
+            return {"ok": False, "code": "resource_busy",
+                    "error": f"Agent {agent_id} 还有员工占用（in_use="
+                             f"{target.get('in_use')}），全部释放后才能回池"}
+        hub = self._hub_for_resources()
+        if hub is None:
+            return {"ok": False, "code": "hub_missing", "error": "没有接通 Hub"}
+        try:
+            task = hub.submit(RESOURCE_ROLE, "release",
+                              {"company_id": company_id}, agent_id=agent_id)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "release_failed",
+                    "error": f"释放失败：{type(e).__name__}: {e}"}
+        return {"ok": True, "agent_id": agent_id, "task": task,
+                "note": "释放命令已发给 Agent；它会解除公司角色并回空闲池"}
+
     def _companies_summary(self) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         for app in self.workspace.apps:
@@ -492,11 +596,31 @@ class WorkspaceState:
             "workspace": {"name": self.workspace.name, "title": self.workspace.title,
                           "description": self.workspace.description,
                           "source": self.workspace.source, "offline": self.offline,
-                          "companies_dir": str(self.companies_dir)},
+                          "companies_dir": str(self.companies_dir),
+                          "server_develop": {
+                              "enabled": self.server_develop_enabled,
+                              "title": str(self.workspace.server_develop.get("title")
+                                           or "Server Develop"),
+                          }},
             "apps": apps,
             "counts": totals,
             "live_agents": list(live.values()),
         }
+
+    @property
+    def server_develop_enabled(self) -> bool:
+        return bool(self.workspace.server_develop.get("enabled", True))
+
+    def server_develop_manager(self):
+        """惰性创建 Server Develop 管理器；管理操作与运行记录落盘在其 work_root。"""
+        with self._server_develop_lock:
+            if self._server_develop_manager is None:
+                from .server_develop import ServerDevelopManager
+
+                self._server_develop_manager = ServerDevelopManager(
+                    workspace_source=self.workspace.source,
+                    config=self.workspace.server_develop)
+            return self._server_develop_manager
 
 
 def _esc(value: Any) -> str:
@@ -526,9 +650,11 @@ def _money(value: Any, code: str = "CNY") -> str:
 
 def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                         token: Optional[str] = None,
-                        title: str = "园区管理台 · Multi-Agent") -> str:
+                        title: str = "园区管理台 · Multi-Agent",
+                        base_path: str = "") -> str:
     """把 workspace 快照渲染成一张页面（服务端首页；也可直接做离线快照）。"""
     ws_info = ws.get("workspace") or {}
+    base = str(base_path or "").rstrip("/")
     apps = ws.get("apps") or []
     cards: List[str] = []
     for app in apps:
@@ -553,9 +679,9 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
                 f"<td class='muted'>{_esc(act.get('summary') or act.get('error') or '')}</td>"
                 f"<td>{_money(role_cost.get(str(role.get('name')), 0), cost.get('currency'))}</td>"
                 "</tr>")
-        link = (f'<a href="/?app={_esc(pid)}&token={_esc(token)}">进入这个部门 →</a>'
+        link = (f'<a href="{base}/?app={_esc(pid)}&token={_esc(token)}">进入这个部门 →</a>'
                 if links and token else
-                (f'<a href="/?app={_esc(pid)}">进入这个部门 →</a>' if links else ""))
+                (f'<a href="{base}/?app={_esc(pid)}">进入这个部门 →</a>' if links else ""))
         cards.append(
             "<section class='card'>"
             f"<h2>{_esc(app.get('title') or pid)} "
@@ -582,17 +708,37 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             + "</tbody></table></div></section>"
         )
     body = "".join(cards) or "<div class='muted'>园区里还没有入驻公司/部门</div>"
-    company_options = "".join(
-        f'<option value="{_esc(a.get("id"))}">{_esc(a.get("title") or a.get("id"))}</option>'
-        for a in apps)
     nav_html = ""
+    sd_info = ws_info.get("server_develop") or {}
+    sd_enabled = bool(sd_info.get("enabled", True))
+    sd_title = str(sd_info.get("title") or "Server Develop")
+    sd_link = ""
+    sd_card = ""
     if links:
+        company_links = " ".join(
+            f'<a class="navlink" href="{base}/?app={_esc(a.get("id"))}'
+            f'{("&token=" + _esc(token)) if token else ""}">'
+            f'{_esc(a.get("title") or a.get("id"))}</a>'
+            for a in apps)
+        if sd_enabled:
+            sd_link = (f'<a class="navlink" href="{base}/server-develop'
+                       f'{"?token=" + _esc(token) if token else ""}">{_esc(sd_title)}</a>')
+            sd_card = (
+                "<section class='card' id='serverDevelop'>"
+                f"<h2>{_esc(sd_title)} <span class='badge'>开发 → 代码评审 → 测试 → 发布</span></h2>"
+                "<div class='muted'>在输入框写开发需求，DSH harness 在隔离副本中开发；"
+                "随后调用 code-review 与 test-gate，发现问题打回同一个会话继续修，"
+                "评审和测试都通过后生成发布包。</div>"
+                f"<div style='margin-top:8px'><a href='{base}/server-develop"
+                f'{"?token=" + _esc(token) if token else ""}>进入 Server Develop →</a></div>'
+                "</section>")
         nav_html = (
             "<div class='companynav'>"
-            "<b>切换公司/部门</b> "
-            f"<select id='companySwitch' onchange=\"switchCompany(this.value)\">"
-            f"<option value=''>— 园区管理台 —</option>{company_options}</select> "
-            f"<a href='/api/workspace{('?token=' + _esc(token)) if token else ''}' target='_blank'>公共资源 JSON</a>"
+            "<b>切换公司/部门：</b> "
+            f"{company_links} "
+            f"{sd_link} "
+            f"<a href='{base}/api/workspace{('?token=' + _esc(token)) if token else ''}' target='_blank'>公共资源 JSON</a>"
+            f" · <a href='#registration'>登记入口</a>"
             "</div>")
     live = ws.get("live_agents") or []
     pool_rows = []
@@ -600,6 +746,7 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
         aid = str(agent.get("id") or "")
         roles = agent.get("roles") or []
         companies = agent.get("companies") or []
+        is_resource = RESOURCE_ROLE in roles
         role_badges = " ".join(
             f"<span class='badge'>{_esc(r)}</span>" for r in roles) or "-"
         st = (f"<span class='badge ok'>在线 · 可用 {_esc(agent.get('available_slots'))}/"
@@ -607,6 +754,14 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
               else "<span class='badge bad'>离线</span>")
         remove = (f"<button onclick=\"removeAgent('{_esc(aid)}')\">移除</button>"
                   if links else "")
+        resource_actions = ""
+        if is_resource:
+            if companies:
+                resource_actions = (f"<button onclick=\"releaseResource('{_esc(aid)}')\">"
+                                    "释放</button> ")
+            else:
+                st = "<span class='badge ok'>空闲资源</span>"
+                resource_actions = "<span class='badge ok'>空闲</span> "
         pool_rows.append(
             "<tr>"
             f"<td><b>{_esc(agent.get('title') or aid)}</b>"
@@ -616,7 +771,7 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             f"{(' · ' + _esc(agent.get('model_kind'))) if agent.get('model_kind') else ''}</td>"
             f"<td>{_esc(agent.get('in_use'))}/{_esc(agent.get('slots'))}</td>"
             f"<td>{st}<div class='muted'>公司/部门：{_esc('、'.join(companies) or '-')}</div></td>"
-            f"<td>{remove}</td>"
+            f"<td>{resource_actions}{remove}</td>"
             "</tr>")
     pool_html = (
         "<section class='card' id='pool'>"
@@ -640,6 +795,89 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             "<span id='globalState' class='muted'></span></div>"
             "<pre id='globalResult' class='result mono' style='display:none'></pre>"
             "</section>")
+    hub_url = ""
+    for app in apps:
+        candidate = str((app.get("hub") or {}).get("url") or "")
+        if candidate:
+            hub_url = candidate
+            break
+    company_options = "".join(
+        f"<option value='{_esc(a.get('id'))}'>{_esc(a.get('title') or a.get('id'))}</option>"
+        for a in apps)
+    dept_example = json.dumps({
+        "id": "new_dept",
+        "title": "新部门",
+        "roles": [
+            {"name": "planner", "title": "规划", "actions": ["plan"], "model": "think"},
+            {"name": "logger", "title": "日志", "actions": ["record"], "model": "judge"},
+        ],
+    }, ensure_ascii=False)
+    hub_warning = ""
+    if not hub_url:
+        hub_warning = "当前还没有接通 Hub；远程 Agent 无法登记。"
+    elif "127.0.0.1" in hub_url or "localhost" in hub_url:
+        hub_warning = ("当前 Hub 地址是本机回环地址，远程机器访问不到；远程登记前需要把 Hub "
+                       "暴露成它可达的地址（公网隧道或内网可达端口），再填到下面。")
+    registration_html = ""
+    if links:
+        registration_html = f"""
+<h2 id="registration">登记入口 <span class="count">两种：部门整队登记 / 远程 Agent 登记</span></h2>
+<div class="reg-grid">
+  <section class="card" id="deptRegister">
+    <h2>部门登记 <span class="badge">整队入驻 · 本机 Agent 资源</span></h2>
+    <div class="muted">把一个部门的<strong>整个团队</strong>登记进园区：<code>roles</code> 里写全部角色（员工）。
+    登记后系统自动从本机空闲 Agent 资源池申请 1 台并绑定全部角色；不需要远程机器。</div>
+    <textarea id="deptManifest" rows="8" placeholder="{_esc(dept_example)}"></textarea>
+    <div style="margin:6px 0">
+      <label><input type="checkbox" id="deptAutoLease" checked> 登记成功后自动申请一台本机空闲 Agent 资源</label>
+    </div>
+    <button class="primary" onclick="registerDepartment()">登记整个部门</button>
+    <span class="muted" id="deptRegisterState"></span>
+    <div class="sub muted">字段：<code>id</code>、<code>title</code>、<code>roles</code>；每个角色至少
+    <code>name</code>/<code>actions</code>，可带 <code>title</code>、<code>model</code>。也可在 AK 侧用
+    <code>shared.companies move-in</code> 提交同一份部门清单。</div>
+  </section>
+  <section class="card" id="agentRegister">
+    <h2>远程 Agent 登记 <span class="badge">它在远程机器主动出站注册</span></h2>
+    <div class="muted"><strong>当前本机 Agent</strong>（<code>agent-*</code>、<code>resource-*</code>）是
+    <strong>AK Python 角色 Agent + DeepSeek</strong>（经 DSH 模型桥），不是 DSH 子 Agent，也不是 Claude/Codex。
+    远程 Agent <strong>不是从面板拉进来</strong>；要在它所在机器执行登记命令，让它主动连接 Hub。
+    远程集群就是每个实例用一个唯一的 Agent 名字/ID 重复登记。</div>
+    <div class="reg-form">
+      <label>Agent 名字（唯一 ID）<input id="remoteAgentId" value="remote-1"></label>
+      <label>资源类型 / 运行时<select id="remoteAgentType" onchange="remoteTypeChanged()">
+        <option value="ak">AK Python（DeepSeek / DSH 桥）</option>
+        <option value="dsh">DSH（DeepSeek Harness）</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+        <option value="openclaw">OpenClaw（龙虾）</option>
+        <option value="hermes">Hermes</option>
+      </select></label>
+      <label id="remoteModeWrap">登记方式（AK Python）<select id="remoteAgentMode" onchange="remoteModeChanged()">
+        <option value="resource">空闲资源（推荐）</option>
+        <option value="serve">直接服务一个部门</option>
+      </select></label>
+      <label id="remoteCompanyWrap" hidden>直接服务部门<select id="remoteCompany">{company_options}</select></label>
+      <label>槽位<input id="remoteAgentSlots" type="number" min="1" value="1"></label>
+      <label>远程可达 Hub 地址<input id="remoteHubUrl" value="{_esc(hub_url)}" placeholder="http://..."></label>
+      <label id="remoteRolesWrap" hidden style="flex:1;min-width:220px">角色（每行一个 NAME:act1,act2[:描述]）
+        <textarea id="remoteAgentRoles" rows="2" placeholder="research_lab/research_intake:clarify"></textarea></label>
+    </div>
+    <button class="primary" onclick="genRemoteAgentCmd()">生成远程登记命令</button>
+    <button onclick="copyRemoteAgentCmd()">复制命令</button>
+    <span class="muted" id="remoteAgentState"></span>
+    <pre id="remoteAgentCmd" class="result mono">先填 Agent 名字和 Hub 地址，再点“生成远程登记命令”。</pre>
+    <div class="sub muted">AK Python 模式需要在远程机器有 AK 仓库（在仓库根目录执行）；
+    DSH / Claude / Codex 等外部运行时需要装 multi-agent 和对应 CLI，且能访问上面的 Hub 地址。
+    命令里的 Hub token 用环境变量 <code>MULTI_AGENT_TOKEN</code> 传入，不要写明文。
+    <strong>AK Python</strong> 的 <code>resource</code> 模式登记后进入空闲资源池，部门页点
+    「申请空闲 Agent 资源」即可租用；<strong>DSH / Claude / Codex 等外部运行时</strong>用
+    <code>multi-agent attach</code> 按固定角色接入，需要远程机装对应 CLI（Claude Code、Codex、DSH 等），
+    当前不会进入 AK Python 的租约池。</div>
+    <div class="sub warn">{_esc(hub_warning)}</div>
+  </section>
+</div>
+"""
     offline_banner = ""
     if ws_info.get("offline"):
         offline_banner = ("<div class='banner'>静态快照（只读）· 生成时未连 Hub，"
@@ -648,20 +886,113 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
     if links:
         script_html = """<script>
 const TOKEN = __TOKEN__;
+const BASE = __PANEL_BASE__;
 async function api(path, body) {
   const headers = {"Content-Type": "application/json"};
   if (TOKEN) headers["X-Panel-Token"] = TOKEN;
-  const r = await fetch(path, {method: "POST", headers, body: JSON.stringify(body || {})});
+  const r = await fetch((BASE || "") + path, {method: "POST", headers, body: JSON.stringify(body || {})});
   const t = await r.text();
   try { return JSON.parse(t); } catch (e) { return {ok: false, error: t}; }
 }
-function switchCompany(id) {
-  if (!id) {
-    location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
-    return;
+const $ = id => document.getElementById(id);
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+async function registerDepartment() {
+  const state = $("deptRegisterState");
+  const raw = ($("deptManifest").value || "").trim();
+  if (!raw) { state.textContent = "先粘贴部门清单 JSON"; return; }
+  let manifest;
+  try { manifest = JSON.parse(raw); }
+  catch (e) { state.textContent = "部门清单不是合法 JSON：" + e.message; return; }
+  const companyId = String(manifest.id || manifest.company_id || "").trim();
+  if (!companyId) { state.textContent = "部门清单里需要 id（或 company_id）"; return; }
+  state.textContent = "登记中…";
+  try {
+    const r = await api("/api/workspace/companies/register", manifest);
+    if (!r.ok) throw new Error(r.error || "登记失败");
+    const id = (r.company && r.company.id) || companyId;
+    let note = "已登记：" + id;
+    if ($("deptAutoLease").checked) {
+      try {
+        const lease = await api("/api/workspace/resources/lease", {company_id: id});
+        note += lease.ok
+          ? "；已申请本机 Agent 资源：" + (lease.agent_id || "")
+          : "；部门已登记，但本机资源申请失败：" + (lease.error || "没有空闲资源");
+      } catch (e) {
+        note += "；部门已登记，但本机资源申请失败：" + e.message;
+      }
+    }
+    state.textContent = note;
+    alert(note);
+    location.reload();
+  } catch (e) {
+    state.textContent = "登记失败：" + e.message;
+    alert("部门登记失败：" + e.message);
   }
-  location.href = "/?app=" + encodeURIComponent(id)
-    + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
+}
+function remoteModeChanged() {
+  const serve = $("remoteAgentType").value === "ak" && $("remoteAgentMode").value === "serve";
+  $("remoteCompanyWrap").hidden = !serve;
+}
+function remoteTypeChanged() {
+  const ak = $("remoteAgentType").value === "ak";
+  $("remoteModeWrap").hidden = !ak;
+  $("remoteRolesWrap").hidden = ak;
+  remoteModeChanged();
+}
+function genRemoteAgentCmd() {
+  const state = $("remoteAgentState");
+  const id = ($("remoteAgentId").value || "").trim();
+  const hub = ($("remoteHubUrl").value || "").trim();
+  const type = $("remoteAgentType").value;
+  const mode = $("remoteAgentMode").value;
+  const slots = Math.max(1, parseInt($("remoteAgentSlots").value || "1", 10) || 1);
+  if (!id) { state.textContent = "先填 Agent ID"; return; }
+  if (!hub) { state.textContent = "先填远程可达的 Hub 地址"; return; }
+  let cmd = "";
+  if (type === "ak") {
+    if (mode === "serve" && !$("remoteCompany").value) {
+      state.textContent = "直接服务部门时需要选择部门"; return;
+    }
+    cmd = "python -m shared.companies "
+      + (mode === "serve" ? "serve" : "resource")
+      + " --hub-url " + shellQuote(hub)
+      + " --hub-token \\"$MULTI_AGENT_TOKEN\\""
+      + " --agent-id " + shellQuote(id)
+      + " --slots " + slots
+      + " --concurrency " + slots;
+    if (mode === "serve") cmd += " --company " + shellQuote($("remoteCompany").value);
+  } else {
+    const roles = ($("remoteAgentRoles").value || "").split(/\\r?\\n/)
+      .map(s => s.trim()).filter(Boolean);
+    if (!roles.length) {
+      state.textContent = "外部运行时需要至少填一行角色（如 research_lab/research_intake:clarify）";
+      return;
+    }
+    cmd = "multi-agent attach --hub " + shellQuote(hub)
+      + " --id " + shellQuote(id)
+      + " --preset " + shellQuote(type)
+      + " --token \\"$MULTI_AGENT_TOKEN\\""
+      + " --slots " + slots
+      + " --concurrency " + slots
+      + " --label " + shellQuote("display_name=" + id)
+      + " --label " + shellQuote("runtime=" + type);
+    for (const role of roles) cmd += " --role " + shellQuote(role);
+  }
+  $("remoteAgentCmd").textContent = cmd;
+  state.textContent = "命令已生成；在远程机器执行后回到这里刷新资源池。";
+}
+async function copyRemoteAgentCmd() {
+  const state = $("remoteAgentState");
+  const text = $("remoteAgentCmd").textContent || "";
+  if (!text || text.indexOf("先填") === 0) { state.textContent = "先生成命令"; return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    state.textContent = "命令已复制";
+  } catch (e) {
+    prompt("复制下面的远程 Agent 登记命令：", text);
+  }
 }
 async function globalOrchestrate() {
   const goalEl = document.getElementById("globalGoal");
@@ -688,7 +1019,7 @@ async function globalOrchestrate() {
       + "\\n编排：" + (run.id || "-") + " / " + (run.state || "-")
       + (run.plan_reason ? "\\n规划说明：" + run.plan_reason : "");
     const link = document.createElement("a");
-    link.href = "/?app=" + encodeURIComponent(company.id || "")
+    link.href = (BASE || "") + "/?app=" + encodeURIComponent(company.id || "")
       + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
     link.textContent = "\\n进入这个部门查看编排 →";
     link.style.whiteSpace = "pre-wrap";
@@ -706,7 +1037,14 @@ async function removeAgent(id) {
   if (d.ok) { location.reload(); return; }
   alert("移除失败：" + (d.error || JSON.stringify(d)));
 }
-</script>""".replace("__TOKEN__", json.dumps(token or ""))
+async function releaseResource(id) {
+  if (!confirm("释放 " + id + " 当前绑定的公司/部门角色？\\n只有角色（员工）全部释放后才会回空闲池。")) return;
+  const d = await api("/api/workspace/resources/release", {agent_id: id});
+  if (d.ok) { location.reload(); return; }
+  alert("释放失败：" + (d.error || JSON.stringify(d)));
+}
+</script>""".replace("__TOKEN__", json.dumps(token or "")).replace(
+            "__PANEL_BASE__", json.dumps(base))
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -742,9 +1080,17 @@ button:hover {{ border-color:var(--blue); }}
 textarea {{ width:100%; box-sizing:border-box; font:inherit; padding:8px;
             border:1px solid var(--line); border-radius:8px; background:var(--card);
             color:var(--fg); }}
+.reg-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; }}
+.reg-grid .card {{ margin:0; }}
+.reg-form {{ display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; margin:8px 0; }}
+.reg-form label {{ display:flex; flex-direction:column; gap:3px; font-size:12px; color:var(--muted); }}
+.reg-form input, .reg-form select {{ font:inherit; padding:4px 6px; border:1px solid var(--line);
+                                    border-radius:6px; background:var(--card); color:var(--fg); }}
 pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
               border-radius:8px; overflow:auto; white-space:pre-wrap; font-size:12px; }}
 .companynav {{ margin:8px 0 14px; }}
+.companynav a.navlink {{ display:inline-block; margin:2px 4px 2px 0; padding:2px 9px;
+                         border:1px solid var(--line); border-radius:999px; }}
 .banner {{ position:sticky; top:0; z-index:9; background:#fff3cd; color:#5c4400;
            border-bottom:1px solid #e0c98a; padding:6px 22px; font-size:12.5px;
            margin:-18px -22px 12px; }}
@@ -755,9 +1101,13 @@ pre.result {{ margin:10px 0 0; padding:10px; border:1px solid var(--line);
   <h1>{_esc(ws_info.get('title') or ws_info.get('name') or title)}</h1>
   <span class="badge">园区 {_esc(ws_info.get('name'))}</span>
   <span class="badge">入驻公司/部门 {len(apps)}</span>
+  <span style="flex:1"></span>
+  <button onclick="location.reload()">刷新</button>
 </div>
 <div class="muted">{_esc(ws_info.get('description') or '')}</div>
 {nav_html}
+{sd_card}
+{registration_html}
 {entry_html}
 {body}
 {pool_html}

@@ -23,7 +23,7 @@ from ..integrations import llm
 from ..plan_graph import validate as validate_plan
 
 MAX_NODES = 12
-MAX_WAVES = 6
+MAX_WAVES = 8
 MAX_WIDTH = 8
 
 Planner = Callable[[str, str], Dict[str, Any]]
@@ -246,30 +246,24 @@ def _catalog_for_prompt(catalog: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _cap_tail(capability: Any) -> str:
+    return str(capability or "").rsplit("/", 1)[-1]
+
+
 PARSER_SYSTEM = """你是任务编排规划器。只输出一个 JSON 对象，不要解释、不要 markdown 代码块。
 
-把用户目标拆成可执行 DAG：
+只输出下面这些字段（服务端会自动补验收/反证/可复现字段，别再输出它们）：
 {"goal": "...", "nodes": [
-  {"id": "唯一短id", "question": "这个节点要回答/产出的可判定问题",
-   "produces": "产出物名称",
-   "capability": "能力目录里的 capability",
-   "action": "该能力下可用的 action",
-   "params": {},
-   "blocked_by": ["依赖节点id"],
-   "accept": {"key": "node_status", "op": "eq", "value": "succeeded"},
-   "refute": [{"key": "node_status", "op": "eq", "value": "failed"}],
-   "reproducibility": {"source": "hub-task", "window": "本次编排运行"},
-   "check": {"capability": "...", "action": "...", "params": {}}
-  }
+  {"id": "唯一短id", "capability": "能力目录里的 capability",
+   "action": "该能力下可用的 action", "params": {}, "blocked_by": ["依赖节点id"]}
 ]}
 
 硬规则：
 1. 只能从给定能力目录里选择 capability/action，不能编造。
 2. 依赖只能引用已有节点，不能成环；无依赖的节点会并行执行。
-3. 节点描述不要用“合理/充分/较好/适当/大概/也许/差不多/良好/不错/优秀”等模糊词。
-4. 每节点必须给 accept（指标+算子+阈值，或 expr）、非空 refute、reproducibility(source/window)。
-5. 节点数不超过 12，最多 6 层依赖，单层不超过 8 个。
-6. 任务参数尽量落到 params；并行节点依赖为空，收口节点依赖前面节点。
+3. 节点数不超过 12，最多 8 层依赖，单层不超过 8 个。
+4. params 写该能力/动作真正需要的参数；并行节点依赖为空，收口节点依赖前面节点。
+5. 只输出 JSON，node 只保留 id/capability/action/params/blocked_by，不要写 question、produces、accept、refute、reproducibility、check。
 """
 
 
@@ -358,6 +352,10 @@ def _normalize_plan(plan: Dict[str, Any], catalog: List[Dict[str, Any]]
                 errors.append(
                     f"{nid}: 能力目录里没有可派的 {cap}/{act}（可选："
                     f"{sorted({p[0] + '/' + p[1] for p in pairs})[:20]}）")
+        node["produces"] = str(node.get("produces") or f"{nid}_result")
+        if not str(node.get("question") or "").strip():
+            node["question"] = (f"执行 {cap}/{act} 并产出 {node['produces']}"
+                                if cap and act else f"产出 {node['produces']}")
         check = node.get("check")
         if not isinstance(check, dict) or not check:
             node["check"] = {"capability": cap, "action": act,
@@ -505,6 +503,17 @@ def merge_results(goal: str, plan: Dict[str, Any],
                   merger: Optional[Planner] = None) -> Dict[str, Any]:
     """收口归并：优先调归并模型；失败/降级时输出确定性汇总，不丢节点结果。"""
     goal = str(goal or "").strip()
+    # 有报告官产出的最终 markdown 时直接交付它：不要再用归并模型把一份完整
+    # 报告压缩成摘要，更不能在模型漏读节点结果时误报“未完成”。
+    for node in plan.get("nodes") or []:
+        if _cap_tail(node.get("capability")) not in ("chain_report", "report"):
+            continue
+        row = node_results.get(str(node.get("id") or "")) or {}
+        result = row.get("result")
+        markdown = result.get("markdown") if isinstance(result, dict) else ""
+        if str(markdown or "").strip():
+            return {"output": str(markdown), "source": "report_node",
+                    "degraded": False, "reason": ""}
     pieces: List[Dict[str, Any]] = []
     for node in plan.get("nodes") or []:
         nid = str(node.get("id") or "")

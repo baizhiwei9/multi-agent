@@ -1,0 +1,17 @@
+{
+  "ticket_id": "sd-1001",
+  "title": "封禁接口加鉴权并补齐登出",
+  "requirement": "给 POST /v1/player/ban 加上管理员/服务鉴权，并补齐 POST /v1/player/logout（需要鉴权）；保持登录、资料查询等现有行为和测试继续通过。",
+  "edits": [
+    {
+      "file": "server.py",
+      "find": "@route(\"POST\", \"/v1/player/ban\", auth=False)",
+      "replace": "@route(\"POST\", \"/v1/player/ban\", auth=True)"
+    },
+    {
+      "file": "server.py",
+      "find": "@route(\"POST\", \"/v1/player/ban\", auth=True)",
+      "replace": "@route(\"POST\", \"/v1/player/logout\", auth=True)\ndef logout(payload, role):\n    return {\"ok\": True}\n\n\n@route(\"POST\", \"/v1/player/ban\", auth=True)"
+    }
+  ]
+}

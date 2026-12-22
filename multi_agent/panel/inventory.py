@@ -33,6 +33,7 @@ from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
 from .teams import discover_teams, sibling_profile_paths
 
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
+ORCH_TASK_TIMEOUT_S = 300.0
 
 
 def _now() -> float:
@@ -60,6 +61,235 @@ def _result_summary(result: Any, limit: int = 180) -> str:
     if isinstance(result, list):
         return f"{len(result)} 项"
     return str(result or "")[:limit]
+
+
+_ARTIFACT_SUFFIXES = {
+    ".md", ".markdown", ".txt", ".html", ".htm", ".pdf", ".png", ".jpg",
+    ".jpeg", ".webp", ".gif", ".csv", ".json", ".xlsx", ".xls", ".docx",
+    ".pptx", ".zip",
+}
+
+
+def _artifact_roots() -> List[Path]:
+    """允许下载的输出根：工作区以及当前面板工作目录。
+
+    任务返回的文件路径不可信，不能直接拿来做任意文件下载。
+    """
+    raw = os.environ.get("MULTI_AGENT_ARTIFACT_ROOTS", "").strip()
+    candidates: List[str] = raw.split(os.pathsep) if raw else [
+        "/data/dsh/home/.dsh-qqbot/workspace",
+        str(Path.cwd()),
+    ]
+    roots: List[Path] = []
+    for value in candidates:
+        try:
+            path = Path(value).expanduser().resolve()
+        except OSError:
+            continue
+        if path.is_dir() and path not in roots:
+            roots.append(path)
+    return roots
+
+
+def _artifact_allowed(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    for root in _artifact_roots():
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def _walk_artifact_paths(value: Any, prefix: str = "") -> List[tuple[str, Path]]:
+    found: List[tuple[str, Path]] = []
+    if isinstance(value, str):
+        text = value.strip()
+        if (len(text) <= 1024 and "\n" not in text
+                and Path(text).suffix.lower() in _ARTIFACT_SUFFIXES):
+            try:
+                path = Path(text).expanduser()
+            except OSError:
+                path = None
+            if path is not None and _artifact_allowed(path):
+                found.append((prefix, path.resolve()))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            found.extend(_walk_artifact_paths(item, f"{prefix}.{key}".strip(".")))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            found.extend(_walk_artifact_paths(item, f"{prefix}[{index}]"))
+    return found
+
+
+_CHAIN_ALIASES = {
+    "AI 算力链": ("ai算力链", "ai算力", "算力链", "算力", "ai-compute"),
+    "人形机器人链": ("人形机器人链", "人形机器人", "机器人链", "humanoid-robot"),
+    "游戏产业链": ("游戏产业链", "游戏链", "游戏行业", "游戏", "gaming"),
+}
+
+_MEETING_SERIES_ALIASES = {
+    "politburo_econ": ("中共中央政治局会议", "中央政治局会议", "政治局会议",
+                       "政治局经济会议"),
+    "guochanghui": ("国务院常务会议", "国常会"),
+    "cewc": ("中央经济工作会议", "经济工作会议"),
+    "news_general": ("政策新闻/解读", "政策新闻", "新闻解读"),
+}
+
+
+def _meeting_series_id(*values: Any) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if text in _MEETING_SERIES_ALIASES:
+            return text
+        for ident, aliases in _MEETING_SERIES_ALIASES.items():
+            if any(alias in text or text in alias for alias in aliases):
+                return ident
+    return ""
+
+
+def _cap_tail(capability: Any) -> str:
+    return str(capability or "").rsplit("/", 1)[-1]
+
+
+def _find_node_result(nodes: Dict[str, Dict[str, Any]], tail: str,
+                      action: Optional[str] = None) -> Any:
+    for node in nodes.values():
+        if _cap_tail(node.get("capability")) != tail:
+            continue
+        if action is not None and str(node.get("action") or "") != action:
+            continue
+        result = node.get("result")
+        if result is not None:
+            return result
+    return None
+
+
+def _chain_name_for_plan(nodes: Dict[str, Dict[str, Any]],
+                         params: Dict[str, Any], goal: str) -> str:
+    scope = _find_node_result(nodes, "chain_orchestrator", "plan")
+    if isinstance(scope, dict) and str(scope.get("chain") or "").strip():
+        return str(scope["chain"]).strip()
+    for key in ("chain", "industry", "target"):
+        value = str(params.get(key) or "").strip()
+        if value:
+            return value
+    text = str(goal or "").lower()
+    for title, aliases in _CHAIN_ALIASES.items():
+        if any(str(alias).lower() in text for alias in aliases):
+            return title
+    return ""
+
+
+def _inject_generic_orch_params(nodes: Dict[str, Dict[str, Any]],
+                                node: Dict[str, Any], params: Dict[str, Any],
+                                goal: str) -> None:
+    """给所有部门做通用参数传递。
+
+    - 每个节点都能拿到原始 goal；
+    - 上游结果里的顶层字段（如 record/signal/study/facts）自动补到下游缺省入参；
+    - 只补空键，不覆盖 planner 或调用方显式写的参数。
+    """
+    if goal:
+        params.setdefault("goal", goal)
+    tail = _cap_tail(node.get("capability"))
+    if tail.startswith("meeting") and not params.get("series"):
+        mapped = _meeting_series_id(params.get("meeting_series"), goal)
+        if mapped:
+            params["series"] = mapped
+    skip = {"ok", "error", "capability", "action", "status", "round", "task_id"}
+    # 产业链各层研究员的 facts 必须由各自的证据/检索提供，不能让
+    # upstream 的 facts 顺着通用注入串到 midstream/valuation。
+    if str(node.get("capability") or "").startswith("chain_scope/"):
+        skip.add("facts")
+    for other in nodes.values():
+        if other is node:
+            continue
+        result = other.get("result")
+        if not isinstance(result, dict):
+            continue
+        for key, value in result.items():
+            if str(key).startswith("_") or key in skip or value is None:
+                continue
+            params.setdefault(str(key), value)
+
+
+def _inject_chain_scope_params(nodes: Dict[str, Dict[str, Any]],
+                               node: Dict[str, Any], params: Dict[str, Any],
+                               goal: str) -> None:
+    """把 LLM 的产业链 DAG 接到 AK handler 的真实入参。
+
+    planner 只选 capability/action，并不知道 ``plan`` 依赖上游、研究员要拿任务卡、
+    报告官要拿汇总结果。这里只补参数接线，不改 planner 选的节点/动作。
+    """
+    tail = _cap_tail(node.get("capability"))
+    action = str(node.get("action") or "")
+    scope = _find_node_result(nodes, "chain_orchestrator", "plan")
+    chain = _chain_name_for_plan(nodes, params, goal)
+
+    if tail == "chain_orchestrator" and action == "plan":
+        if chain and not params.get("chain"):
+            params["chain"] = chain
+        return
+
+    layers = {
+        "chain_upstream": "upstream",
+        "chain_midstream": "midstream",
+        "chain_downstream": "downstream",
+        "chain_valuation": "valuation",
+    }
+    if tail in layers and action == "research":
+        if chain:
+            params.setdefault("chain", chain)
+        params["layer"] = layers[tail]
+        if scope is not None:
+            params.setdefault("plan", scope)
+        return
+
+    if tail == "calendar" and action == "scan":
+        if chain:
+            params.setdefault("chain", chain)
+        params.setdefault("horizon_days", 60)
+        return
+
+    if tail == "plan_audit" and action == "gate":
+        if scope is not None:
+            params.setdefault("draft", scope)
+        params.setdefault("profile", "chain_scope")
+        return
+
+    if tail == "chain_synth" and action == "synthesize":
+        if chain:
+            params.setdefault("chain", chain)
+        if scope is not None:
+            params.setdefault("plan", scope)
+        for dep_id in node.get("depends_on") or []:
+            dep = nodes.get(str(dep_id)) or {}
+            dep_tail = _cap_tail(dep.get("capability"))
+            if dep_tail in layers and dep.get("result") is not None:
+                params.setdefault(layers[dep_tail], dep["result"])
+            elif dep_tail == "calendar" and dep.get("result") is not None:
+                params.setdefault("calendar", dep["result"])
+        for dep_tail, key in list(layers.items()) + [("calendar", "calendar")]:
+            dep_result = _find_node_result(
+                nodes, dep_tail, "scan" if dep_tail == "calendar" else "research")
+            if dep_result is not None:
+                params.setdefault(key, dep_result)
+        return
+
+    if tail == "chain_report" and action == "build":
+        synthesis = _find_node_result(nodes, "chain_synth", "synthesize")
+        if synthesis is not None:
+            params.setdefault("synthesis", synthesis)
+        gate_result = _find_node_result(nodes, "plan_audit", "gate")
+        if gate_result is not None:
+            params.setdefault("plan_audit", gate_result)
+        return
 
 
 class HubProbe:
@@ -118,7 +348,7 @@ class HubProbe:
 
     def submit(self, capability: str, action: str, params: Dict[str, Any],
                agent_id: str = "", labels: Optional[Dict[str, Any]] = None,
-               idempotency_key: str = "") -> Dict[str, Any]:
+               idempotency_key: str = "", timeout_s: float = 0) -> Dict[str, Any]:
         """提交任务。
 
         Hub 的 `/v1/tasks` 只认 `labels` 做路由，不认顶层 `agent_id`
@@ -135,6 +365,8 @@ class HubProbe:
             body["labels"] = merged
         if idempotency_key:
             body["idempotency_key"] = idempotency_key
+        if timeout_s:
+            body["timeout_s"] = float(timeout_s)
         return self._post("/v1/tasks", body)
 
     def task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -372,13 +604,75 @@ class PanelState:
                 "live_agents": live_agents,
                 "catalog": catalog,
                 "dispatchable_actions": dispatchable_catalog(catalog),
-                "orchestrations": list(self._orchestrations.values())[-50:],
+                "orchestrations": self._orchestration_views(),
                 "registered_teams": list(self._registered_teams),
                 "state": {"ok": not bool(self._state_error),
                           "error": self._state_error,
                           "path": str(self.state_path)},
                 "cost": cost,
             }
+
+    def _orchestration_artifact_files(self, run: Dict[str, Any]) -> List[tuple[str, str, Path]]:
+        files: List[tuple[str, str, Path]] = []
+        seen = set()
+        for nid, node in (run.get("nodes") or {}).items():
+            for key, path in _walk_artifact_paths((node or {}).get("result")):
+                marker = str(path)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                files.append((str(nid), key, path))
+        return files
+
+    def _orchestration_artifacts(self, run: Dict[str, Any]) -> List[Dict[str, Any]]:
+        rid = str(run.get("id") or "")
+        app = quote(self.profile.name)
+        rows: List[Dict[str, Any]] = []
+        output = str(run.get("output") or "")
+        if output.strip():
+            rows.append({"name": "report.md", "label": "下载报告",
+                         "kind": "markdown", "size": len(output.encode()),
+                         "href": f"/api/orchestration/{quote(rid)}/report?app={app}"})
+        for index, (nid, key, path) in enumerate(
+                self._orchestration_artifact_files(run)):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            rows.append({"name": path.name, "label": f"下载 {path.name}",
+                         "kind": path.suffix.lstrip(".") or "file",
+                         "node": nid, "key": key, "size": size,
+                         "href": (f"/api/orchestration/{quote(rid)}/artifact"
+                                  f"?app={app}&index={index}")})
+        return rows
+
+    def _orchestration_views(self) -> List[Dict[str, Any]]:
+        views: List[Dict[str, Any]] = []
+        for run in list(self._orchestrations.values())[-50:]:
+            view = dict(run)
+            view["artifacts"] = self._orchestration_artifacts(run)
+            views.append(view)
+        return views
+
+    def get_orchestration(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            run = self._orchestrations.get(str(run_id))
+            return copy.deepcopy(run) if run else None
+
+    def orchestration_artifact_path(self, run_id: str,
+                                    index: Any) -> Optional[Path]:
+        with self._lock:
+            run = self._orchestrations.get(str(run_id))
+            if run is None:
+                return None
+            try:
+                idx = int(index)
+            except (TypeError, ValueError):
+                return None
+            files = self._orchestration_artifact_files(run)
+            if idx < 0 or idx >= len(files):
+                return None
+            return files[idx][2]
 
     def _busy_by_role(self, hub: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         busy: Dict[str, Dict[str, Any]] = {}
@@ -866,13 +1160,22 @@ class PanelState:
     def _hub_submit(self, capability: str, action: str, params: Dict[str, Any],
                     agent_id: str, idempotency_key: str = "") -> Dict[str, Any]:
         """调用 HubProbe.submit；兼容测试桩里没有 idempotency_key 参数的 submit。"""
-        try:
-            return self.hub.submit(capability, action, params, agent_id,
-                                   idempotency_key=idempotency_key)
-        except TypeError as e:
-            if "idempotency_key" not in str(e):
-                raise
-            return self.hub.submit(capability, action, params, agent_id)
+        kwargs: Dict[str, Any] = {"idempotency_key": idempotency_key,
+                                  "timeout_s": ORCH_TASK_TIMEOUT_S}
+        while True:
+            try:
+                return self.hub.submit(capability, action, params, agent_id,
+                                       **kwargs)
+            except TypeError as e:
+                # 旧测试桩可能只认位置参数；新 HubProbe 才认这两个关键字。
+                removed = False
+                for key in ("idempotency_key", "timeout_s"):
+                    if key in kwargs and key in str(e):
+                        kwargs.pop(key)
+                        removed = True
+                        break
+                if not removed:
+                    raise
 
     def create_role(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """在面板上临时建一个角色：写 overlay（不动原 YAML），再重载 profile。"""
@@ -960,7 +1263,7 @@ class PanelState:
     def orchestrate(self, goal: str, params: Optional[Dict[str, Any]] = None,
                     template_id: str = "", planner=None, merger=None, *,
                     wait: bool = True, poll_interval: float = 0.15,
-                    timeout_s: float = 120.0,
+                    timeout_s: float = 300.0,
                     idempotency_key: str = "") -> Dict[str, Any]:
         """统一编排入口。
 
@@ -1243,6 +1546,12 @@ class PanelState:
             node_params["_orchestrate"] = run_id
             node_params["_node"] = nid
             idem = node.get("idempotency_key") or f"{run_id}:{nid}"
+            _inject_chain_scope_params(
+                run.get("nodes") or {}, node, node_params,
+                str(run.get("goal") or ""))
+            _inject_generic_orch_params(
+                run.get("nodes") or {}, node, node_params,
+                str(run.get("goal") or ""))
         if capability in self.profile.roles:
             res = self.dispatch(capability, action, node_params,
                                 idempotency_key=idem)

@@ -465,6 +465,43 @@ multi-agent project show game-server
 
 细节、参数与接真实仓库的步骤见 [docs/GAME_SERVER.md](docs/GAME_SERVER.md)。
 
+### 6.10 Server Develop：输入需求 → 开发 → 代码评审 + 测试 → 打回 → 发布包
+
+园区管理台里的 **Server Develop** 页把开发、代码评审、发布测试和返工串成一条循环：
+
+```
+页面输入需求 ─► DSH harness 会话开发（隔离副本）─► code-review ─► test-gate
+                     ▲                                          │
+                     └──── review/test 未通过：回传发现继续修 ───┘
+                                                                │ 全部 pass
+                                                                ▼
+                                     release/（patch + 报告 + manifest）
+```
+
+- 开发默认走同一个 DSH SDK 会话跨轮续聊；评审复用 `code-review`、测试复用 `test-gate`
+  的确定性实现，`suspect`/`fail`/测试失败/没有可用测试都不会被当成通过；
+- 源仓库先复制到隔离副本再开发；通过后生成可下载的发布压缩包（`app/` 完整仓库 +
+  补丁 + 报告 + 测试证据 + 使用说明），不自动部署线上；exe/APK 需要项目自己的构建
+  工具链接入；
+- 页面提供输入框、运行记录、每轮开发/评审/测试/回传意见与发布报告；
+  workspace 里的 `server_develop` 可配置仓库、轮次、模型与权限，`server_develop: false`
+  可关闭页面；
+- 启动前有**前置检查**：按需求与仓库推断需要的工具（exe → PyInstaller，APK →
+  JDK/Gradle/Android SDK，以及 Node/Go/Rust/.NET/CMake/Docker 等），逐项显示是否已安装、
+  为什么需要、怎么装；必需工具（git/python/pytest/dsh）缺失不能跳过，构建/打包类
+  工具可以明确跳过（跳过只交付源码 zip）。
+  pytest / PyInstaller 可在页面一键 `pip install --user`，系统级工具给安装提示；
+- 离线示例（真实跑评审和测试，只是开发补丁用预置 edits）：
+
+```bash
+python examples/server_develop/run_demo.py
+python examples/server_develop/run_demo.py --dsh --requirement "给封禁接口加鉴权并补齐登出"
+python -m pytest tests/test_server_develop.py -q
+```
+
+接入、接口与判定规则见 [docs/PANEL.md](docs/PANEL.md) 的 10.5 节与
+[examples/server_develop/README.md](examples/server_develop/README.md)。
+
 ## 7. 协议端点
 
 | 方法 | 路径 | 说明 |
@@ -655,12 +692,14 @@ multi_agent/
                 结算账本（settlement）、runner、
                 游戏服务端审计/闸门/交付（game_server_audit / game_server_risk / game_server_delivery）、
                 Claude Code subagent 适配（claude_subagents，见 docs/CLAUDE_SUBAGENTS.md）、
-                DeepSeek Harness subagent 适配（dsh_subagents，见 docs/DSH_SUBAGENTS.md）
+                DeepSeek Harness subagent 适配（dsh_subagents，见 docs/DSH_SUBAGENTS.md）、
+                Server Develop 循环（server_develop：开发→评审→测试→打回→发布）
   projects/     项目扩展层：base / news / reporter + futures_balance / stock_matt /
                 example_min / game_server
 config/
   limits.json   限额：引用条数 / 审计字数 / 评议轮数 / 辩论人数与发言数 + 角色兜底（见 docs/LIMITS.md）
 examples/       my_project/（最基础示例：照抄接业务）/ game_server/（游戏服务端链路）
+                server_develop/（需求→开发→评审/测试→打回→发布包，含离线示例）
                 claude_subagents/（lead 扇出到多个 Claude Code subagent）
                 dsh_subagents/（lead 扇出到多个 DSH SDK 子代理）
                 messaging/（消息总线 demo）/ 以及 balanceai_agent.py、stock_agent.py、

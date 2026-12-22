@@ -60,6 +60,28 @@ out = runner.run(
 
 错误会明确返回，不会把失败伪装成空结果。`session_id` 便于在 DSH 侧定位该子会话。
 
+## 多轮续聊：DSHChatSession
+
+`DSHChatSession` 保留同一个 DSH SDK 进程和 `sessionId`，可以多次 `prompt()`，
+把上一轮评审/测试发现作为下一轮输入继续修。它不是每轮新建子会话；`prompt()` 返回
+`{ok, text, error?, detail?, session_id, turn, duration_ms}`。Server Develop 页面
+（以及 `run_demo.py --dsh`）用它在同一 harness 会话里完成「开发 → 打回 → 再修」。
+
+```python
+from multi_agent.integrations.dsh_subagents import DSHChatSession
+
+s = DSHChatSession(cwd=repo, permission_mode="workspace-write",
+                   provider="deepseek-official", model="deepseek-flash").start()
+try:
+    first = s.prompt("实现需求……")
+    second = s.prompt("评审发现问题，请继续修：" + findings)
+finally:
+    s.close()
+```
+
+首次启动 SDK profile 会加载会话存储/模型列表，可能比后续轮次慢；默认权限仍沿用
+DSH 的权限策略，不绕过沙箱，也不把凭据写进命令行。
+
 ## Bridge：lead 角色扇出到多个 DSH 子代理
 
 ```python

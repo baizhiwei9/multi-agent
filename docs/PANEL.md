@@ -197,6 +197,10 @@ tasks:                       # 面板上的「一键派活」模板
 | GET | `/api/overview` | 计数 + Hub 状态 + 模式表 |
 | GET | `/api/teams` | 可接入团队模板目录（profile YAML + 在线状态 + 各运行时 attach 命令） |
 | GET | `/api/workspace` | 园区视图：所有入驻公司/部门 + 聚合计数 |
+| GET | `/server-develop` | Server Develop 页面（园区管理台入口） |
+| GET | `/api/server-develop/runs?limit=30` | Server Develop 运行记录摘要 |
+| GET | `/api/server-develop/run/<id>` | 单次 Server Develop 的轮次/评审/测试/发布详情 |
+| GET | `/api/server-develop/download/<id>` | 下载通过后的发布压缩包（zip） |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
@@ -207,6 +211,9 @@ tasks:                       # 面板上的「一键派活」模板
 | POST | `/api/hub` | `{url, token?}` 设置 Hub URL（token 只留内存，不落盘不回显）并探测 |
 | POST | `/api/teams/register` | `{team_id}` 登记团队模板（只记录选择，不代为启动进程） |
 | POST | `/api/teams/preset` | `{team_id, agent_id, preset, command?}` 保存该 Agent 的接入运行时或自定义命令 |
+| POST | `/api/server-develop/start` | `{requirement, repo_root?, max_rounds?, demo?, accept_missing?}` 启动 Server Develop |
+| POST | `/api/server-develop/preflight` | `{requirement, repo_root?}` 前置检查：按需求/仓库推断外部工具并检查是否安装 |
+| POST | `/api/server-develop/install` | `{tool_ids, requirement, repo_root?}` 安装检查清单里可自动安装的缺失 Python 包 |
 
 带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`；浏览器也可用 `?token=…`。
 
@@ -307,8 +314,13 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   profile 落到 workspace 的 `companies/` 目录；同 id 登记时带 `replace` 可覆盖静态配置；
 - **园区 Agent 资源**：Agent 是园区提供的公共机器；角色（员工）带自己公司/部门的知识库，
   不同公司/部门的角色与知识库不能混在一台 Agent 上。同一台 Agent 同一时刻只服务一个
-  公司/部门；系统默认按公司角色清单绑定角色，也允许手动绑定/解绑；绑定角色全部释放后
-  Agent 回空闲池，才能租给下一个公司/部门（整机租约机制后续补）；
+  公司/部门；系统默认按公司角色清单绑定全部角色，手动绑定/解绑后续补；绑定角色全部释放后
+  Agent 回空闲池，才能租给下一个公司/部门；
+- **Agent 资源租约（v1）**：`shared.companies resource` 启动只带 `park/resource`
+  控制角色的空闲资源；公司页「申请空闲 Agent 资源」调用
+  `POST /api/workspace/resources/lease {company_id}`，系统绑定该公司全部角色；
+  资源占用为 0 后，面板「释放」调用 `POST /api/workspace/resources/release {agent_id}`
+  解绑公司角色并回池；仍有员工占用时拒绝回池；
 - **公司/部门内任务入口**：`?app=<company_id>` 页面里按角色派活或无模板编排；能力目录在
   角色没有固定 `agent` 时从园区资源里聚合支持该角色的 Agent 槽位；公司/部门专属页面
   只看到本公司/部门的角色，不吸收其他公司的在线角色，跨公司任务走公共入口；
@@ -316,6 +328,60 @@ multi-agent panel --workspace config/panel_workspace.yaml \
   从入驻公司/部门目录里选公司/部门，再交给它按角色拆单/编排；模型不可用时只在目标能
   匹配公司/部门/角色关键词时降级，否则明确返回 `route_unavailable`；
 - `companies/` 里的动态公司/部门在重启后继续生效，并覆盖同 id 的静态 workspace 配置。
+- 反向代理挂载：启动面板时设 `MULTI_AGENT_PANEL_BASE=/前缀`，首页链接与 API 自动带前缀，
+  服务端同时接受带/不带前缀的路径；AK 的 DSH 插件把本机面板挂到 `/akpark`，复用 DSH
+  已暴露的私有 IP/端口（`https://<host>:8443/akpark/?token=...`），不需要额外 Docker 端口映射。
+- 页面可读性：公司/部门 profile 没有固定 Agent 属正常（角色由园区资源池租用），不再提示
+  “角色未归属任何 Agent”；安排工作/派活返回的编排/任务 ID 可点开看当前节点或 DAG；
+  “保存模板并生成 attach 命令”只用于旧版有固定 Agent 的团队模板，不会拉起 Agent。
+  页面最前面有“正在执行”区域，列出未终态的编排和 Hub 任务并每 15 秒刷新。
+
+### 10.5 Server Develop：输入需求 → 开发 → 代码评审 + 测试 → 打回 → 发布
+
+园区管理台新增 **Server Develop** 页（左侧/顶部导航进入，路径 `/server-develop`）。页面
+输入开发需求后启动一条按轮次循环的流程：
+
+```
+需求 ─► DSH harness 会话开发（隔离副本）─► code-review ─► test-gate
+          ▲                                              │
+          └──────────── review/test 未通过：回传发现 ─────┘
+                                                         │ 全部通过
+                                                         ▼
+                                  release/（patch + 报告 + manifest）
+```
+
+- **开发**：默认用同一个 DSH SDK 会话（`DSHChatSession`）跨轮续聊，不是每轮新建会话；
+  `workspace.server_develop` 可配 `enabled`、`repo_root`、`demo_ticket`、`work_root`、
+  `max_rounds`、`stage`、`provider/model`、`permission_mode`、`timeout_s`；
+- **隔离**：源仓库先复制到 `<work_root>/<run_id>/repo` 并建 git 基线，开发/评审/测试都
+  不动源仓库；`work_root` 默认是 workspace 文件同级的 `server-develop/`；
+- **前置检查**：启动前按需求关键词与仓库清单推断所需外部工具（基础：git / python /
+  pytest / dsh；需求提到 exe/Windows → PyInstaller；Android/APK → JDK / Gradle /
+  Android SDK；还识别 Node、Go、Rust、.NET、CMake、Docker 等项目），逐项检查是否
+  已安装并给出原因和安装提示。缺失时 `POST /api/server-develop/start` 返回
+  `409 code=preflight_missing`，页面展示清单并给用户选择：安装可自动安装的项
+  （pytest / PyInstaller 通过当前 Python 的 `pip install --user`），或明确点
+  “仍然开始”（`accept_missing=true`，只交付源码 zip）。**必需工具**（git / python /
+  pytest / dsh；demo 不需要 dsh）缺失时不能跳过；构建/打包类工具（PyInstaller、
+  JDK、Gradle、Android SDK 等）可以明确跳过。系统级工具只给可复制的安装提示，
+  不替用户改宿主机；页面也可手动“检查环境”；
+- **评审与测试**：直接复用 `code_review.review` 与 `release_test.plan/run_shards/report`
+  （与 `code-review` / `test-gate` 技能同一套确定性实现）；只有 review verdict=`pass`
+  且 release 阶段 test verdict=`pass` 才继续，`suspect`/`fail`/测试失败/没有可用测试
+  都会把发现回传给同一 harness 会话继续修；
+- **展示与发布**：页面显示每轮开发总结、改动文件、评审 findings、测试报告和回传意见；
+  达到轮次上限仍未通过会标记 `failed` 且不生成发布包；通过后生成
+  `release/patch.diff`、`release_report.md`、`manifest.json` 及最后一轮评审/测试证据，
+  并打成 `server-develop-<run_id>.zip`：`app/` 是开发后的完整仓库，根目录放补丁、
+  报告、测试证据、manifest 与 `SERVER_DEVELOP_USAGE.md`。页面有“下载压缩包”按钮，
+  对应 `GET /api/server-develop/download/<run_id>`。发布包可直接下载解压使用；
+  它不会自动部署线上，也不会凭空生成 exe/APK（需要目标项目自己的构建工具链接入）；
+- **示例**：`examples/server_develop/` 有最小服务端仓库、测试和示例补丁；
+  页面「跑示例（离线补丁）」或 `python examples/server_develop/run_demo.py` 可离线走完
+  同一条链路，真实调用评审与测试；`run_demo.py --dsh` 则交给真实 DSH 会话开发。
+- **接口**：`POST /api/server-develop/start` 异步启动；`GET /api/server-develop/runs`
+  与 `/api/server-develop/run/<id>` 供页面轮询；`GET /server-develop` 返回页面。
+  `server_develop: false` 可整体关闭该页与导航入口。
 
 ## 11. 团队派活与 DAG 调用图
 
@@ -340,6 +406,19 @@ multi-agent panel --workspace config/panel_workspace.yaml \
 ## 12. 接入与注册（面板窗口 + 多运行时 attach）
 
 页面顶部「接入与注册」是填 Hub 地址和注册团队/Agent 的窗口：
+
+园区首页顶部的「登记入口」现在分成两种：
+
+- **部门登记（整队 / 本机 Agent 资源）**：粘贴包含 `id`、`title`、`roles`（全部角色）
+  的部门清单，登记后自动从本机空闲 `resource-*` 资源池申请一台并绑定整个团队；
+  没有空闲资源时部门仍登记成功，但会明确提示资源申请失败；
+- **远程 Agent 登记**：远程 Agent 不能从面板直接拉起，必须填唯一的 Agent 名字/ID 和
+  **资源类型 / 运行时**（当前本机 `agent-*`/`resource-*` 是 AK Python + DeepSeek，不是
+  DSH 子 Agent，也不是 Claude/Codex）。AK Python 资源用 `shared.companies resource`
+  （空闲资源）或 `serve --company <id>`（直接服务部门）；DSH/Claude Code/Codex/OpenClaw/
+  Hermes 用 `multi-agent attach --preset … --role …` 按固定角色远程接入，需要远程机有对应
+  CLI。命令只在远程机器能访问 Hub 时可用，页面会提示 Hub 地址是否为 `127.0.0.1` 本机
+  回环。Hub token 走环境变量 `MULTI_AGENT_TOKEN`，不写入页面。
 
 - **Hub URL / Token**：填 `http://…` 或 `https://…`，点「接通 Hub」保存并探测。
   URL 写进 `<profile>.panel_state.json`；token 只留进程内存，重启后从

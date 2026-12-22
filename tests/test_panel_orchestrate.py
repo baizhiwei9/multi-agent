@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from multi_agent.panel.inventory import PanelState
+from multi_agent.panel.inventory import (
+    PanelState, _inject_chain_scope_params, _inject_generic_orch_params,
+)
 from multi_agent.panel.orchestrate import (
     build_catalog,
     dispatchable_catalog,
@@ -366,6 +368,95 @@ def test_merge_results_llm_and_fallback():
     assert "模型降级" in bad["reason"]
     assert "扫描完成" in bad["output"] and "超时" in bad["output"]
     assert "a ·" in bad["output"] and "b ·" in bad["output"]
+
+
+def test_merge_results_prefers_report_node_markdown():
+    plan = _plan(_node("report", "chain_scope/chain_report", "build"))
+    rows = {"report": {
+        "state": "succeeded", "summary": "报告",
+        "result": {"markdown": "# ChainScope · 游戏产业链\n\n结论"},
+    }}
+    def fail(prompt, system):
+        raise AssertionError("有报告官 markdown 时不应再让归并模型重写")
+
+    out = merge_results("目标", plan, rows, merger=fail)
+    assert out["source"] == "report_node" and out["degraded"] is False
+    assert out["output"].startswith("# ChainScope")
+
+
+def test_chain_scope_plan_params_wire_dependency_results():
+    plan_result = {"chain": "游戏产业链", "plan": {"structure": {"upstream": {}}}}
+    upstream_result = {"layer": "upstream", "facts": {"ip_content": {}}}
+    synth_result = {"plan": plan_result["plan"], "counts": {}}
+    nodes = {
+        "scope": {"capability": "chain_scope/chain_orchestrator",
+                  "action": "plan", "result": plan_result},
+        "up": {"capability": "chain_scope/chain_upstream",
+               "action": "research", "result": upstream_result},
+        "synth": {"capability": "chain_scope/chain_synth",
+                  "action": "synthesize", "result": synth_result},
+    }
+    up_params = {"industry": "游戏"}
+    _inject_chain_scope_params(
+        nodes, {"capability": "chain_scope/chain_upstream", "action": "research",
+                "depends_on": []}, up_params, "发一个游戏产业链报告")
+    assert up_params["chain"] == "游戏产业链"
+    assert up_params["layer"] == "upstream"
+    assert up_params["plan"] is plan_result
+
+    report_node = {"capability": "chain_scope/chain_report", "action": "build",
+                   "depends_on": ["synth"]}
+    report_params = {}
+    _inject_chain_scope_params(nodes, report_node, report_params,
+                               "发一个游戏产业链报告")
+    assert report_params["synthesis"] is synth_result
+
+
+def test_generic_orchestration_params_and_meeting_alias():
+    nodes = {"ingest": {"result": {
+        "ok": True, "record": {"meeting": {"date": "2026-12-01"}},
+        "series": "politburo_econ",
+    }}}
+    node = {"capability": "meeting/meeting_analyst", "action": "extract"}
+    params = {"meeting_series": "中央政治局会议"}
+    _inject_generic_orch_params(nodes, node, params, "分析最近一次政治局会议")
+    assert params["goal"] == "分析最近一次政治局会议"
+    assert params["record"]["meeting"]["date"] == "2026-12-01"
+    assert params["series"] == "politburo_econ"
+    assert "ok" not in params
+
+
+def test_generic_injection_keeps_chain_plan_wrapper():
+    plan_result = {"ok": True, "chain": "游戏产业链",
+                    "plan": {"structure": {"upstream": {}}}}
+    nodes = {"scope": {"capability": "chain_scope/chain_orchestrator",
+                       "action": "plan", "result": plan_result}}
+    synth_node = {"capability": "chain_scope/chain_synth",
+                  "action": "synthesize", "depends_on": ["scope"]}
+    params = {}
+    _inject_chain_scope_params(nodes, synth_node, params,
+                               "发一个游戏产业链报告")
+    _inject_generic_orch_params(nodes, synth_node, params,
+                                "发一个游戏产业链报告")
+    # chain synth 要的是 scope 的整份结果，而不是 generic 从顶层抄来的 plan 内层。
+    assert params["plan"] is plan_result
+
+
+def test_orchestration_artifacts_and_report_links(tmp_path, monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT_ARTIFACT_ROOTS", str(tmp_path))
+    report_file = tmp_path / "meeting_signal.png"
+    report_file.write_bytes(b"\x89PNG\r\n")
+    run = {
+        "id": "orch-artifacts", "output": "# Report\n\ncontent",
+        "nodes": {"render": {"result": {"png": str(report_file)}}},
+    }
+    st = _state(tmp_path, RecordingHub())
+    arts = st._orchestration_artifacts(run)
+    assert arts[0]["label"] == "下载报告"
+    assert arts[0]["href"].endswith("/report?app=t")
+    assert any(a["name"] == "meeting_signal.png"
+               and a["href"].endswith("/artifact?app=t&index=0") for a in arts)
+    assert st._orchestration_artifact_files(run)[0][2] == report_file.resolve()
 
 
 # ---------------- 模板直派 / 无模板分波执行 ----------------
