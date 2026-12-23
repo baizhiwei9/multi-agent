@@ -51,6 +51,25 @@ class ProfileError(ValueError):
 
 MODEL_KINDS = ("judge", "think")          # 判别模型 / 思考模型
 CLAIM_DEFAULTS = {"enabled": False, "capabilities": [], "max_inflight": 1}
+TASK_QUEUE_DEFAULTS = {
+    "backend": "sqlite",
+    "path": "",
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "",
+    "password": "",
+    "password_env": "",
+    "database": "",
+    "table": "ma_task_queue",
+    "concurrency": 10,
+    "poll_interval": 2.0,
+    "nightly": "03:00",
+    "max_attempts": 3,
+    "stale_timeout": 3600.0,
+    "retry_backoff": 30.0,
+    "task_timeout": 3600.0,
+    "retention_days": 30,
+}
 
 
 @dataclass
@@ -182,6 +201,8 @@ class Profile:
     kind: str = ""                    # 给「游戏服/研究服」这类应用形态留的标签
     description: str = ""
     hub: Dict[str, Any] = field(default_factory=dict)
+    #: 任务库（面板模式的持久化队列）：SQLite / MySQL，见 docs/PANEL.md
+    task_queue: Dict[str, Any] = field(default_factory=dict)
     default_model: Optional[str] = None
     models: Dict[str, ModelEntry] = field(default_factory=dict)
     skills: Dict[str, SkillEntry] = field(default_factory=dict)
@@ -278,6 +299,7 @@ class Profile:
             "name": self.name, "title": self.title, "mode": self.mode,
             "kind": self.kind, "description": self.description,
             "hub": dict(self.hub), "default_model": self.default_model,
+            "task_queue": _task_queue_view(self.task_queue),
             "models": [m.as_dict() for m in self.models.values()],
             "skills": [s.as_dict() for s in self.skills.values()],
             "knowledge": [k.as_dict() for k in self.knowledge.values()],
@@ -318,6 +340,81 @@ def _str_list(raw: Any, where: str) -> List[str]:
         return [raw]
     _require(isinstance(raw, list), f"{where} 应为列表")
     return [str(x) for x in raw]
+
+
+def _parse_task_queue(raw: Any) -> Dict[str, Any]:
+    """解析任务库配置；面板模式默认就有任务库，这里只调后端/并发/巡检。"""
+    if raw is None:
+        return dict(TASK_QUEUE_DEFAULTS)
+    _require(isinstance(raw, dict), "task_queue 应为映射")
+    cfg = dict(TASK_QUEUE_DEFAULTS)
+    cfg.update({k: v for k, v in raw.items() if v is not None})
+    cfg.pop("enabled", None)
+    backend = str(cfg.get("backend") or "sqlite").strip().lower()
+    _require(backend in ("sqlite", "mysql"), "task_queue.backend 只能是 sqlite / mysql")
+    cfg["backend"] = backend
+    table = str(cfg.get("table") or "ma_task_queue").strip()
+    _require(table.replace("_", "").isalnum() and table[0].isalpha(),
+             "task_queue.table 必须是合法表名（字母/数字/下划线，且以字母开头）")
+    cfg["table"] = table
+    def _num(key: str, default: Any, cast):
+        value = cfg.get(key)
+        return cast(default if value in (None, "") else value)
+
+    try:
+        cfg["concurrency"] = _num("concurrency", 10, int)
+        cfg["port"] = _num("port", 3306, int)
+        cfg["max_attempts"] = _num("max_attempts", 3, int)
+        cfg["retention_days"] = _num("retention_days", 30, int)
+    except (TypeError, ValueError):
+        raise ProfileError("task_queue 的 concurrency/port/max_attempts 应为整数") from None
+    _require(1 <= cfg["concurrency"] <= 100,
+             "task_queue.concurrency 应在 1..100 之间")
+    _require(1 <= cfg["port"] <= 65535, "task_queue.port 应在 1..65535 之间")
+    _require(cfg["max_attempts"] >= 1, "task_queue.max_attempts 至少为 1")
+    _require(cfg["retention_days"] >= 0,
+             "task_queue.retention_days 不能小于 0（0 表示永久保留）")
+    try:
+        cfg["poll_interval"] = _num("poll_interval", 2.0, float)
+        cfg["stale_timeout"] = _num("stale_timeout", 3600.0, float)
+        cfg["retry_backoff"] = _num("retry_backoff", 30.0, float)
+        cfg["task_timeout"] = _num("task_timeout", 3600.0, float)
+    except (TypeError, ValueError):
+        raise ProfileError(
+            "task_queue 的 poll_interval/stale_timeout/retry_backoff/task_timeout 应为数字"
+        ) from None
+    _require(cfg["poll_interval"] > 0, "task_queue.poll_interval 应大于 0")
+    nightly = cfg.get("nightly")
+    if nightly is True:
+        nightly = "03:00"
+    elif nightly is False or nightly is None:
+        nightly = ""
+    nightly = str(nightly).strip()
+    if nightly:
+        parts = nightly.split(":")
+        _require(len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit()
+                 and 0 <= int(parts[0]) <= 23 and 0 <= int(parts[1]) <= 59,
+                 "task_queue.nightly 应为 HH:MM（如 03:00），留空表示关闭夜间巡检")
+        nightly = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+    cfg["nightly"] = nightly
+    if backend == "sqlite":
+        cfg["path"] = str(cfg.get("path") or "")
+    else:
+        _require(bool(str(cfg.get("host") or "").strip()),
+                 "task_queue.backend=mysql 需要 host")
+        _require(bool(str(cfg.get("database") or "").strip()),
+                 "task_queue.backend=mysql 需要 database")
+        _require(bool(str(cfg.get("user") or "").strip()),
+                 "task_queue.backend=mysql 需要 user")
+    return cfg
+
+
+def _task_queue_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """对外视图：密码（含明文与环境变量值）永远不出现。"""
+    out = {k: v for k, v in (cfg or {}).items() if k not in ("password",)}
+    out["password_set"] = bool((cfg or {}).get("password") or
+                               (cfg or {}).get("password_env"))
+    return out
 
 
 def load_profile(path: str, overlay: Optional[str] = None) -> Profile:
@@ -363,6 +460,7 @@ def _parse(raw: Dict[str, Any], source: str) -> Profile:
         kind=str(raw.get("kind") or ""),
         description=str(raw.get("description") or ""),
         hub=dict(raw.get("hub") or {}),
+        task_queue=_parse_task_queue(raw.get("task_queue")),
         default_model=(str(raw["default_model"]) if raw.get("default_model") else None),
         source=source,
     )

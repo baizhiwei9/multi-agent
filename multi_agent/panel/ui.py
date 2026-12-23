@@ -108,7 +108,10 @@ PANEL_HTML = r"""<!doctype html>
     <label style="flex:1;min-width:280px">工作内容 / 目标
       <textarea id="quickGoal" rows="2" placeholder="例如：分析今日半导体板块资金面并给出结论"></textarea>
     </label>
-    <button class="primary" onclick="quickAssign()">安排</button>
+    <label style="flex:1;min-width:200px">图片 / 附件（可选，可多选）
+      <input id="quickImages" type="file" accept="image/*,.pdf,.csv,.json,.txt" multiple>
+    </label>
+    <button id="quickAssignBtn" class="primary" onclick="quickAssign()">安排</button>
     <span class="muted" id="quickState"></span>
   </div>
   <div class="sub muted">这里原样通过 Hub 协议发给本部门 Agent（和聊天窗口同一套原生 DSH 指令/技能/工具）；
@@ -164,7 +167,7 @@ PANEL_HTML = r"""<!doctype html>
     <label style="flex:1;min-width:200px">参数（JSON）
       <input id="oParams" class="mono" value='{}'>
     </label>
-    <button class="primary" onclick="orchestrateGoal()">编排执行</button>
+    <button id="orchestrateBtn" class="primary" onclick="orchestrateGoal()">编排执行</button>
     <button onclick="load()">刷新状态</button>
   </div>
   <div class="sub muted">有模板直接派给模板经理；无模板走规划档拆图并校验，再按能力目录的模型/槽位/自我上报名单派发。</div>
@@ -186,8 +189,22 @@ PANEL_HTML = r"""<!doctype html>
     <label style="flex:1;min-width:220px">参数（JSON）
       <input id="dParams" class="mono" value='{"topic":"今日A股"}'>
     </label>
-    <button class="primary" onclick="dispatchTask()">派活</button>
+    <button id="dispatchBtn" class="primary" onclick="dispatchTask()">派活</button>
   </div>
+</div>
+
+<h2>任务库 <span class="count" id="queueCount"></span></h2>
+<div class="box">
+  <div class="sub" id="queueMeta"></div>
+  <div style="margin:10px 0">
+    <div class="sub muted">把一条「输入窗口任务」放进库：由打开的面板页按 DOM id 把文本/图片塞进输入框，再触发下一步；任务里的 JSON 就是当时的完整内容。</div>
+    <textarea id="uiTaskSpec" rows="3" class="mono" style="width:100%">{"windows":{"quickGoal":{"type":"text","value":"分析今日半导体板块资金面"}},"next":{"action":"click","id":"quickAssignBtn"}}</textarea>
+    <button class="primary" onclick="enqueueUiTask()">入任务库（填窗口）</button>
+  </div>
+  <div style="overflow:auto"><table id="queue">
+    <thead><tr><th>任务</th><th>角色/动作</th><th>Agent</th><th>状态</th>
+      <th>尝试</th><th>Hub 任务</th><th>创建时间</th><th>错误</th><th></th></tr></thead>
+    <tbody></tbody></table></div>
 </div>
 
 <h2>新建角色 <span class="count">写 overlay，不动原 YAML</span></h2>
@@ -313,7 +330,12 @@ function renderHead(d) {
              c.deployable_roles < c.roles ? "warn" : "ok")
     + metric(c.skills, "技能") + metric(c.knowledge, "知识库")
     + metric(`${c.judge_models}`, "判别模型") + metric(`${c.think_models}`, "思考模型")
-    + metric(c.tasks, "任务模板");
+    + metric(c.tasks, "任务模板")
+    + (d.task_queue && d.task_queue.enabled
+        ? metric(`${(d.task_queue.counts || {}).running || 0}/`
+                 + `${(d.task_queue.counts || {}).unfinished || 0}`,
+                 "任务库执行中/未完成", "warn")
+        : "");
   $("warnings").innerHTML = (d.warnings || []).length
     ? `<div class="sub warn">注意：${d.warnings.map(esc).join("；")}</div>` : "";
 }
@@ -911,7 +933,7 @@ async function load() {
     renderRunning(d); renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
-    renderOrchestrations(d); renderTables(d); renderModes();
+    renderOrchestrations(d); renderTables(d); renderTaskQueue(d); renderModes();
   } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
 }
 async function post(path, body) {
@@ -943,6 +965,188 @@ function dispatchTemplate(agentId, templateId) {
                          params: t.params || {}, agent: agentId,
                          model_kind: t.model_kind || ""});
 }
+const QUEUE_STATE = {queued: "排队", running: "执行中", succeeded: "已完成",
+                     failed: "失败", canceled: "已取消"};
+function renderTaskQueue(d) {
+  const q = d.task_queue || {};
+  const c = q.counts || {};
+  const box = $("queue");
+  if (!box) return;
+  $("queueCount").textContent = q.enabled
+    ? `${c.running || 0} 个执行中 · ${c.unfinished || 0} 个未完成`
+    : (q.configured ? "初始化失败" : "静态快照");
+  $("queueMeta").innerHTML = q.enabled
+    ? `后端 <b>${esc(q.backend)}</b> · 并发上限 ${esc(q.concurrency)} · 夜间巡检 ${esc(q.nightly || "关")}`
+      + ` · 任务历史保留 ${esc(q.retention_days || 0)} 天`
+      + ` · 已完成 ${esc(c.succeeded || 0)} · 失败 ${esc(c.failed || 0)}`
+      + (q.error ? ` · <span class="bad">${esc(q.error)}</span>` : "")
+      + (q.last_nightly && q.last_nightly.date
+          ? ` · 上次巡检 ${esc(q.last_nightly.date)}（重排 ${esc(q.last_nightly.requeued || 0)}，清理 ${esc(q.last_nightly.purged || 0)}）`
+          : "")
+    : (q.configured
+        ? `<span class="bad">任务库不可用：${esc(q.error || "初始化失败")}</span>`
+        : '<span class="muted">当前页面未连接任务库（静态快照只读）</span>');
+  box.querySelector("tbody").innerHTML = (q.tasks || []).map(t => {
+    const st = t.status || "";
+    const cls = st === "succeeded" ? "ok" : (st === "failed" ? "bad"
+      : (st === "running" ? "warn" : ""));
+    const act = [];
+    if (st === "queued")
+      act.push(`<button onclick="queueCancel('${esc(t.id)}')">取消</button>`);
+    if (st === "failed" || st === "canceled")
+      act.push(`<button onclick="queueRetry('${esc(t.id)}')">重试</button>`);
+    const params = t.params ? JSON.stringify(t.params) : "";
+    return `<tr>
+      <td class="mono">${esc(t.id)}</td>
+      <td><span class="chip">${esc(t.kind === "ui" ? "UI 填窗口" : "派活")}</span>
+        <code>${esc(t.capability || "")}/${esc(t.action || "")}</code>
+        ${params ? `<div class="muted" title="${esc(params)}" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(params)}</div>` : ""}</td>
+      <td><code>${esc(t.agent_id || "")}</code></td>
+      <td class="${cls}">${esc(QUEUE_STATE[st] || st)}</td>
+      <td>${esc(t.attempts || 0)}/${esc(t.max_attempts || 0)}</td>
+      <td class="mono muted">${esc(t.hub_task_id || "")}</td>
+      <td class="muted">${esc(t.created_iso || "")}</td>
+      <td class="bad">${esc(t.error || "")}</td>
+      <td>${act.join(" ")}</td></tr>`;
+  }).join("") || `<tr><td colspan="9" class="muted">${q.enabled ? "任务库是空的" : "—"}</td></tr>`;
+}
+function queueCancel(id) { post("/api/task-queue/cancel", {id}); }
+function queueRetry(id) { post("/api/task-queue/retry", {id}); }
+function enqueueUiTask() {
+  let spec = null;
+  try { spec = JSON.parse($("uiTaskSpec").value || "{}"); }
+  catch (e) { return toast("UI 任务 JSON 不合法：" + e.message, true); }
+  post("/api/task-queue/ui", spec);
+}
+let UI_POLLING = false;
+async function fillUiWindow(id, raw) {
+  const el = document.getElementById(id);
+  if (!el) throw new Error("页面没有输入窗口：" + id);
+  const spec = (raw && typeof raw === "object") ? raw : {value: raw};
+  let kind = String(spec.type || spec.kind || "auto").toLowerCase();
+  if (kind === "auto") {
+    if (el.tagName === "SELECT") kind = "select";
+    else if (el.type === "file") kind = "file";
+    else if (el.type === "checkbox" || el.type === "radio") kind = "checkbox";
+    else kind = "text";
+  }
+  if (kind === "file" || kind === "image") {
+    let files = Array.isArray(spec.files) ? spec.files : [];
+    if (!files.length && (spec.base64 || spec.data || spec.value)) {
+      files = [{name: spec.name || "file",
+                base64: spec.base64 || spec.data || spec.value}];
+    }
+    if (!files.length) throw new Error("窗口 " + id + " 没有文件数据");
+    const dt = new DataTransfer();
+    for (const f of files) {
+      let rawData = String((f && (f.base64 || f.data || f.value)) || "");
+      if (!rawData) throw new Error("窗口 " + id + " 的文件数据为空");
+      let mime = "";
+      if (rawData.startsWith("data:")) {
+        const parts = rawData.split(",");
+        mime = parts[0].slice(5).split(";")[0];
+        rawData = parts[1] || "";
+      }
+      const bin = atob(rawData);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      dt.items.add(new File([bytes], (f && f.name) || "file", {type: mime}));
+    }
+    el.files = dt.files;
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return;
+  }
+  if (kind === "select") {
+    const vals = Array.isArray(spec.value) ? spec.value.map(String)
+      : [String(spec.value == null ? "" : spec.value)];
+    for (const opt of el.options) opt.selected = vals.includes(String(opt.value));
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return;
+  }
+  if (kind === "checkbox" || kind === "radio") {
+    el.checked = !!spec.value;
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return;
+  }
+  if (!["text", "textarea", "number", "password", "search"].includes(kind)) {
+    throw new Error("窗口 " + id + " 类型不支持：" + kind);
+  }
+  const value = spec.value == null ? "" : String(spec.value);
+  if ("value" in el) el.value = value; else el.innerText = value;
+  el.dispatchEvent(new Event("input", {bubbles: true}));
+  el.dispatchEvent(new Event("change", {bubbles: true}));
+}
+function uiWait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function uiWaitFor(fn, seconds) {
+  const deadline = Date.now() + Math.max(1, Number(seconds) || 10) * 1000;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await uiWait(100);
+  }
+  throw new Error("等待下一步超时");
+}
+async function uiRunNext(spec) {
+  const nxt = spec.next || {};
+  const action = (typeof nxt === "string" ? "click" : (nxt.action || (nxt.id ? "click" : "none")));
+  if (action === "click") {
+    const id = typeof nxt === "string" ? nxt : nxt.id;
+    if (!id) throw new Error("next 缺少按钮 id");
+    const el = document.getElementById(id);
+    if (!el) throw new Error("页面没有下一步按钮：" + id);
+    el.click();
+  } else if (action !== "none") {
+    throw new Error("next.action 不支持：" + action);
+  }
+  const wait = spec.wait || nxt.wait || null;
+  if (wait && wait.selector) {
+    await uiWaitFor(() => !!document.querySelector(wait.selector), wait.timeout);
+  } else if (wait && wait.js) {
+    await uiWaitFor(() => {
+      try { return !!(new Function("return (" + wait.js + ")")()); } catch (e) { return false; }
+    }, wait.timeout);
+  } else {
+    await uiWait(300);
+  }
+}
+async function pollUiTasks() {
+  if (UI_POLLING || document.visibilityState === "hidden") return;
+  UI_POLLING = true;
+  try {
+    const q = await api("/api/task-queue?status=queued&kind=ui&limit=20");
+    for (const t of (q.tasks || [])) {
+      const spec = t.params || {};
+      const windows = spec.windows || {};
+      const ids = Object.keys(windows);
+      if (spec.app && APP && String(spec.app) !== String(APP)) continue;
+      // 只跑本页真有这些输入窗口的任务；别的页面的任务留给别的页认领。
+      if (!ids.length || !ids.every(id => !!document.getElementById(id))) continue;
+      const claimed = await api("/api/task-queue/ui/claim", {
+        id: t.id, client: (location.pathname + location.search).slice(0, 180)
+      }).catch(() => null);
+      if (!claimed || !claimed.ok) continue;
+      try {
+        for (const id of ids) await fillUiWindow(id, windows[id]);
+        await uiRunNext(spec);
+        const captured = {};
+        if (spec.capture && typeof spec.capture === "object") {
+          for (const [key, wid] of Object.entries(spec.capture)) {
+            const el = document.getElementById(String(wid));
+            captured[key] = el ? (("value" in el) ? el.value : el.innerText) : null;
+          }
+        }
+        await api("/api/task-queue/ui/complete", {
+          id: t.id, ok: true,
+          result: {filled: ids, captured, at: new Date().toISOString()},
+        }).catch(() => null);
+      } catch (e) {
+        await api("/api/task-queue/ui/complete", {
+          id: t.id, ok: false, error: String((e && e.message) || e),
+        }).catch(() => null);
+      }
+    }
+  } catch (e) { /* 任务库不可用或网络抖动：下一轮再试 */ }
+  finally { UI_POLLING = false; }
+}
 function showOrchLink(id) {
   const box = $("lastSubmit");
   if (!box) return;
@@ -962,8 +1166,21 @@ async function quickAssign() {
   const state = $("quickState");
   state.textContent = "提交中…";
   try {
-    const r = await api("/api/assign", {goal});
+    const input = $("quickImages");
+    const files = Array.from((input && input.files) || []);
+    const images = [];
+    for (const f of files) {
+      const data = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || "").split(",").pop() || "");
+        fr.onerror = () => reject(fr.error || new Error("读取文件失败"));
+        fr.readAsDataURL(f);
+      });
+      images.push({name: f.name, type: f.type || "", data_base64: data});
+    }
+    const r = await api("/api/assign", {goal, images});
     $("quickGoal").value = "";
+    if (input) input.value = "";
     const runId = (r.run || {}).id || "";
     state.textContent = "已提交";
     await load();
@@ -1097,6 +1314,8 @@ function openLatestDag() {
 }
 load();
 setInterval(() => { if (document.visibilityState === "visible") load(); }, 15000);
+setInterval(() => { if (document.visibilityState === "visible") pollUiTasks(); }, 2000);
+setTimeout(pollUiTasks, 500);
 </script>
 </body>
 </html>

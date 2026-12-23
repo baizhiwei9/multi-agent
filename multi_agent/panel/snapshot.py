@@ -81,7 +81,8 @@ def render_snapshot(profile_path: str, out_path: str, *, state_path: Optional[st
                     when: Optional[str] = None) -> Dict[str, Any]:
     """生成快照文件，返回 {path, bytes, counts, offline, when}。不启动 HTTP 服务。"""
     state = PanelState(profile_path, state_path=state_path, overlay=overlay,
-                       hub=HubProbe("", offline=True) if offline else None)
+                       hub=HubProbe("", offline=True) if offline else None,
+                       queue_enabled=False)
     panel = state.snapshot()
     overview = {"ok": True, "profile": panel["profile"], "counts": panel["counts"],
                 "hub": panel["hub"], "modes": list_modes()}

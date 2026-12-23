@@ -112,6 +112,94 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
 `agent.claim.enabled` 是给「空闲 Agent 自动认领」留的开关。当前版本只提供手动认领与派活，
 自动认领留给调度侧（`docs/ORCHESTRATION.md`），避免面板偷偷替你派活。
 
+### 4.2 任务库：没空闲就入库，按并发排队执行
+
+面板模式自带一个**持久化任务库**（SQLite / MySQL），不需要开关。派活不再要求
+「此刻有空闲 Agent」：提示词、图片处理等任务先进库排队，后台 worker 按并发上限
+把它们提交给 Hub；Hub 没空、暂时连不上时任务留在库里，不丢、不重复提交。
+
+- 状态：`queued`（排队）/ `running`（已提交 Hub，执行中）/ `succeeded` /
+  `failed` / `canceled`；`attempts` 记录尝试次数；
+- 面板「任务库」区块始终显示：有几个执行中、几个未完成、每条任务的状态 /
+  Hub 任务号 / 错误；
+- 面板「派活」与 `POST /api/dispatch` 在任务库启用时**默认先入库**；要沿用原来的
+  同步提交，显式传 `queue: false`；
+- 后台 worker 每 `poll_interval` 秒对账一次，并最多让
+  `concurrency`（默认 10）条任务处于在途 `running`；实际的并发执行数仍受 Hub
+  在线 Agent 的槽位限制——任务库只是不再让人工等空闲；
+- 每天 `nightly`（本地时间 `HH:MM`，默认 `03:00`）巡检一次：`running` 超过
+  `stale_timeout` 的重新排队（达到 `max_attempts` 则判失败）；`failed` 且未到
+  重试上限的重新排队；排队的任务继续按并发提交；
+- Hub 提交失败 / 网络错误按 `retry_backoff` 秒退避重试，不静默吞；
+- 也可显式入队：`POST /api/task-queue/enqueue`（单条或 `tasks: [...]` 批量）；
+  排队中的任务可取消，失败 / 已取消的可手动重试。
+
+```yaml
+task_queue:
+  backend: sqlite            # sqlite | mysql
+  path: task_queue.db        # sqlite：相对 profile 所在目录
+  concurrency: 10            # 同时在途上限；可按机器调到 20 等
+  poll_interval: 2           # worker 轮询间隔（秒）
+  nightly: "03:00"           # 每晚巡检时间；留空表示关闭
+  max_attempts: 3
+  stale_timeout: 3600        # running 多久算卡住
+  retry_backoff: 30
+  task_timeout: 3600         # 提交给 Hub 的任务超时（秒）
+  retention_days: 30         # 已完成/失败/取消的任务历史至少保留天数（0=永久）
+  # backend: mysql 时：
+  # host: 127.0.0.1
+  # port: 3306
+  # user: user
+  # password_env: MYSQL_PASSWORD   # 建议从环境变量读；password 也可但不建议明文
+  # database: multi_agent
+  # table: ma_task_queue
+```
+
+MySQL 后端需要额外安装 `PyMySQL`（`pip install PyMySQL`），SQLite 零依赖。接口与
+页面快照只回 `password_set`，不回密码；任务库的 `path` 为空时默认是 state 文件旁边
+的 `<state 文件名>.task_queue.db`，不同 profile / state 不共库。
+
+### 4.3 输入窗口任务：按 DOM id 把内容塞进面板页，再执行下一步
+
+任务库不只能派给 Hub Agent，也可以跑**面板页上的输入窗口**。一条 UI 任务把多个窗口
+（提示词、图片/文件、下拉、勾选）压在一个 JSON 里，key 是面板页的 DOM 元素 id；
+**由当前打开的面板页自己**从任务库认领任务，按 id 填好后触发下一步（不需要后端浏览器）：
+
+```json
+{
+  "windows": {
+    "quickGoal": {"type": "text", "value": "分析今日半导体板块资金面"},
+    "quickImages": {"type": "image", "files": [{"name": "chart.png", "base64": "..."}]},
+    "dRole": {"type": "select", "value": "M1"}
+  },
+  "next": {"action": "click", "id": "quickAssignBtn"},
+  "wait": {"selector": "#lastSubmit a", "timeout": 30}
+}
+```
+
+- 窗口类型：`text`/`textarea`/`number`/`password`/`search`、`select`、`checkbox`、
+  `file`/`image`；不写 `type` 时页面按元素自动判断。图片/文件在入库时读成 base64
+  写进任务 JSON（接口可用 `path`/`paths`/`base64`/`data`，也接受 `data:image/...`），
+  页面用 `DataTransfer` 塞进 `input[type=file]`。
+- `next`：`{"action": "click", "id": "按钮 DOM id"}` 或 `"按钮 id"`；`wait` 可选，
+  支持 `selector` 或 `js` 等待下一步完成；`capture` 可按 id 抓回结果文本。
+- 可选 `"app": "<公司/部门 id>"` 只让对应 `?app=` 的面板页认领。
+- 面板页每 2 秒轮询 `GET /api/task-queue?status=queued&kind=ui`，只认领本页真的有
+  这些窗口 id 的任务；`POST /api/task-queue/ui/claim` 原子置 running，
+  `POST /api/task-queue/ui/complete` 回报 succeeded/failed。多个标签页不会抢同一条。
+- 面板页「任务库」里提供 JSON 输入框可手工入库；`POST /api/task-queue/ui` 同样接受
+  上面的对象。页面「安排工作」新增 `quickImages` 多文件输入，`quickAssign()` 会把
+  图片内容随任务一起送走（保存到 `<state_dir>/.panel_uploads/`，并把路径放进任务
+  `params.attachments`）。
+- UI 任务不需要 Hub 在线；它由页面执行，后端只保存和调度状态。执行结果
+  （填充了哪些窗口、时间）落在任务 `result`，失败原因落在 `error`；页面关闭期间任务
+  留在 queued，下次打开同一页面自动继续。
+
+**历史保留**：`retention_days` 默认 30 天（0 表示永久）。夜间巡检清理的只会是超过
+保留期的 `succeeded`/`failed`/`canceled` 任务；`queued`/`running` 永远不会因为保留
+期被删。每条任务保存完整 `params`、`result`、`error`，可用
+`GET /api/task-queue?status=failed&limit=500` 回看当时内容。
+
 ## 5. profile 字段表
 
 ```yaml
@@ -179,6 +267,13 @@ tasks:                       # 面板上的「一键派活」模板
     agent: research-a        # 可选；限制模板属于哪个团队
     model_kind: judge        # 可选；派活前校验模型类型
     params: {topic: 今日A股}
+
+task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
+  backend: sqlite            # sqlite | mysql
+  path: task_queue.db
+  concurrency: 10
+  nightly: "03:00"
+  retention_days: 30
 ```
 
 校验（`ProfileError`，不静默降级）：引用必须存在（Agent / 角色 / 技能 / 知识库 / 模型档位）、
@@ -202,9 +297,17 @@ tasks:                       # 面板上的「一键派活」模板
 | GET | `/api/server-develop/run/<id>` | 单次 Server Develop 的轮次/评审/测试/发布详情 |
 | GET | `/api/server-develop/download/<id>` | 下载通过后的发布压缩包（zip） |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
+| GET | `/api/task-queue?status=&kind=&limit=` | 任务库状态：并发 / 夜间巡检 / 保留天数 / 各状态计数 / 任务明细（可按状态/类型回看历史） |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
-| POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?}` 派活 |
+| POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?, queue?}` 派活；任务库启用时默认先入库 |
+| POST | `/api/task-queue/enqueue` | 显式入任务库：单条 `{role, action, params?, agent?, model_kind?, idempotency_key?}` 或 `{tasks: [...]}` 批量 |
+| POST | `/api/task-queue/ui` | 输入窗口任务：`{windows: {DOM id: 文本或 {type,value/path/base64}}, next, wait?, capture?}` |
+| POST | `/api/task-queue/ui/claim` | 页面认领一条 queued UI 任务：`{id, client?}` |
+| POST | `/api/task-queue/ui/complete` | 页面回报结果：`{id, ok, result?, error?}` |
+| POST | `/api/task-queue/cancel` | `{id}` 取消排队中的任务 |
+| POST | `/api/task-queue/retry` | `{id}` 失败 / 已取消的任务重新排队 |
+| POST | `/api/task-queue/sweep` | 立即执行一次夜间巡检（手工排查 / 运维用） |
 | POST | `/api/orchestrate` | `{goal, template_id?, params?, wait?, planner?, timeout_s?, idempotency_key?}` 有模板直派 / 无模板拆派归并 |
 | POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?, want_to_do?, can_do?}` 建角色 |
 | POST | `/api/reload` | 重载 profile |
