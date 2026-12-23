@@ -655,19 +655,83 @@ class PanelState:
             return None
         return spec
 
-    @staticmethod
-    def _inline_ui_files(spec: Dict[str, Any], limit: int = 8 * 1024 * 1024) -> None:
-        """图片/文件在入库时就读成 base64 塞进任务 JSON，页面端不再依赖服务端路径。"""
+    # ---------- UI 任务：附件读取与 wait 条件 ----------
+    def ui_wait_js_allowed(self) -> bool:
+        """页面端 ``wait.js`` 是否允许执行；默认关（issue #207）。"""
+        cfg = dict(self.profile.task_queue or {})
+        return bool(cfg.get("allow_wait_js", False))
+
+    def _ui_upload_roots(self) -> List[Path]:
+        """UI 任务附件允许读取的根目录。
+
+        默认只到 profile 目录、state 目录与任务库文件目录；profile 里写
+        ``task_queue.ui_upload_roots`` 时按它来（相对路径按 profile 目录解析），
+        显式给了就只认这几条，不再并默认值。
+        """
+        prof_dir = Path(self.profile_path).expanduser().resolve().parent
+        cfg = dict(self.profile.task_queue or {})
+        raw = cfg.get("ui_upload_roots")
+        if isinstance(raw, (list, tuple)) and raw:
+            roots: List[Path] = []
+            for item in raw:
+                p = Path(str(item)).expanduser()
+                if not p.is_absolute():
+                    p = prof_dir / p
+                resolved = p.resolve()
+                if resolved not in roots:
+                    roots.append(resolved)
+            return roots
+        roots = [prof_dir]
+        state_dir = Path(str(self.state_path)).expanduser().resolve().parent
+        if state_dir not in roots:
+            roots.append(state_dir)
+        db = str(getattr(self.queue, "sqlite_path", "") or "")
+        if db:
+            db_dir = Path(db).expanduser().resolve().parent
+            if db_dir not in roots:
+                roots.append(db_dir)
+        return roots
+
+    def _ui_wait_js_allowed_for(self, spec: Dict[str, Any]) -> bool:
+        """这条任务是否允许带 ``wait.js``：默认只有 profile 显式开启才放行。"""
+        if self.ui_wait_js_allowed():
+            return True
+        waits: List[Dict[str, Any]] = []
+        if isinstance(spec.get("wait"), dict):
+            waits.append(spec["wait"])
+        nxt = spec.get("next")
+        if isinstance(nxt, dict) and isinstance(nxt.get("wait"), dict):
+            waits.append(nxt["wait"])
+        return not any(str(w.get("js") or "").strip() for w in waits)
+
+    def _inline_ui_files(self, spec: Dict[str, Any],
+                         limit: int = 8 * 1024 * 1024,
+                         roots: Optional[Sequence[Path]] = None) -> None:
+        """图片/文件在入库时就读成 base64 塞进任务 JSON，页面端不再依赖服务端路径。
+
+        读取只允许落在 ``_ui_upload_roots()`` 之内（``path`` / ``paths`` / ``value``
+        三条来源走同一个校验），越界直接报错——面板不能变成任意文件读取入口。
+        """
         used = 0
+        allowed = [Path(r).expanduser().resolve()
+                   for r in (roots if roots is not None else self._ui_upload_roots())]
 
         def _read(path: Any) -> Tuple[str, str]:
             nonlocal used
             p = Path(str(path)).expanduser()
-            blob = p.read_bytes()
+            try:
+                target = p.resolve(strict=True)
+            except (OSError, RuntimeError):
+                raise ValueError(f"文件不存在或不可访问：{p}") from None
+            if not any(target == r or r in target.parents for r in allowed):
+                raise ValueError(
+                    f"路径不在允许读取的范围内：{p}"
+                    f"（可读根：{'、'.join(str(r) for r in allowed)}）")
+            blob = target.read_bytes()
             used += len(blob)
             if used > limit:
                 raise ValueError(f"UI 任务附件超过 {limit // 1024 // 1024}MB 上限")
-            return p.name, base64.b64encode(blob).decode("ascii")
+            return target.name, base64.b64encode(blob).decode("ascii")
 
         for wid, val in list((spec.get("windows") or {}).items()):
             if not isinstance(val, dict):
@@ -730,6 +794,11 @@ class PanelState:
                     "error": self._queue_error or "任务库不可用"}
         payload = payload if isinstance(payload, dict) else {}
         spec = self._normalize_ui_spec(payload)
+        if spec is not None and not self._ui_wait_js_allowed_for(spec):
+            return {"ok": False, "code": "bad_request",
+                    "error": ("wait.js 已禁用：请改用 wait.selector / text / visible / "
+                              "attr 等声明式条件，或在 profile 的 "
+                              "task_queue.allow_wait_js 显式开启")}
         if spec is None:
             return {"ok": False, "code": "bad_request",
                     "error": ("UI 任务需要 windows（{窗口 id: 文本或 {type,value/path/base64}}）"
@@ -1302,6 +1371,8 @@ class PanelState:
                           "path": str(self.state_path)},
                 "cost": cost,
                 "task_queue": self.task_queue_snapshot(),
+                "security": {"wait_js_allowed": self.ui_wait_js_allowed(),
+                             "ui_upload_roots": [str(p) for p in self._ui_upload_roots()]},
             }
 
     def _orchestration_artifact_files(self, run: Dict[str, Any]) -> List[tuple[str, str, Path]]:

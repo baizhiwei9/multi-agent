@@ -39,11 +39,12 @@ import html as html_lib
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, quote, urlparse
 
 from ..modes import list_modes
@@ -116,7 +117,8 @@ def _render_plugin_page(panel: str, base_path: str, token_q: Optional[str],
 class PanelServer:
     def __init__(self, profile_path: Optional[str] = None, host: str = "127.0.0.1", port: int = 8899,
                  state_path: Optional[str] = None, overlay: Optional[str] = None,
-                 token: Optional[str] = None, workspace: Optional[str] = None):
+                 token: Optional[str] = None, workspace: Optional[str] = None,
+                 require_token: Optional[bool] = None):
         self.workspace: Optional[WorkspaceState] = None
         if workspace:
             self.workspace = WorkspaceState(workspace)
@@ -125,13 +127,18 @@ class PanelServer:
             if not profile_path:
                 raise ValueError("PanelServer 需要 profile_path 或 workspace")
             self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
-        self.token = token or None
+        self.token, self.require_token = _resolve_panel_token(
+            token, require_token, profile_path=profile_path, workspace=workspace)
         base_path = os.environ.get("MULTI_AGENT_PANEL_BASE", "").strip()
         if base_path and not base_path.startswith("/"):
             base_path = "/" + base_path
         self.base_path = base_path.rstrip("/")
+        self.cors_origins: List[str] = [x.strip() for x in
+                                        os.environ.get("MULTI_AGENT_PANEL_CORS", "").split(",")
+                                        if x.strip()]
         handler = _make_handler(self.state, self.token, self.workspace,
-                                self.base_path)
+                                self.base_path, cors_origins=self.cors_origins,
+                                wait_js_allowed=self._wait_js_allowed())
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
         self.host = host
@@ -143,12 +150,25 @@ class PanelServer:
         host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
         return f"http://{host}:{self.port}"
 
+    @property
+    def url_with_token(self) -> str:
+        """面板实际可打开的地址：开了鉴权就把 token 带上，省得人去翻文件。"""
+        if not self.token:
+            return self.url + "/"
+        return self.url + "/?token=" + quote(self.token, safe="")
+
+    def _wait_js_allowed(self) -> bool:
+        return any(st.ui_wait_js_allowed() for st in self._worker_states()
+                   if hasattr(st, "ui_wait_js_allowed"))
+
     def serve_forever(self) -> None:
         self._start_workers()
+        print(f"[panel] {self.url_with_token}")
         self._httpd.serve_forever()
 
     def start_background(self) -> threading.Thread:
         self._start_workers()
+        print(f"[panel] {self.url_with_token}")
         self._thread = threading.Thread(target=self._httpd.serve_forever,
                                         name="panel-http", daemon=True)
         self._thread.start()
@@ -173,9 +193,84 @@ class PanelServer:
         self._httpd.server_close()
 
 
+def _resolve_panel_token(token: Optional[str], require_token: Optional[bool],
+                         profile_path: Optional[str] = None,
+                         workspace: Optional[str] = None) -> tuple[Optional[str], bool]:
+    """面板鉴权 token：显式传入 > 环境变量 > 落盘文件（没有就生成）。
+
+    默认必须带 token（issue #207：无 token 时任意网页都能把面板当本地文件读取入口）。
+    ``MULTI_AGENT_PANEL_NO_TOKEN=1`` 或构造时传 ``require_token=False`` 可显式关掉，
+    仅供本机调试。token 不写进 profile YAML（会丢注释、进版本库），落在 profile 旁的
+    ``<profile>.panel_token``（0600）或 ``$MULTI_AGENT_PANEL_TOKEN_FILE``。
+    """
+    if require_token is None:
+        flag = os.environ.get("MULTI_AGENT_PANEL_NO_TOKEN", "").strip().lower()
+        require_token = flag not in ("1", "true", "yes", "on")
+    if not require_token:
+        return (token or None), False
+    if token:
+        return token, True
+    env = os.environ.get("MULTI_AGENT_PANEL_TOKEN", "").strip()
+    if env:
+        return env, True
+    file_hint = os.environ.get("MULTI_AGENT_PANEL_TOKEN_FILE", "").strip()
+    if file_hint:
+        token_path = Path(file_hint).expanduser()
+    elif profile_path:
+        token_path = Path(profile_path).expanduser().with_suffix(
+            Path(profile_path).suffix + ".panel_token")
+    elif workspace:
+        ws = Path(workspace).expanduser()
+        if ws.is_dir():
+            token_path = ws / ".panel_token"
+        else:
+            token_path = ws.with_suffix(ws.suffix + ".panel_token")
+    else:
+        return secrets.token_urlsafe(24), True
+    try:
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing, True
+    except OSError:
+        pass
+    value = secrets.token_urlsafe(24)
+    try:
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(token_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (value + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        try:
+            existing = token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing = ""
+        if existing:
+            return existing, True
+    except OSError:
+        return value, True  # 落不了盘也不退化成无鉴权，只退化成进程内 token
+    return value, True
+
+
+def _cors_allowed(origin: str, host: str, extra: Optional[List[str]] = None) -> bool:
+    """跨域放行判定：同源（Origin 与 Host 一致）或显式白名单。"""
+    if not origin:
+        return False
+    if origin in (extra or []):
+        return True
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    return bool(parsed.netloc) and parsed.netloc.lower() == (host or "").lower()
+
+
 def _make_handler(state: PanelState, token: Optional[str],
                   workspace: Optional[WorkspaceState] = None,
-                  base_path: str = ""):
+                  base_path: str = "",
+                  cors_origins: Optional[List[str]] = None,
+                  wait_js_allowed: bool = False):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MultiAgentPanel/1.0"
         protocol_version = "HTTP/1.1"
@@ -197,7 +292,14 @@ def _make_handler(state: PanelState, token: Optional[str],
             return supplied == token
 
         def _cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            # 跨域默认不放行：只有同源或显式白名单（MULTI_AGENT_PANEL_CORS）才回 CORS 头。
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return
+            if not _cors_allowed(origin, self.headers.get("Host") or "", cors_origins):
+                return
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type, X-Panel-Token, Authorization")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -419,7 +521,10 @@ def _make_handler(state: PanelState, token: Optional[str],
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
-                return self._html(PANEL_HTML.replace("__PANEL_BASE__", base_path))
+                page = PANEL_HTML.replace("__PANEL_BASE__", base_path)
+                page = page.replace("__WAIT_JS_ALLOWED__",
+                                    "true" if wait_js_allowed else "false")
+                return self._html(page)
             if path == "/healthz":
                 return self._send(200, {"ok": True})
             if not self._authorized():

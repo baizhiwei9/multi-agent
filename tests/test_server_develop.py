@@ -444,7 +444,7 @@ server_develop:
   work_root: {tmp_path / "sd-runs"}
   max_rounds: 2
 """, encoding="utf-8")
-    srv = PanelServer(workspace=str(ws), port=0)
+    srv = PanelServer(workspace=str(ws), port=0, require_token=False)
     srv.start_background()
     try:
         with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310
@@ -515,7 +515,7 @@ server_develop:
   repo_root: {FIXTURE / "repo"}
   work_root: {tmp_path / "sd-runs"}
 """, encoding="utf-8")
-    srv = PanelServer(workspace=str(ws), port=0)
+    srv = PanelServer(workspace=str(ws), port=0, require_token=False)
     srv.start_background()
     try:
         manager = srv.workspace.server_develop_manager()
@@ -548,7 +548,7 @@ apps:
     profile: {profile}
 server_develop: false
 """, encoding="utf-8")
-    srv = PanelServer(workspace=str(ws), port=0)
+    srv = PanelServer(workspace=str(ws), port=0, require_token=False)
     srv.start_background()
     try:
         with urllib.request.urlopen(srv.url + "/", timeout=5) as r:  # noqa: S310

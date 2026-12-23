@@ -305,7 +305,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="生成自包含静态快照后退出（数据内联、只读、不需要端口）")
     p.add_argument("--offline", action="store_true",
                    help="生成快照时不连 Hub（运行态显示为未知）")
-    p.add_argument("--token", default=None)
+    p.add_argument("--token", default=None,
+                   help="面板鉴权 token；留空则用 MULTI_AGENT_PANEL_TOKEN 或生成并落到 <profile>.panel_token")
+    p.add_argument("--no-token", action="store_true",
+                   help="显式关掉面板鉴权（仅本机调试；日志会提示）")
 
     p = sub.add_parser("modes", help="三种运行模式：plugin / standalone / panel")
     p.add_argument("--json", action="store_true")
@@ -500,11 +503,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         panel = PanelServer(None if a.workspace else a.profile,
                             host=a.host, port=a.port, state_path=a.state,
                             overlay=a.overlay, token=a.token,
-                            workspace=a.workspace)
+                            workspace=a.workspace,
+                            require_token=(False if getattr(a, "no_token", False) else None))
         if panel.workspace is not None:
             ws = panel.workspace.snapshot()
             print(f"[panel] {ws['workspace']['title'] or ws['workspace']['name']} · "
-                  f"workspace={ws['workspace']['name']} on {panel.url}")
+                  f"workspace={ws['workspace']['name']} on {panel.url_with_token}")
             print("[panel] apps=" + ",".join(ws["apps"][i]["id"] for i in range(len(ws["apps"]))))
             print("[panel] " + json.dumps(ws["counts"], ensure_ascii=False))
             if a.print_json:
@@ -517,7 +521,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 panel.stop()
             return 0
         prof = panel.state.profile
-        print(f"[panel] {prof.title or prof.name} · mode={prof.mode} on {panel.url}")
+        print(f"[panel] {prof.title or prof.name} · mode={prof.mode} on {panel.url_with_token}")
         print("[panel] " + json.dumps(prof.counts(), ensure_ascii=False))
         if prof.warnings:
             print("[panel] 注意：" + "；".join(prof.warnings))

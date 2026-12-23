@@ -34,6 +34,15 @@ def test_build_html_escapes_script_close_tag():
     assert "<\\/script>" in body
 
 
+def test_build_html_replaces_wait_js_flag():
+    """模板里的 __WAIT_JS_ALLOWED__ 必须被替换，否则快照脚本整段 ReferenceError。"""
+    html = build_html({"profile": {"name": "t"}, "counts": {}, "roles": [],
+                       "agents": []},
+                      {"ok": True}, offline=True, when="now")
+    assert "__WAIT_JS_ALLOWED__" not in html
+    assert "const WAIT_JS_ALLOWED = false;" in html
+
+
 def test_render_snapshot_writes_offline_file(tmp_path):
     out = tmp_path / "snap.html"
     res = render_snapshot(str(PROFILE), str(out), offline=True,

@@ -345,7 +345,8 @@ def test_ui_task_failure_is_recorded(tmp_path):
 def test_http_task_queue_endpoints(tmp_path):
     src = tmp_path / "p.yaml"
     src.write_text(BASE, encoding="utf-8")
-    srv = PanelServer(str(src), port=0, state_path=str(tmp_path / "s.json"))
+    srv = PanelServer(str(src), port=0, state_path=str(tmp_path / "s.json"),
+                 require_token=False)
     srv.start_background()
     base = srv.url
     try:

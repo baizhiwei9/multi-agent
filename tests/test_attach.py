@@ -302,7 +302,7 @@ def test_panel_connect_hub_persists_url_only_and_lists_teams(tmp_path, monkeypat
 def test_panel_http_teams_hub_and_register_routes(tmp_path):
     srv = PanelServer(profile_path=str(PROFILES / "debate_stock.yaml"),
                       state_path=str(tmp_path / "s.json"),
-                      host="127.0.0.1", port=0)
+                      host="127.0.0.1", port=0, require_token=False)
     srv.start_background()
     try:
         code, data = _http(srv.url + "/api/teams")
@@ -524,7 +524,7 @@ def test_teams_attach_commands_all_runtimes_and_panel_preset(tmp_path, monkeypat
 def test_panel_http_teams_preset_route(tmp_path):
     srv = PanelServer(profile_path=str(PROFILES / "meeting.yaml"),
                       state_path=str(tmp_path / "s.json"),
-                      host="127.0.0.1", port=0)
+                      host="127.0.0.1", port=0, require_token=False)
     srv.start_background()
     try:
         code, data = _http(srv.url + "/api/teams")

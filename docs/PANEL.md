@@ -274,6 +274,10 @@ task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
   concurrency: 10
   nightly: "03:00"
   retention_days: 30
+  # UI 任务附件只允许读这些根目录（相对 profile 目录）；不配就是 profile 目录 + state 目录
+  ui_upload_roots: [uploads]
+  # 页面 wait.js（在面板页里 eval 任务 JSON 的字符串）默认禁用，要开才写 true
+  allow_wait_js: false
 ```
 
 校验（`ProfileError`，不静默降级）：引用必须存在（Agent / 角色 / 技能 / 知识库 / 模型档位）、
@@ -318,7 +322,13 @@ task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
 | POST | `/api/server-develop/preflight` | `{requirement, repo_root?}` 前置检查：按需求/仓库推断外部工具并检查是否安装 |
 | POST | `/api/server-develop/install` | `{tool_ids, requirement, repo_root?}` 安装检查清单里可自动安装的缺失 Python 包 |
 
-带 `--token` 时校验 `X-Panel-Token` / `Authorization: Bearer`；浏览器也可用 `?token=…`。
+面板默认**强制鉴权**：`--token` / `MULTI_AGENT_PANEL_TOKEN` 都没给时，启动会生成一个 token
+写到 `<profile>.panel_token`（0600，可用 `MULTI_AGENT_PANEL_TOKEN_FILE` 改位置），并在启动日志
+打印带 token 的地址；请求校验 `X-Panel-Token` / `Authorization: Bearer`，浏览器也可用 `?token=…`。
+仅本机调试需要无鉴权时用 `--no-token`（或 `MULTI_AGENT_PANEL_NO_TOKEN=1`），面板会在日志里提示。
+
+跨域默认不放行：只有同源（`Origin` 与 `Host` 一致）或 `MULTI_AGENT_PANEL_CORS` 列出的来源才回
+`Access-Control-Allow-*`；不再无条件发 `Access-Control-Allow-Origin: *`。
 
 ## 7. overlay：面板改动不回写 YAML
 

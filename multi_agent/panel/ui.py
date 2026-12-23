@@ -270,6 +270,7 @@ let DATA = null, MODES = [];
 const PARAMS = new URLSearchParams(location.search);
 const APP = PARAMS.get("app") || "";
 const TOKEN = PARAMS.get("token") || "";
+const WAIT_JS_ALLOWED = __WAIT_JS_ALLOWED__;
 const BASE = "__PANEL_BASE__";
 let TEAMS = [];
 const $ = id => document.getElementById(id);
@@ -1099,8 +1100,25 @@ async function uiRunNext(spec) {
   }
   const wait = spec.wait || nxt.wait || null;
   if (wait && wait.selector) {
-    await uiWaitFor(() => !!document.querySelector(wait.selector), wait.timeout);
+    const sel = wait.selector;
+    await uiWaitFor(() => {
+      const el = document.querySelector(sel);
+      if (!el) return false;
+      if (wait.visible && !(el.offsetWidth || el.offsetHeight || el.getClientRects().length)) return false;
+      if (wait.text != null && !String(el.innerText || el.textContent || "").includes(String(wait.text))) return false;
+      if (wait.value != null && String(el.value == null ? "" : el.value) !== String(wait.value)) return false;
+      if (wait.attr && wait.attrName && el.getAttribute(String(wait.attrName)) !== String(wait.attr)) return false;
+      return true;
+    }, wait.timeout);
+  } else if (wait && wait.text != null && !wait.selector) {
+    const needle = String(wait.text);
+    await uiWaitFor(() => String(document.body.innerText || "").includes(needle), wait.timeout);
   } else if (wait && wait.js) {
+    // wait.js 是页面里 eval 任务 JSON 的字符串；未显式开启（profile task_queue.allow_wait_js）
+    // 一律不执行，让入队时就被服务端拦下，这里再兜一层。
+    if (!WAIT_JS_ALLOWED) {
+      throw new Error("wait.js 已被禁用：请改用 selector/text/visible/attr 声明式条件");
+    }
     await uiWaitFor(() => {
       try { return !!(new Function("return (" + wait.js + ")")()); } catch (e) { return false; }
     }, wait.timeout);

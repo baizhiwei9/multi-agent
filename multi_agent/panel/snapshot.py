@@ -70,7 +70,8 @@ def build_html(panel: Dict[str, Any], overview: Dict[str, Any], *,
             "</script>\n")
     if _SCRIPT_ANCHOR not in PANEL_HTML:
         raise RuntimeError("页面模板缺少数据锚点，快照生成中止（模板被改过？）")
-    html = PANEL_HTML.replace(_SCRIPT_ANCHOR, stub + _SCRIPT_ANCHOR, 1)
+    html = PANEL_HTML.replace("__WAIT_JS_ALLOWED__", "false")
+    html = html.replace(_SCRIPT_ANCHOR, stub + _SCRIPT_ANCHOR, 1)
     if _BODY_ANCHOR not in html:
         raise RuntimeError("页面模板缺少 <body> 锚点，快照生成中止")
     return html.replace(_BODY_ANCHOR, _BODY_ANCHOR + _banner(offline, when), 1)

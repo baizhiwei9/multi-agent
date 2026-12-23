@@ -252,7 +252,8 @@ def test_state_survives_reload(tmp_path):
 def test_panel_http_endpoints(tmp_path):
     src = tmp_path / "p.yaml"
     src.write_text(BASE, encoding="utf-8")
-    srv = PanelServer(str(src), port=0, state_path=str(tmp_path / "s.json"))
+    srv = PanelServer(str(src), port=0, state_path=str(tmp_path / "s.json"),
+                 require_token=False)
     srv.start_background()
     base = srv.url
     try:
