@@ -70,13 +70,24 @@ def _post(url: str, body: dict):
 
 
 # ---------------------------------------------------------------- 附件白名单
-def test_ui_upload_roots_allow_profile_dir_and_reject_outside(tmp_path):
+def test_ui_upload_roots_allow_only_upload_dir(tmp_path):
     st = _state(tmp_path)
-    img = tmp_path / "a.png"
+    uploads = tmp_path / ".panel_uploads"
+    uploads.mkdir()
+    img = uploads / "a.png"
     img.write_bytes(b"img")
     ok = st.enqueue_ui_task({"windows": {"w": {"type": "image", "path": str(img)}},
                              "next": "go"})
     assert ok["ok"] is True and ok["task"]["kind"] == "ui"
+
+    # profile 目录本身不再默认可读：配置旁边的文件 / 凭据不能借 UI 任务读走。
+    sibling = tmp_path / "sibling.png"
+    sibling.write_bytes(b"secret")
+    bad_sibling = st.enqueue_ui_task({
+        "windows": {"w": {"type": "image", "path": str(sibling)}},
+        "next": "go"})
+    assert bad_sibling["ok"] is False
+    assert "允许读取的范围" in bad_sibling["error"]
 
     bad = st.enqueue_ui_task({"windows": {"w": {"type": "image",
                                                 "path": str(_outside(tmp_path))}},
@@ -101,7 +112,9 @@ def test_ui_value_path_is_also_whitelisted(tmp_path):
                                "next": "go"})
     assert bad2["ok"] is False and "允许读取的范围" in bad2["error"]
 
-    inside = tmp_path / "b.png"
+    uploads = tmp_path / ".panel_uploads"
+    uploads.mkdir()
+    inside = uploads / "b.png"
     inside.write_bytes(b"v")
     ok = st.enqueue_ui_task({"windows": {"w": {"type": "text", "files": [],
                                                "value": str(inside)}},
@@ -128,6 +141,25 @@ def test_ui_upload_roots_config_override(tmp_path):
     bad = st.enqueue_ui_task({"windows": {"w": {"type": "image", "path": str(sibling)}},
                               "next": "go"})
     assert bad["ok"] is False and "允许读取的范围" in bad["error"]
+
+
+def test_ui_upload_dir_custom_and_empty_roots(tmp_path):
+    uploads = tmp_path / "my-uploads"
+    uploads.mkdir()
+    img = uploads / "e.png"
+    img.write_bytes(b"e")
+    yaml_text = BASE.replace('nightly: ""', 'nightly: ""\n  ui_upload_dir: my-uploads')
+    st = _state(tmp_path, yaml_text)
+    assert st.enqueue_ui_task({"windows": {"w": {"type": "image",
+                                                 "path": str(img)}},
+                               "next": "go"})["ok"] is True
+    assert st.ui_upload_dir() == uploads.resolve()
+
+    deny = _state(tmp_path, BASE.replace('nightly: ""',
+                                         'nightly: ""\n  ui_upload_roots: []'))
+    assert deny.enqueue_ui_task({"windows": {"w": {"type": "image",
+                                                   "path": str(img)}},
+                                 "next": "go"})["ok"] is False
 
 
 def test_http_enqueue_entry_also_enforces_roots(tmp_path):

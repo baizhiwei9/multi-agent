@@ -273,7 +273,9 @@ def test_cancel_and_manual_retry(tmp_path):
 
 def test_ui_task_windows_and_next_are_normalized(tmp_path):
     st = _state(tmp_path, FakeHub(alive=False))
-    img = tmp_path / "a.png"
+    uploads = tmp_path / ".panel_uploads"
+    uploads.mkdir()
+    img = uploads / "a.png"
     img.write_bytes(b"img-bytes")
     ok = st.enqueue_ui_task({
         "windows": {
