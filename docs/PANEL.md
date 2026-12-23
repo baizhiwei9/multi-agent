@@ -150,7 +150,7 @@ task_queue:
   # host: 127.0.0.1
   # port: 3306
   # user: user
-  # password_env: MYSQL_PASSWORD   # 密码只从环境变量读，不写进配置/状态
+  # password_env: MYSQL_PASSWORD   # 建议从环境变量读；password 也可但不建议明文
   # database: multi_agent
   # table: ma_task_queue
 ```
