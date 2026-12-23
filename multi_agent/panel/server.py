@@ -52,7 +52,7 @@ from .server_develop import render_server_develop_html
 from .ui import PANEL_HTML
 from .workspace import WorkspaceState, render_company_html
 
-MAX_BODY = 1 << 20
+MAX_BODY = 8 << 20
 
 _PLUGIN_PAGES = [
     ("creative-workbench", "创作平台"),
@@ -137,6 +137,15 @@ class PanelServer:
         self.host = host
         self.port = self._httpd.server_address[1]
         self._thread: Optional[threading.Thread] = None
+        panel_base = self.url + self.base_path
+        if self.workspace is not None:
+            for app_id, app_state in self.workspace.apps.items():
+                app_state.ui_base_url = (panel_base + "/?app="
+                                         + quote(str(app_id)))
+                app_state.ui_token = self.token or ""
+        else:
+            self.state.ui_base_url = panel_base + "/"
+            self.state.ui_token = self.token or ""
 
     @property
     def url(self) -> str:
@@ -512,8 +521,10 @@ def _make_handler(state: PanelState, token: Optional[str],
                 if path == "/api/task-queue":
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["200"])[0])
+                    status = (q.get("status") or [""])[0].strip() or None
                     return self._send(200, {"ok": True,
-                                            **st.task_queue_snapshot(limit=limit)})
+                                            **st.task_queue_snapshot(
+                                                limit=limit, status=status)})
                 if path == "/api/tasks":
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["100"])[0])
@@ -603,7 +614,8 @@ def _make_handler(state: PanelState, token: Optional[str],
                 if path == "/api/assign":
                     res = st.assign_agent(str(body.get("goal") or ""),
                                           str(body.get("preset") or ""),
-                                          str(body.get("cwd") or ""))
+                                          str(body.get("cwd") or ""),
+                                          images=body.get("images"))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/claim":
                     res = st.claim(str(body.get("role") or ""),
@@ -648,6 +660,9 @@ def _make_handler(state: PanelState, token: Optional[str],
                                            "enqueued": sum(
                                                1 for r in results if r.get("ok"))})
                     res = st.enqueue_task(body)
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/ui":
+                    res = st.enqueue_ui_task(body)
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/task-queue/retry":
                     res = st.retry_queue_task(str(body.get("id") or ""))

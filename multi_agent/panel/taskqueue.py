@@ -34,13 +34,13 @@ ALL_STATUSES = UNFINISHED_STATUSES + TERMINAL_STATUSES
 
 _COLUMNS = (
     "id", "capability", "action", "params", "agent_id", "model_kind", "source",
-    "status", "attempts", "max_attempts", "hub_task_id", "result", "error",
+    "kind", "status", "attempts", "max_attempts", "hub_task_id", "result", "error",
     "idempotency_key", "round_id", "created_at", "updated_at", "started_at",
     "finished_at", "next_run_at",
 )
 _UPDATABLE = {
     "capability", "action", "params", "agent_id", "model_kind", "source",
-    "status", "attempts", "max_attempts", "hub_task_id", "result", "error",
+    "kind", "status", "attempts", "max_attempts", "hub_task_id", "result", "error",
     "round_id", "updated_at", "started_at", "finished_at", "next_run_at",
 }
 
@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS {self.table} (
     agent_id TEXT NOT NULL DEFAULT '',
     model_kind TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'panel',
+    kind TEXT NOT NULL DEFAULT 'dispatch',
     status TEXT NOT NULL DEFAULT 'queued',
     attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3,
@@ -158,6 +159,12 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
 );
 """)
             self._conn.commit()
+            cols = {str(r.get("name") or "")
+                    for r in self._rows(f"PRAGMA table_info({self.table})")}
+            if "kind" not in cols:
+                self._exec(
+                    f"ALTER TABLE {self.table} ADD COLUMN "
+                    "kind TEXT NOT NULL DEFAULT 'dispatch'", commit=True)
             return
         self._exec(f"""
 CREATE TABLE IF NOT EXISTS {self.table} (
@@ -168,6 +175,7 @@ CREATE TABLE IF NOT EXISTS {self.table} (
     agent_id VARCHAR(191) NOT NULL DEFAULT '',
     model_kind VARCHAR(32) NOT NULL DEFAULT '',
     source VARCHAR(32) NOT NULL DEFAULT 'panel',
+    kind VARCHAR(16) NOT NULL DEFAULT 'dispatch',
     status VARCHAR(16) NOT NULL DEFAULT 'queued',
     attempts INT NOT NULL DEFAULT 0,
     max_attempts INT NOT NULL DEFAULT 3,
@@ -184,6 +192,13 @@ CREATE TABLE IF NOT EXISTS {self.table} (
     INDEX idx_{self.table}_status_created (status, created_at)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
 """, commit=True)
+        try:
+            self._exec(
+                f"ALTER TABLE {self.table} ADD COLUMN "
+                "kind VARCHAR(16) NOT NULL DEFAULT 'dispatch'", commit=True)
+        except Exception as e:  # noqa: BLE001 - 已有该列时 MySQL 报 Duplicate column
+            if "Duplicate column" not in str(e) and "duplicate" not in str(e).lower():
+                raise
         self._exec(f"""
 CREATE TABLE IF NOT EXISTS {self.meta_table} (
     meta_key VARCHAR(64) PRIMARY KEY,
@@ -248,6 +263,7 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
                 d["result"] = raw_result
         d["attempts"] = int(d.get("attempts") or 0)
         d["max_attempts"] = int(d.get("max_attempts") or 1)
+        d["kind"] = str(d.get("kind") or "dispatch")
         d["unfinished"] = d.get("status") in UNFINISHED_STATUSES
         return d
 
@@ -298,7 +314,7 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
     # ---------- 写 ----------
     def enqueue(self, *, capability: str, action: str,
                 params: Optional[Dict[str, Any]] = None, agent_id: str = "",
-                model_kind: str = "", source: str = "panel",
+                model_kind: str = "", source: str = "panel", kind: str = "dispatch",
                 idempotency_key: str = "", round_id: str = "",
                 max_attempts: Optional[int] = None,
                 next_run_at: Optional[float] = None) -> tuple[Dict[str, Any], bool]:
@@ -317,14 +333,15 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
                 self._exec(
                     f"""INSERT INTO {self.table}
                         (id, capability, action, params, agent_id, model_kind, source,
-                         status, attempts, max_attempts, hub_task_id, result, error,
+                         kind, status, attempts, max_attempts, hub_task_id, result, error,
                          idempotency_key, round_id, created_at, updated_at,
                          started_at, finished_at, next_run_at)
-                        VALUES (?,?,?,?,?,?,?,'queued',0,?,'',NULL,NULL,?,?,?,?,
+                        VALUES (?,?,?,?,?,?,?,?,'queued',0,?,'',NULL,NULL,?,?,?,?,
                                 NULL,NULL,?)""",
                     (task_id, str(capability), str(action),
                      json.dumps(params, ensure_ascii=False, default=str),
                      str(agent_id or ""), str(model_kind or ""), str(source or "panel"),
+                     str(kind or "dispatch"),
                      attempts_max, key, str(round_id or ""), now, now, next_run_at),
                     commit=True)
             except Exception:
@@ -400,6 +417,26 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
     def cancel(self, task_id: str, error: str = "") -> Optional[Dict[str, Any]]:
         now = time.time()
         return self.finish(task_id, "canceled", error=error or "已取消")
+
+    def purge_history(self, now: Optional[float] = None,
+                      retention_days: int = 30) -> int:
+        """只清理超过保留期的终态任务；queued/running 永不因保留期被删。"""
+        days = int(retention_days or 0)
+        if days <= 0:
+            return 0
+        cutoff = float(now if now is not None else time.time()) - days * 86400.0
+        with self._lock:
+            cur = self._exec(
+                f"""DELETE FROM {self.table}
+                    WHERE status IN ('succeeded','failed','canceled')
+                      AND COALESCE(finished_at, updated_at, created_at) < ?""",
+                (cutoff,), commit=True)
+            deleted = int(getattr(cur, "rowcount", 0) or 0)
+            try:
+                cur.close()
+            except Exception:  # pragma: no cover
+                pass
+        return deleted
 
     # ---------- 元数据（夜间巡检时间等） ----------
     def get_meta(self, key: str) -> str:

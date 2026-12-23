@@ -69,6 +69,7 @@ TASK_QUEUE_DEFAULTS = {
     "stale_timeout": 3600.0,
     "retry_backoff": 30.0,
     "task_timeout": 3600.0,
+    "retention_days": 30,
 }
 
 
@@ -365,12 +366,15 @@ def _parse_task_queue(raw: Any) -> Dict[str, Any]:
         cfg["concurrency"] = _num("concurrency", 10, int)
         cfg["port"] = _num("port", 3306, int)
         cfg["max_attempts"] = _num("max_attempts", 3, int)
+        cfg["retention_days"] = _num("retention_days", 30, int)
     except (TypeError, ValueError):
         raise ProfileError("task_queue 的 concurrency/port/max_attempts 应为整数") from None
     _require(1 <= cfg["concurrency"] <= 100,
              "task_queue.concurrency 应在 1..100 之间")
     _require(1 <= cfg["port"] <= 65535, "task_queue.port 应在 1..65535 之间")
     _require(cfg["max_attempts"] >= 1, "task_queue.max_attempts 至少为 1")
+    _require(cfg["retention_days"] >= 0,
+             "task_queue.retention_days 不能小于 0（0 表示永久保留）")
     try:
         cfg["poll_interval"] = _num("poll_interval", 2.0, float)
         cfg["stale_timeout"] = _num("stale_timeout", 3600.0, float)

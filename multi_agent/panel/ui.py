@@ -108,7 +108,10 @@ PANEL_HTML = r"""<!doctype html>
     <label style="flex:1;min-width:280px">工作内容 / 目标
       <textarea id="quickGoal" rows="2" placeholder="例如：分析今日半导体板块资金面并给出结论"></textarea>
     </label>
-    <button class="primary" onclick="quickAssign()">安排</button>
+    <label style="flex:1;min-width:200px">图片 / 附件（可选，可多选）
+      <input id="quickImages" type="file" accept="image/*,.pdf,.csv,.json,.txt" multiple>
+    </label>
+    <button id="quickAssignBtn" class="primary" onclick="quickAssign()">安排</button>
     <span class="muted" id="quickState"></span>
   </div>
   <div class="sub muted">这里原样通过 Hub 协议发给本部门 Agent（和聊天窗口同一套原生 DSH 指令/技能/工具）；
@@ -164,7 +167,7 @@ PANEL_HTML = r"""<!doctype html>
     <label style="flex:1;min-width:200px">参数（JSON）
       <input id="oParams" class="mono" value='{}'>
     </label>
-    <button class="primary" onclick="orchestrateGoal()">编排执行</button>
+    <button id="orchestrateBtn" class="primary" onclick="orchestrateGoal()">编排执行</button>
     <button onclick="load()">刷新状态</button>
   </div>
   <div class="sub muted">有模板直接派给模板经理；无模板走规划档拆图并校验，再按能力目录的模型/槽位/自我上报名单派发。</div>
@@ -186,13 +189,18 @@ PANEL_HTML = r"""<!doctype html>
     <label style="flex:1;min-width:220px">参数（JSON）
       <input id="dParams" class="mono" value='{"topic":"今日A股"}'>
     </label>
-    <button class="primary" onclick="dispatchTask()">派活</button>
+    <button id="dispatchBtn" class="primary" onclick="dispatchTask()">派活</button>
   </div>
 </div>
 
 <h2>任务库 <span class="count" id="queueCount"></span></h2>
 <div class="box">
   <div class="sub" id="queueMeta"></div>
+  <div style="margin:10px 0">
+    <div class="sub muted">把一条「输入窗口任务」放进库：按 DOM id 把文本/图片塞进面板页输入框，再触发下一步（后端浏览器自动化执行）。</div>
+    <textarea id="uiTaskSpec" rows="3" class="mono" style="width:100%">{"windows":{"quickGoal":{"type":"text","value":"分析今日半导体板块资金面"}},"next":{"action":"click","id":"quickAssignBtn"}}</textarea>
+    <button class="primary" onclick="enqueueUiTask()">入任务库（填窗口）</button>
+  </div>
   <div style="overflow:auto"><table id="queue">
     <thead><tr><th>任务</th><th>角色/动作</th><th>Agent</th><th>状态</th>
       <th>尝试</th><th>Hub 任务</th><th>创建时间</th><th>错误</th><th></th></tr></thead>
@@ -969,10 +977,11 @@ function renderTaskQueue(d) {
     : (q.configured ? "初始化失败" : "未启用");
   $("queueMeta").innerHTML = q.enabled
     ? `后端 <b>${esc(q.backend)}</b> · 并发上限 ${esc(q.concurrency)} · 夜间巡检 ${esc(q.nightly || "关")}`
+      + ` · 任务历史保留 ${esc(q.retention_days || 0)} 天`
       + ` · 已完成 ${esc(c.succeeded || 0)} · 失败 ${esc(c.failed || 0)}`
       + (q.error ? ` · <span class="bad">${esc(q.error)}</span>` : "")
       + (q.last_nightly && q.last_nightly.date
-          ? ` · 上次巡检 ${esc(q.last_nightly.date)}（重排 ${esc(q.last_nightly.requeued || 0)}）`
+          ? ` · 上次巡检 ${esc(q.last_nightly.date)}（重排 ${esc(q.last_nightly.requeued || 0)}，清理 ${esc(q.last_nightly.purged || 0)}）`
           : "")
     : (q.configured
         ? `<span class="bad">任务库不可用：${esc(q.error || "初始化失败")}</span>`
@@ -989,7 +998,8 @@ function renderTaskQueue(d) {
     const params = t.params ? JSON.stringify(t.params) : "";
     return `<tr>
       <td class="mono">${esc(t.id)}</td>
-      <td><code>${esc(t.capability || "")}/${esc(t.action || "")}</code>
+      <td><span class="chip">${esc(t.kind === "ui" ? "UI 填窗口" : "派活")}</span>
+        <code>${esc(t.capability || "")}/${esc(t.action || "")}</code>
         ${params ? `<div class="muted" title="${esc(params)}" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(params)}</div>` : ""}</td>
       <td><code>${esc(t.agent_id || "")}</code></td>
       <td class="${cls}">${esc(QUEUE_STATE[st] || st)}</td>
@@ -1002,6 +1012,12 @@ function renderTaskQueue(d) {
 }
 function queueCancel(id) { post("/api/task-queue/cancel", {id}); }
 function queueRetry(id) { post("/api/task-queue/retry", {id}); }
+function enqueueUiTask() {
+  let spec = null;
+  try { spec = JSON.parse($("uiTaskSpec").value || "{}"); }
+  catch (e) { return toast("UI 任务 JSON 不合法：" + e.message, true); }
+  post("/api/task-queue/ui", spec);
+}
 function showOrchLink(id) {
   const box = $("lastSubmit");
   if (!box) return;
@@ -1021,8 +1037,21 @@ async function quickAssign() {
   const state = $("quickState");
   state.textContent = "提交中…";
   try {
-    const r = await api("/api/assign", {goal});
+    const input = $("quickImages");
+    const files = Array.from((input && input.files) || []);
+    const images = [];
+    for (const f of files) {
+      const data = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || "").split(",").pop() || "");
+        fr.onerror = () => reject(fr.error || new Error("读取文件失败"));
+        fr.readAsDataURL(f);
+      });
+      images.push({name: f.name, type: f.type || "", data_base64: data});
+    }
+    const r = await api("/api/assign", {goal, images});
     $("quickGoal").value = "";
+    if (input) input.value = "";
     const runId = (r.run || {}).id || "";
     state.textContent = "已提交";
     await load();

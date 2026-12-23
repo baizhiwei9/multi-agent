@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import copy
+import base64
 import json
 import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -32,6 +34,7 @@ from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
                           split_goal)
 from .taskqueue import QueueWorker, TaskQueue
 from .teams import discover_teams, sibling_profile_paths
+from .ui_driver import run_ui_task
 from ..observability.usage_context import scope as usage_scope
 from ..observability import usage_store
 
@@ -455,12 +458,20 @@ class PanelState:
         self.queue: Optional[TaskQueue] = None
         self._queue_error = ""
         self._queue_worker: Optional[QueueWorker] = None
+        self.ui_base_url = os.environ.get("MULTI_AGENT_PANEL_URL", "")
+        self.ui_token = ""
+        self._ui_pool: Optional[ThreadPoolExecutor] = None
+        self._ui_active: set = set()
+        self._ui_lock = threading.Lock()
         self._init_task_queue()
 
     def _init_task_queue(self) -> None:
         cfg = dict(self.profile.task_queue or {})
         if not cfg.get("enabled"):
             return
+        ui_cfg = cfg.get("ui")
+        if isinstance(ui_cfg, dict) and ui_cfg.get("base_url"):
+            self.ui_base_url = str(ui_cfg.get("base_url"))
         try:
             self.queue = TaskQueue(
                 cfg, base_dir=str(Path(self.profile_path).expanduser().parent))
@@ -535,7 +546,8 @@ class PanelState:
         raise OSError(self._state_error)
 
     # ---------- 任务库（持久化队列） ----------
-    def task_queue_snapshot(self, limit: int = 200) -> Dict[str, Any]:
+    def task_queue_snapshot(self, limit: int = 200,
+                            status: Optional[str] = None) -> Dict[str, Any]:
         cfg = dict(self.profile.task_queue or {})
         counts = {s: 0 for s in ("queued", "running", "succeeded", "failed",
                                  "canceled")}
@@ -546,7 +558,7 @@ class PanelState:
         if self.queue is not None:
             try:
                 counts = self.queue.counts()
-                tasks = self.queue.list_tasks(limit=limit)
+                tasks = self.queue.list_tasks(status=status, limit=limit)
                 for t in tasks:
                     t["created_iso"] = _iso(t.get("created_at"))
                     t["updated_iso"] = _iso(t.get("updated_at"))
@@ -567,6 +579,7 @@ class PanelState:
             "concurrency": int(cfg.get("concurrency") or 0),
             "nightly": str(cfg.get("nightly") or ""),
             "max_attempts": int(cfg.get("max_attempts") or 0),
+            "retention_days": int(cfg.get("retention_days") or 0),
             "path": self.queue.sqlite_path if self.queue is not None else "",
             "worker": bool(self._queue_worker and self._queue_worker.alive),
             "error": error or worker_error,
@@ -576,8 +589,111 @@ class PanelState:
             "config": {k: v for k, v in cfg.items() if k != "password"},
         }
 
+    @staticmethod
+    def _normalize_ui_spec(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """把一条 UI 任务规整成 ``{windows, next, ...}``；不合法返回 None。"""
+        payload = payload if isinstance(payload, dict) else {}
+        raw = payload.get("params") if isinstance(payload.get("params"), dict) else payload
+        spec: Dict[str, Any] = {}
+        windows = raw.get("windows")
+        fields = raw.get("fields")
+        if isinstance(windows, dict):
+            norm: Dict[str, Any] = {}
+            for wid, val in windows.items():
+                wid = str(wid or "").strip()
+                if not wid:
+                    continue
+                if isinstance(val, dict):
+                    typ = str(val.get("type") or val.get("kind") or "auto").lower()
+                    if typ not in ("auto", "text", "textarea", "number", "password",
+                                   "search", "select", "checkbox", "radio", "file",
+                                   "image"):
+                        return None
+                    if typ in ("file", "image"):
+                        if not (val.get("path") or val.get("paths")
+                                or val.get("base64") or val.get("data")):
+                            return None
+                    norm[wid] = dict(val)
+                else:
+                    norm[wid] = {"type": "text", "value": "" if val is None else str(val)}
+            spec["windows"] = norm
+        elif isinstance(fields, list):
+            norm = {}
+            for item in fields:
+                if not isinstance(item, dict):
+                    continue
+                wid = str(item.get("id") or "").strip()
+                if not wid:
+                    continue
+                norm[wid] = {k: v for k, v in item.items() if k != "id"}
+            if not norm:
+                return None
+            spec["windows"] = norm
+        else:
+            return None
+        if not spec.get("windows"):
+            return None
+        for key in ("page", "url", "timeout", "capture", "wait"):
+            if key in raw:
+                spec[key] = raw[key]
+        nxt = raw.get("next")
+        if isinstance(nxt, str):
+            nxt = {"action": "click", "id": nxt}
+        if isinstance(nxt, dict):
+            action = str(nxt.get("action") or ("click" if nxt.get("id") else "none")).lower()
+            if action not in ("click", "none"):
+                return None
+            if action == "click" and not nxt.get("id"):
+                return None
+            spec["next"] = dict(nxt, action=action)
+        if "timeout" in spec:
+            try:
+                spec["timeout"] = float(spec["timeout"])
+            except (TypeError, ValueError):
+                return None
+        if "wait" in spec and not isinstance(spec["wait"], dict):
+            return None
+        if "capture" in spec and not isinstance(spec["capture"], dict):
+            return None
+        return spec
+
+    def enqueue_ui_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """把一条「按 DOM id 填输入窗口 + 下一步」任务放进任务库。"""
+        if self.queue is None:
+            if (self.profile.task_queue or {}).get("enabled"):
+                return {"ok": False, "code": "queue_error",
+                        "error": self._queue_error or "任务库不可用"}
+            return {"ok": False, "code": "queue_disabled",
+                    "error": "任务库未启用：在 profile 里配置 task_queue.enabled=true"}
+        payload = payload if isinstance(payload, dict) else {}
+        spec = self._normalize_ui_spec(payload)
+        if spec is None:
+            return {"ok": False, "code": "bad_request",
+                    "error": ("UI 任务需要 windows（{窗口 id: 文本或 {type,value/path/base64}}）"
+                              "与合法的 next；窗口 id 必须是页面 DOM 元素 id")}
+        try:
+            task, created = self.queue.enqueue(
+                capability="ui", action="fill", kind="ui", params=spec,
+                source=str(payload.get("source") or "panel-ui"),
+                idempotency_key=str(payload.get("idempotency_key") or ""),
+                max_attempts=payload.get("max_attempts"))
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "queue_error",
+                    "error": f"UI 任务入库失败：{type(e).__name__}: {e}"}
+        self.wake_queue()
+        return {"ok": True, "task": task, "queued": True,
+                "idempotent": not created}
+
     def enqueue_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """把一条活放进任务库；不要求当前有空闲 Agent，排队等 worker 提交。"""
+        if isinstance(payload, dict):
+            kind = str(payload.get("kind") or "").lower()
+            ui_like = bool(payload.get("windows") or payload.get("fields")) or (
+                isinstance(payload.get("params"), dict)
+                and bool(payload["params"].get("windows") or payload["params"].get("fields")))
+            if kind == "ui" or (ui_like and not payload.get("role")
+                                and not payload.get("capability")):
+                return self.enqueue_ui_task(payload)
         if self.queue is None:
             if (self.profile.task_queue or {}).get("enabled"):
                 return {"ok": False, "code": "queue_error",
@@ -696,6 +812,10 @@ class PanelState:
             return
         if self._queue_worker is not None and self._queue_worker.alive:
             return
+        try:
+            self._queue_recover_ui(self.queue, time.time())
+        except Exception:  # noqa: BLE001 - 恢复失败不阻挡 worker 启动
+            pass
         interval = float((self.profile.task_queue or {}).get("poll_interval") or 2.0)
         worker = QueueWorker(
             self._queue_tick, interval=interval,
@@ -708,10 +828,32 @@ class PanelState:
         self._queue_worker = None
         if worker is not None:
             worker.stop()
+        pool = self._ui_pool
+        self._ui_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001 - 老 Python 没有 cancel_futures
+                pool.shutdown(wait=False)
 
     def tick_queue(self) -> None:
         """跑一轮：对账 running → 夜间巡检 → 按并发补提交 queued。"""
         self._queue_tick()
+
+    def _queue_recover_ui(self, q: TaskQueue, now: float) -> None:
+        """服务重启后，上一次没跑完的 UI 任务不能永远卡在 running。"""
+        for t in q.list_tasks(status="running", limit=1000, order="asc"):
+            if str(t.get("kind") or "dispatch") != "ui":
+                continue
+            with self._ui_lock:
+                if t["id"] in self._ui_active:
+                    continue
+            if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
+                q.requeue(t["id"], error="服务重启：UI 执行中断，重新排队",
+                          next_run_at=now)
+            else:
+                q.finish(t["id"], "failed",
+                         error="服务重启：UI 执行中断且已达最大重试次数")
 
     def _queue_tick(self) -> None:
         q = self.queue
@@ -726,6 +868,8 @@ class PanelState:
         if not self.hub.configured:
             return
         for t in q.list_tasks(status="running", limit=1000, order="asc"):
+            if str(t.get("kind") or "dispatch") == "ui":
+                continue
             hub_id = str(t.get("hub_task_id") or "")
             if not hub_id:
                 q.requeue(t["id"],
@@ -762,6 +906,10 @@ class PanelState:
             started = float(t.get("started_at") or t.get("updated_at") or 0)
             if now - started <= stale_timeout:
                 continue
+            if str(t.get("kind") or "dispatch") == "ui":
+                with self._ui_lock:
+                    if t["id"] in self._ui_active:
+                        continue
             hub_id = str(t.get("hub_task_id") or "")
             remote = (self.hub.task(hub_id)
                       if self.hub.configured and hub_id else None)
@@ -786,8 +934,11 @@ class PanelState:
                           error=(prev + " | 夜间巡检重试").strip(" |"),
                           next_run_at=now)
                 requeued += 1
+        retention_days = int(q.cfg.get("retention_days") or 0)
+        purged = q.purge_history(now, retention_days) if retention_days > 0 else 0
         summary = {"date": today, "at": now, "stale": stale,
                    "requeued": requeued, "gave_up": gave_up,
+                   "purged": purged, "retention_days": retention_days,
                    "unfinished": q.counts().get("unfinished", 0)}
         q.set_meta("last_nightly_summary",
                    json.dumps(summary, ensure_ascii=False))
@@ -820,14 +971,6 @@ class PanelState:
         return False
 
     def _queue_dispatch(self, q: TaskQueue, now: float) -> None:
-        if not self.hub.configured:
-            return
-        live = self.hub.agents()
-        if live is None:
-            return
-        alive = [a for a in live if a.get("alive")]
-        if not alive:
-            return
         cfg = self.profile.task_queue or {}
         try:
             running = int(q.counts().get("running", 0))
@@ -836,11 +979,23 @@ class PanelState:
         slots = int(cfg.get("concurrency") or 10) - running
         if slots <= 0:
             return
+        live = self.hub.agents() if self.hub.configured else None
+        alive = [a for a in (live or []) if a.get("alive")]
         for t in q.list_tasks(status="queued", limit=1000, order="asc"):
             if slots <= 0:
                 break
             nxt = t.get("next_run_at")
             if nxt is not None and float(nxt) > now:
+                continue
+            kind = str(t.get("kind") or "dispatch")
+            if kind == "ui":
+                claimed = q.claim(t["id"])
+                if claimed is None:
+                    continue
+                slots -= 1
+                self._queue_start_ui(q, claimed, now)
+                continue
+            if not self.hub.configured or live is None or not alive:
                 continue
             if not self._queue_supports(t, alive):
                 continue
@@ -852,6 +1007,56 @@ class PanelState:
                 self._queue_submit(q, claimed, alive)
             except Exception as e:  # noqa: BLE001
                 self._queue_submit_failed(q, claimed, e, now)
+
+    def _ensure_ui_pool(self) -> ThreadPoolExecutor:
+        pool = self._ui_pool
+        if pool is None:
+            concurrency = int((self.profile.task_queue or {}).get("concurrency") or 10)
+            pool = ThreadPoolExecutor(
+                max_workers=max(1, concurrency),
+                thread_name_prefix=f"panel-ui-{self.profile.name}")
+            self._ui_pool = pool
+        return pool
+
+    def _queue_start_ui(self, q: TaskQueue, task: Dict[str, Any],
+                        now: float) -> None:
+        task_id = str(task.get("id") or "")
+        with self._ui_lock:
+            self._ui_active.add(task_id)
+        try:
+            self._ensure_ui_pool().submit(self._queue_run_ui, q, task)
+        except Exception as e:  # noqa: BLE001
+            with self._ui_lock:
+                self._ui_active.discard(task_id)
+            self._queue_ui_failed(q, task, e, now)
+
+    def _queue_run_ui(self, q: TaskQueue, task: Dict[str, Any]) -> None:
+        task_id = str(task.get("id") or "")
+        try:
+            cfg = self.profile.task_queue or {}
+            timeout = min(float(cfg.get("task_timeout") or 120.0), 120.0)
+            result = run_ui_task(
+                dict(task.get("params") or {}),
+                base_url=self.ui_base_url, token=self.ui_token,
+                default_timeout=timeout)
+            q.finish(task_id, "succeeded", result=result)
+        except Exception as e:  # noqa: BLE001
+            self._queue_ui_failed(q, task, e, time.time())
+        finally:
+            with self._ui_lock:
+                self._ui_active.discard(task_id)
+
+    def _queue_ui_failed(self, q: TaskQueue, task: Dict[str, Any],
+                         exc: Exception, now: float) -> None:
+        msg = f"UI 执行失败：{type(exc).__name__}: {exc}"
+        attempts = int(task.get("attempts") or 0)
+        max_attempts = int(task.get("max_attempts") or 1)
+        if attempts >= max_attempts:
+            q.finish(task["id"], "failed", error=msg)
+        else:
+            backoff = float((self.profile.task_queue or {}).get("retry_backoff")
+                            or 30.0)
+            q.requeue(task["id"], error=msg, next_run_at=now + max(0.0, backoff))
 
     def _queue_submit(self, q: TaskQueue, task: Dict[str, Any],
                       alive: Sequence[Dict[str, Any]]) -> None:
@@ -1225,7 +1430,8 @@ class PanelState:
                 "error": "" if (dsh_ok and datahub and ak_data) else "部分数据接口未接入",
                 "items": items}
 
-    def assign_agent(self, goal: str, preset: str = "", cwd: str = "") -> Dict[str, Any]:
+    def assign_agent(self, goal: str, preset: str = "", cwd: str = "",
+                     images: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """把一句自然语言作为 Hub 任务发到本部门的 *agent/run 能力。"""
         goal = str(goal or "").strip()
         if not goal:
@@ -1241,6 +1447,38 @@ class PanelState:
                     "error": (f"没有在线 Agent 支持 {capability}/run；"
                               "启动本部门 worker，或用远程 Agent 登记一个同名能力")}
 
+        attachments: List[Dict[str, Any]] = []
+        if isinstance(images, list) and images:
+            upload_dir = (self.state_path.parent / ".panel_uploads"
+                          / ("up-" + uuid.uuid4().hex[:10]))
+            try:
+                upload_dir.mkdir(parents=True, exist_ok=True)
+                for index, item in enumerate(images[:20]):
+                    if not isinstance(item, dict):
+                        continue
+                    raw = str(item.get("data_base64") or "")
+                    if not raw:
+                        continue
+                    if "," in raw:
+                        raw = raw.split(",", 1)[1]
+                    try:
+                        blob = base64.b64decode(raw)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    name = Path(str(item.get("name") or f"file-{index}")).name
+                    if not name:
+                        name = f"file-{index}"
+                    path = upload_dir / f"{index}-{name}"
+                    try:
+                        path.write_bytes(blob)
+                    except OSError:
+                        continue
+                    attachments.append({
+                        "name": name, "type": str(item.get("type") or ""),
+                        "path": str(path), "size": len(blob)})
+            except OSError:
+                attachments = []
+
         def planner(prompt: str, system: str) -> Dict[str, Any]:
             del prompt, system
             return {"ok": True, "text": json.dumps({
@@ -1249,7 +1487,8 @@ class PanelState:
                     "id": "agent",
                     "capability": capability, "action": "run",
                     "params": {"goal": goal, "preset": str(preset or ""),
-                               "cwd": str(cwd or "")},
+                               "cwd": str(cwd or ""),
+                               "attachments": attachments},
                     "blocked_by": [],
                 }],
             }, ensure_ascii=False)}
