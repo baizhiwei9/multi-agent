@@ -147,7 +147,6 @@ task_queue:
   retry_backoff: 30
   task_timeout: 3600         # 提交给 Hub 的任务超时（秒）
   retention_days: 30         # 已完成/失败/取消的任务历史至少保留天数（0=永久）
-  # ui: {base_url: "http://127.0.0.1:8899/"}  # 可选；panel 服务启动时会自动填
   # backend: mysql 时：
   # host: 127.0.0.1
   # port: 3306
@@ -164,14 +163,14 @@ MySQL 后端需要额外安装 `PyMySQL`（`pip install PyMySQL`），SQLite 零
 ### 4.3 输入窗口任务：按 DOM id 把内容塞进面板页，再执行下一步
 
 任务库不只能派给 Hub Agent，也可以跑**面板页上的输入窗口**。一条 UI 任务把多个窗口
-（提示词、图片/文件、下拉、勾选）压在一个任务里，key 是面板页的 DOM 元素 id；后台
-worker 用浏览器自动化（Playwright/Chromium）打开面板页，按 id 填好后触发下一步：
+（提示词、图片/文件、下拉、勾选）压在一个 JSON 里，key 是面板页的 DOM 元素 id；
+**由当前打开的面板页自己**从任务库认领任务，按 id 填好后触发下一步（不需要后端浏览器）：
 
 ```json
 {
   "windows": {
     "quickGoal": {"type": "text", "value": "分析今日半导体板块资金面"},
-    "quickImages": {"type": "image", "path": "/tmp/chart.png"},
+    "quickImages": {"type": "image", "files": [{"name": "chart.png", "base64": "..."}]},
     "dRole": {"type": "select", "value": "M1"}
   },
   "next": {"action": "click", "id": "quickAssignBtn"},
@@ -180,18 +179,22 @@ worker 用浏览器自动化（Playwright/Chromium）打开面板页，按 id �
 ```
 
 - 窗口类型：`text`/`textarea`/`number`/`password`/`search`、`select`、`checkbox`、
-  `file`/`image`；不写 `type` 时自动按页面元素判断。图片/文件可用 `path`（服务端可见
-  路径）、`paths`（多文件）或 `base64`/`data`（也接受 `data:image/...`）。
+  `file`/`image`；不写 `type` 时页面按元素自动判断。图片/文件在入库时读成 base64
+  写进任务 JSON（接口可用 `path`/`paths`/`base64`/`data`，也接受 `data:image/...`），
+  页面用 `DataTransfer` 塞进 `input[type=file]`。
 - `next`：`{"action": "click", "id": "按钮 DOM id"}` 或 `"按钮 id"`；`wait` 可选，
   支持 `selector` 或 `js` 等待下一步完成；`capture` 可按 id 抓回结果文本。
+- 可选 `"app": "<公司/部门 id>"` 只让对应 `?app=` 的面板页认领。
+- 面板页每 2 秒轮询 `GET /api/task-queue?status=queued&kind=ui`，只认领本页真的有
+  这些窗口 id 的任务；`POST /api/task-queue/ui/claim` 原子置 running，
+  `POST /api/task-queue/ui/complete` 回报 succeeded/failed。多个标签页不会抢同一条。
 - 面板页「任务库」里提供 JSON 输入框可手工入库；`POST /api/task-queue/ui` 同样接受
   上面的对象。页面「安排工作」新增 `quickImages` 多文件输入，`quickAssign()` 会把
   图片内容随任务一起送走（保存到 `<state_dir>/.panel_uploads/`，并把路径放进任务
   `params.attachments`）。
-- UI 任务不需要 Hub 在线；默认最多同时 10 个（`task_queue.concurrency`）。执行结果
-  （填充了哪些窗口、标题、抓取值）落在任务 `result`，失败原因落在 `error`。
-- 需要安装浏览器依赖：`pip install playwright && playwright install chromium`
-  （`pyproject.toml` 的 `ui` extra）。
+- UI 任务不需要 Hub 在线；它由页面执行，后端只保存和调度状态。执行结果
+  （填充了哪些窗口、时间）落在任务 `result`，失败原因落在 `error`；页面关闭期间任务
+  留在 queued，下次打开同一页面自动继续。
 
 **历史保留**：`retention_days` 默认 30 天（0 表示永久）。夜间巡检清理的只会是超过
 保留期的 `succeeded`/`failed`/`canceled` 任务；`queued`/`running` 永远不会因为保留
@@ -296,12 +299,14 @@ task_queue:                  # 可选；持久化任务库（见 4.2），不配
 | GET | `/api/server-develop/run/<id>` | 单次 Server Develop 的轮次/评审/测试/发布详情 |
 | GET | `/api/server-develop/download/<id>` | 下载通过后的发布压缩包（zip） |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
-| GET | `/api/task-queue?status=&limit=` | 任务库状态：并发 / 夜间巡检 / 保留天数 / 各状态计数 / 任务明细（可按状态回看历史） |
+| GET | `/api/task-queue?status=&kind=&limit=` | 任务库状态：并发 / 夜间巡检 / 保留天数 / 各状态计数 / 任务明细（可按状态/类型回看历史） |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
 | POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?, queue?}` 派活；任务库启用时默认先入库 |
 | POST | `/api/task-queue/enqueue` | 显式入任务库：单条 `{role, action, params?, agent?, model_kind?, idempotency_key?}` 或 `{tasks: [...]}` 批量 |
 | POST | `/api/task-queue/ui` | 输入窗口任务：`{windows: {DOM id: 文本或 {type,value/path/base64}}, next, wait?, capture?}` |
+| POST | `/api/task-queue/ui/claim` | 页面认领一条 queued UI 任务：`{id, client?}` |
+| POST | `/api/task-queue/ui/complete` | 页面回报结果：`{id, ok, result?, error?}` |
 | POST | `/api/task-queue/cancel` | `{id}` 取消排队中的任务 |
 | POST | `/api/task-queue/retry` | `{id}` 失败 / 已取消的任务重新排队 |
 | POST | `/api/task-queue/sweep` | 立即执行一次夜间巡检（手工排查 / 运维用） |

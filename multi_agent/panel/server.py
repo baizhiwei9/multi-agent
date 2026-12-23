@@ -137,15 +137,6 @@ class PanelServer:
         self.host = host
         self.port = self._httpd.server_address[1]
         self._thread: Optional[threading.Thread] = None
-        panel_base = self.url + self.base_path
-        if self.workspace is not None:
-            for app_id, app_state in self.workspace.apps.items():
-                app_state.ui_base_url = (panel_base + "/?app="
-                                         + quote(str(app_id)))
-                app_state.ui_token = self.token or ""
-        else:
-            self.state.ui_base_url = panel_base + "/"
-            self.state.ui_token = self.token or ""
 
     @property
     def url(self) -> str:
@@ -522,9 +513,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["200"])[0])
                     status = (q.get("status") or [""])[0].strip() or None
+                    kind = (q.get("kind") or [""])[0].strip() or None
                     return self._send(200, {"ok": True,
                                             **st.task_queue_snapshot(
-                                                limit=limit, status=status)})
+                                                limit=limit, status=status,
+                                                kind=kind)})
                 if path == "/api/tasks":
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["100"])[0])
@@ -663,6 +656,19 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/task-queue/ui":
                     res = st.enqueue_ui_task(body)
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/ui/claim":
+                    res = st.claim_ui_queue_task(str(body.get("id") or ""),
+                                                 str(body.get("client") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/ui/complete":
+                    ok = body.get("ok")
+                    if isinstance(ok, str):
+                        ok = ok.lower() not in ("", "0", "false", "no")
+                    res = st.complete_ui_queue_task(
+                        str(body.get("id") or ""), bool(ok),
+                        result=body.get("result"),
+                        error=str(body.get("error") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/task-queue/retry":
                     res = st.retry_queue_task(str(body.get("id") or ""))

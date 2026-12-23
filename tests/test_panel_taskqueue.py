@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-import multi_agent.panel.inventory as inventory
 from multi_agent.panel.inventory import PanelState
 from multi_agent.panel.profile import ProfileError, load_profile
 from multi_agent.panel.server import PanelServer
@@ -275,10 +274,12 @@ def test_cancel_and_manual_retry(tmp_path):
 
 def test_ui_task_windows_and_next_are_normalized(tmp_path):
     st = _state(tmp_path, FakeHub(alive=False))
+    img = tmp_path / "a.png"
+    img.write_bytes(b"img-bytes")
     ok = st.enqueue_ui_task({
         "windows": {
             "quickGoal": "分析今日半导体",
-            "quickImages": {"type": "image", "path": str(tmp_path / "a.png")},
+            "quickImages": {"type": "image", "path": str(img)},
             "dRole": {"type": "select", "value": "M1"},
         },
         "next": {"action": "click", "id": "quickAssignBtn"},
@@ -288,6 +289,9 @@ def test_ui_task_windows_and_next_are_normalized(tmp_path):
     assert spec["windows"]["quickGoal"]["type"] == "text"
     assert spec["windows"]["quickGoal"]["value"] == "分析今日半导体"
     assert spec["windows"]["quickImages"]["type"] == "image"
+    assert spec["windows"]["quickImages"]["files"][0]["name"] == "a.png"
+    assert base64.b64decode(
+        spec["windows"]["quickImages"]["files"][0]["base64"]) == b"img-bytes"
     assert spec["next"] == {"action": "click", "id": "quickAssignBtn"}
     # fields 列表同样按 id 收成 windows；
     assert st.enqueue_ui_task({
@@ -301,48 +305,31 @@ def test_ui_task_windows_and_next_are_normalized(tmp_path):
     assert bad["ok"] is False and bad["code"] == "bad_request"
 
 
-def test_ui_task_runs_without_agents_and_marks_result(tmp_path, monkeypatch):
-    called = {}
-
-    def fake_run_ui_task(spec, *, base_url="", token="", default_timeout=60.0):
-        called.update(spec=spec, base_url=base_url, token=token,
-                      default_timeout=default_timeout)
-        return {"url": base_url, "title": "panel", "filled": ["quickGoal"],
-                "captured": {}}
-
-    monkeypatch.setattr(inventory, "run_ui_task", fake_run_ui_task)
+def test_ui_task_is_claimed_and_completed_by_page(tmp_path):
     hub = FakeHub(alive=False)
     st = _state(tmp_path, hub)
-    st.ui_base_url = "http://127.0.0.1:8899/?app=tq"
-    st.ui_token = "secret"
     res = st.enqueue_ui_task({
         "windows": {"quickGoal": "分析今日半导体"},
         "next": {"action": "click", "id": "quickAssignBtn"},
     })
     tid = res["task"]["id"]
+    # 后端 worker 不碰 UI 任务，任务留在 queued 等页面认领。
     st.tick_queue()
-    for _ in range(200):
-        task = st.queue.get(tid)
-        if task["status"] in ("succeeded", "failed"):
-            break
-        time.sleep(0.02)
-    st.stop_queue_worker()
+    assert st.queue.get(tid)["status"] == "queued"
+    claimed = st.claim_ui_queue_task(tid, client="/?app=tq")
+    assert claimed["ok"] is True
+    assert st.queue.get(tid)["status"] == "running"
+    assert st.queue.get(tid)["agent_id"] == "/?app=tq"
+    done = st.complete_ui_queue_task(
+        tid, True, result={"filled": ["quickGoal"]})
+    assert done["ok"] is True
     task = st.queue.get(tid)
     assert task["status"] == "succeeded"
     assert task["result"]["filled"] == ["quickGoal"]
-    assert called["base_url"] == "http://127.0.0.1:8899/?app=tq"
-    assert called["token"] == "secret"
-    assert called["spec"]["windows"]["quickGoal"]["value"] == "分析今日半导体"
+    assert st.complete_ui_queue_task(tid, True)["ok"] is False
 
 
-def test_ui_task_failure_retries_then_fails(tmp_path, monkeypatch):
-    calls = []
-
-    def broken_run_ui_task(spec, **kwargs):
-        calls.append(spec)
-        raise RuntimeError("no browser")
-
-    monkeypatch.setattr(inventory, "run_ui_task", broken_run_ui_task)
+def test_ui_task_failure_is_recorded(tmp_path):
     st = _state(tmp_path)
     res = st.enqueue_ui_task({
         "windows": {"quickGoal": "x"},
@@ -350,27 +337,15 @@ def test_ui_task_failure_retries_then_fails(tmp_path, monkeypatch):
         "max_attempts": 1,
     })
     tid = res["task"]["id"]
-    st.tick_queue()
-    for _ in range(200):
-        task = st.queue.get(tid)
-        if task["status"] in ("succeeded", "failed"):
-            break
-        time.sleep(0.02)
-    st.stop_queue_worker()
+    assert st.claim_ui_queue_task(tid)["ok"] is True
+    assert st.complete_ui_queue_task(tid, False, error="页面没有这个按钮")["ok"] is True
     task = st.queue.get(tid)
-    assert task["status"] == "failed" and "UI 执行失败" in task["error"]
-    assert len(calls) == 1
+    assert task["status"] == "failed" and "页面没有这个按钮" in task["error"]
 
 
-def test_http_task_queue_endpoints(tmp_path, monkeypatch):
+def test_http_task_queue_endpoints(tmp_path):
     src = tmp_path / "p.yaml"
     src.write_text(BASE, encoding="utf-8")
-    from multi_agent.panel import inventory as inv_mod
-    monkeypatch.setattr(inv_mod, "run_ui_task",
-                        lambda spec, **kw: {"url": kw.get("base_url", ""),
-                                            "title": "panel",
-                                            "filled": list(spec.get("windows", {})),
-                                            "captured": {}})
     srv = PanelServer(str(src), port=0, state_path=str(tmp_path / "s.json"))
     srv.start_background()
     base = srv.url
@@ -408,14 +383,18 @@ def test_http_task_queue_endpoints(tmp_path, monkeypatch):
         })
         assert ui["ok"] is True and ui["task"]["kind"] == "ui"
         ui_id = ui["task"]["id"]
-        got = None
-        for _ in range(100):
-            q2 = get("/api/task-queue")
-            got = next((t for t in q2["tasks"] if t["id"] == ui_id), None)
-            if got and got["status"] in ("succeeded", "failed"):
-                break
-            time.sleep(0.05)
-        assert got is not None and got["status"] == "succeeded"
+        # 后端不执行 UI 任务；由页面拉取、认领、填完回报。
+        queued = get("/api/task-queue?status=queued&kind=ui&limit=20")
+        assert any(t["id"] == ui_id for t in queued["tasks"])
+        claimed = post("/api/task-queue/ui/claim",
+                       {"id": ui_id, "client": "/?app=tq"})
+        assert claimed["ok"] is True and claimed["task"]["status"] == "running"
+        done = post("/api/task-queue/ui/complete",
+                    {"id": ui_id, "ok": True,
+                     "result": {"filled": ["quickGoal"]}})
+        assert done["ok"] is True and done["task"]["status"] == "succeeded"
+        got = get("/api/task-queue?status=succeeded&kind=ui&limit=20")
+        assert any(t["id"] == ui_id for t in got["tasks"])
     finally:
         srv.stop()
 

@@ -22,10 +22,9 @@ import os
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urljoin
 
 from .costs import collect_cost
@@ -34,7 +33,6 @@ from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
                           split_goal)
 from .taskqueue import QueueWorker, TaskQueue
 from .teams import discover_teams, sibling_profile_paths
-from .ui_driver import run_ui_task
 from ..observability.usage_context import scope as usage_scope
 from ..observability import usage_store
 
@@ -458,20 +456,12 @@ class PanelState:
         self.queue: Optional[TaskQueue] = None
         self._queue_error = ""
         self._queue_worker: Optional[QueueWorker] = None
-        self.ui_base_url = os.environ.get("MULTI_AGENT_PANEL_URL", "")
-        self.ui_token = ""
-        self._ui_pool: Optional[ThreadPoolExecutor] = None
-        self._ui_active: set = set()
-        self._ui_lock = threading.Lock()
         self._init_task_queue()
 
     def _init_task_queue(self) -> None:
         cfg = dict(self.profile.task_queue or {})
         if not cfg.get("enabled"):
             return
-        ui_cfg = cfg.get("ui")
-        if isinstance(ui_cfg, dict) and ui_cfg.get("base_url"):
-            self.ui_base_url = str(ui_cfg.get("base_url"))
         try:
             self.queue = TaskQueue(
                 cfg, base_dir=str(Path(self.profile_path).expanduser().parent))
@@ -547,7 +537,8 @@ class PanelState:
 
     # ---------- 任务库（持久化队列） ----------
     def task_queue_snapshot(self, limit: int = 200,
-                            status: Optional[str] = None) -> Dict[str, Any]:
+                            status: Optional[str] = None,
+                            kind: Optional[str] = None) -> Dict[str, Any]:
         cfg = dict(self.profile.task_queue or {})
         counts = {s: 0 for s in ("queued", "running", "succeeded", "failed",
                                  "canceled")}
@@ -558,7 +549,8 @@ class PanelState:
         if self.queue is not None:
             try:
                 counts = self.queue.counts()
-                tasks = self.queue.list_tasks(status=status, limit=limit)
+                tasks = self.queue.list_tasks(status=status, limit=limit,
+                                              kind=kind)
                 for t in tasks:
                     t["created_iso"] = _iso(t.get("created_at"))
                     t["updated_iso"] = _iso(t.get("updated_at"))
@@ -633,7 +625,7 @@ class PanelState:
             return None
         if not spec.get("windows"):
             return None
-        for key in ("page", "url", "timeout", "capture", "wait"):
+        for key in ("page", "url", "app", "timeout", "capture", "wait"):
             if key in raw:
                 spec[key] = raw[key]
         nxt = raw.get("next")
@@ -657,6 +649,74 @@ class PanelState:
             return None
         return spec
 
+    @staticmethod
+    def _inline_ui_files(spec: Dict[str, Any], limit: int = 8 * 1024 * 1024) -> None:
+        """图片/文件在入库时就读成 base64 塞进任务 JSON，页面端不再依赖服务端路径。"""
+        used = 0
+
+        def _read(path: Any) -> Tuple[str, str]:
+            nonlocal used
+            p = Path(str(path)).expanduser()
+            blob = p.read_bytes()
+            used += len(blob)
+            if used > limit:
+                raise ValueError(f"UI 任务附件超过 {limit // 1024 // 1024}MB 上限")
+            return p.name, base64.b64encode(blob).decode("ascii")
+
+        for wid, val in list((spec.get("windows") or {}).items()):
+            if not isinstance(val, dict):
+                continue
+            typ = str(val.get("type") or val.get("kind") or "auto").lower()
+            if typ not in ("file", "image") and not any(
+                    k in val for k in ("path", "paths", "base64", "data", "files")):
+                continue
+            files: List[Dict[str, Any]] = []
+            raw_files = val.get("files")
+            if isinstance(raw_files, list):
+                for item in raw_files:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("path"):
+                        name, b64 = _read(item["path"])
+                        files.append({"name": str(item.get("name") or name),
+                                      "base64": b64})
+                    elif item.get("base64") or item.get("data"):
+                        files.append({"name": str(item.get("name") or "file"),
+                                      "base64": item.get("base64") or item.get("data")})
+                    elif item.get("value"):
+                        raw = str(item["value"])
+                        if raw.startswith("data:"):
+                            files.append({"name": str(item.get("name") or "file"),
+                                          "base64": raw})
+                        else:
+                            name, b64 = _read(raw)
+                            files.append({"name": str(item.get("name") or name),
+                                          "base64": b64})
+            if val.get("paths") and isinstance(val["paths"], list):
+                for p in val["paths"]:
+                    name, b64 = _read(p)
+                    files.append({"name": name, "base64": b64})
+            if val.get("path"):
+                name, b64 = _read(val["path"])
+                files.append({"name": str(val.get("name") or name), "base64": b64})
+            if val.get("base64") or val.get("data"):
+                files.append({"name": str(val.get("name") or "file"),
+                              "base64": val.get("base64") or val.get("data")})
+            if val.get("value") and not files:
+                raw = str(val["value"])
+                if raw.startswith("data:"):
+                    files.append({"name": str(val.get("name") or "file"),
+                                  "base64": raw})
+                else:
+                    name, b64 = _read(raw)
+                    files.append({"name": str(val.get("name") or name),
+                                  "base64": b64})
+            if not files:
+                raise ValueError(f"窗口 {wid!r} 没有可写入的图片/文件数据")
+            clean = {"type": "image" if typ == "image" else "file",
+                     "files": files}
+            spec["windows"][wid] = clean
+
     def enqueue_ui_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """把一条「按 DOM id 填输入窗口 + 下一步」任务放进任务库。"""
         if self.queue is None:
@@ -671,6 +731,11 @@ class PanelState:
             return {"ok": False, "code": "bad_request",
                     "error": ("UI 任务需要 windows（{窗口 id: 文本或 {type,value/path/base64}}）"
                               "与合法的 next；窗口 id 必须是页面 DOM 元素 id")}
+        try:
+            self._inline_ui_files(spec)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "bad_request",
+                    "error": f"UI 任务附件读取失败：{e}"}
         try:
             task, created = self.queue.enqueue(
                 capability="ui", action="fill", kind="ui", params=spec,
@@ -828,13 +893,6 @@ class PanelState:
         self._queue_worker = None
         if worker is not None:
             worker.stop()
-        pool = self._ui_pool
-        self._ui_pool = None
-        if pool is not None:
-            try:
-                pool.shutdown(wait=False, cancel_futures=True)
-            except Exception:  # noqa: BLE001 - 老 Python 没有 cancel_futures
-                pool.shutdown(wait=False)
 
     def tick_queue(self) -> None:
         """跑一轮：对账 running → 夜间巡检 → 按并发补提交 queued。"""
@@ -845,9 +903,6 @@ class PanelState:
         for t in q.list_tasks(status="running", limit=1000, order="asc"):
             if str(t.get("kind") or "dispatch") != "ui":
                 continue
-            with self._ui_lock:
-                if t["id"] in self._ui_active:
-                    continue
             if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
                 q.requeue(t["id"], error="服务重启：UI 执行中断，重新排队",
                           next_run_at=now)
@@ -906,10 +961,6 @@ class PanelState:
             started = float(t.get("started_at") or t.get("updated_at") or 0)
             if now - started <= stale_timeout:
                 continue
-            if str(t.get("kind") or "dispatch") == "ui":
-                with self._ui_lock:
-                    if t["id"] in self._ui_active:
-                        continue
             hub_id = str(t.get("hub_task_id") or "")
             remote = (self.hub.task(hub_id)
                       if self.hub.configured and hub_id else None)
@@ -989,11 +1040,7 @@ class PanelState:
                 continue
             kind = str(t.get("kind") or "dispatch")
             if kind == "ui":
-                claimed = q.claim(t["id"])
-                if claimed is None:
-                    continue
-                slots -= 1
-                self._queue_start_ui(q, claimed, now)
+                # UI 任务由面板页自己的轮询脚本按 DOM id 填窗口；后端不碰浏览器。
                 continue
             if not self.hub.configured or live is None or not alive:
                 continue
@@ -1007,56 +1054,6 @@ class PanelState:
                 self._queue_submit(q, claimed, alive)
             except Exception as e:  # noqa: BLE001
                 self._queue_submit_failed(q, claimed, e, now)
-
-    def _ensure_ui_pool(self) -> ThreadPoolExecutor:
-        pool = self._ui_pool
-        if pool is None:
-            concurrency = int((self.profile.task_queue or {}).get("concurrency") or 10)
-            pool = ThreadPoolExecutor(
-                max_workers=max(1, concurrency),
-                thread_name_prefix=f"panel-ui-{self.profile.name}")
-            self._ui_pool = pool
-        return pool
-
-    def _queue_start_ui(self, q: TaskQueue, task: Dict[str, Any],
-                        now: float) -> None:
-        task_id = str(task.get("id") or "")
-        with self._ui_lock:
-            self._ui_active.add(task_id)
-        try:
-            self._ensure_ui_pool().submit(self._queue_run_ui, q, task)
-        except Exception as e:  # noqa: BLE001
-            with self._ui_lock:
-                self._ui_active.discard(task_id)
-            self._queue_ui_failed(q, task, e, now)
-
-    def _queue_run_ui(self, q: TaskQueue, task: Dict[str, Any]) -> None:
-        task_id = str(task.get("id") or "")
-        try:
-            cfg = self.profile.task_queue or {}
-            timeout = min(float(cfg.get("task_timeout") or 120.0), 120.0)
-            result = run_ui_task(
-                dict(task.get("params") or {}),
-                base_url=self.ui_base_url, token=self.ui_token,
-                default_timeout=timeout)
-            q.finish(task_id, "succeeded", result=result)
-        except Exception as e:  # noqa: BLE001
-            self._queue_ui_failed(q, task, e, time.time())
-        finally:
-            with self._ui_lock:
-                self._ui_active.discard(task_id)
-
-    def _queue_ui_failed(self, q: TaskQueue, task: Dict[str, Any],
-                         exc: Exception, now: float) -> None:
-        msg = f"UI 执行失败：{type(exc).__name__}: {exc}"
-        attempts = int(task.get("attempts") or 0)
-        max_attempts = int(task.get("max_attempts") or 1)
-        if attempts >= max_attempts:
-            q.finish(task["id"], "failed", error=msg)
-        else:
-            backoff = float((self.profile.task_queue or {}).get("retry_backoff")
-                            or 30.0)
-            q.requeue(task["id"], error=msg, next_run_at=now + max(0.0, backoff))
 
     def _queue_submit(self, q: TaskQueue, task: Dict[str, Any],
                       alive: Sequence[Dict[str, Any]]) -> None:
@@ -1145,6 +1142,50 @@ class PanelState:
                     "error": "只有还在排队的任务可以从任务库取消"}
         self.queue.cancel(task_id, error="面板取消")
         return {"ok": True, "task": self.queue.get(task_id)}
+
+    def claim_ui_queue_task(self, task_id: str, client: str = "") -> Dict[str, Any]:
+        """页面轮询脚本认领一条 queued 的 UI 任务（原子置 running）。"""
+        if self.queue is None:
+            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+        task = self.queue.get(task_id)
+        if task is None:
+            return {"ok": False, "code": "task_missing",
+                    "error": f"任务库里没有 {task_id!r}"}
+        if str(task.get("kind") or "dispatch") != "ui":
+            return {"ok": False, "code": "bad_request",
+                    "error": "这不是输入窗口任务"}
+        if task.get("status") != "queued":
+            return {"ok": False, "code": "bad_state",
+                    "error": f"任务状态是 {task.get('status')!r}，不能认领"}
+        claimed = self.queue.claim(task_id)
+        if claimed is None:
+            return {"ok": False, "code": "bad_state",
+                    "error": "任务已被别的页面认领"}
+        if client:
+            claimed = self.queue.update(task_id, agent_id=str(client)[:190])
+        return {"ok": True, "task": claimed}
+
+    def complete_ui_queue_task(self, task_id: str, ok: bool,
+                               result: Any = None, error: str = "") -> Dict[str, Any]:
+        """页面填完窗口并点了下一步后回报结果。"""
+        if self.queue is None:
+            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+        task = self.queue.get(task_id)
+        if task is None:
+            return {"ok": False, "code": "task_missing",
+                    "error": f"任务库里没有 {task_id!r}"}
+        if str(task.get("kind") or "dispatch") != "ui":
+            return {"ok": False, "code": "bad_request",
+                    "error": "这不是输入窗口任务"}
+        if task.get("status") != "running":
+            return {"ok": False, "code": "bad_state",
+                    "error": f"任务状态是 {task.get('status')!r}，不能回报完成"}
+        if ok:
+            done = self.queue.finish(task_id, "succeeded", result=result)
+        else:
+            done = self.queue.finish(task_id, "failed",
+                                     error=str(error or "页面执行失败"))
+        return {"ok": True, "task": done}
 
     # ---------- 读 ----------
     def snapshot(self) -> Dict[str, Any]:

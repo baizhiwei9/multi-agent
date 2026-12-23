@@ -290,25 +290,29 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
         return self._row(row)
 
     def list_tasks(self, status: Any = None, limit: int = 200,
-                   order: str = "desc") -> List[Dict[str, Any]]:
+                   order: str = "desc", kind: Optional[str] = None) -> List[Dict[str, Any]]:
         limit = max(1, min(int(limit or 200), 2000))
         direction = "ASC" if str(order).lower() == "asc" else "DESC"
-        args: tuple = ()
-        where = ""
+        args: List[Any] = []
+        clauses: List[str] = []
         if isinstance(status, (list, tuple, set)):
             vals = [str(s) for s in status]
             if not vals:
                 return []
-            where = " WHERE status IN (" + ",".join("?" for _ in vals) + ")"
-            args = tuple(vals)
+            clauses.append("status IN (" + ",".join("?" for _ in vals) + ")")
+            args.extend(vals)
         elif status:
-            where = " WHERE status = ?"
-            args = (str(status),)
+            clauses.append("status = ?")
+            args.append(str(status))
+        if kind:
+            clauses.append("kind = ?")
+            args.append(str(kind))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
             rows = self._rows(
                 f"SELECT * FROM {self.table}{where} "
                 f"ORDER BY created_at {direction}, id {direction} LIMIT ?",
-                args + (limit,))
+                tuple(args) + (limit,))
         return [self._row(r) for r in rows]  # type: ignore[misc]
 
     # ---------- 写 ----------

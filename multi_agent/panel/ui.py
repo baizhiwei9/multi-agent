@@ -197,7 +197,7 @@ PANEL_HTML = r"""<!doctype html>
 <div class="box">
   <div class="sub" id="queueMeta"></div>
   <div style="margin:10px 0">
-    <div class="sub muted">把一条「输入窗口任务」放进库：按 DOM id 把文本/图片塞进面板页输入框，再触发下一步（后端浏览器自动化执行）。</div>
+    <div class="sub muted">把一条「输入窗口任务」放进库：由打开的面板页按 DOM id 把文本/图片塞进输入框，再触发下一步；任务里的 JSON 就是当时的完整内容。</div>
     <textarea id="uiTaskSpec" rows="3" class="mono" style="width:100%">{"windows":{"quickGoal":{"type":"text","value":"分析今日半导体板块资金面"}},"next":{"action":"click","id":"quickAssignBtn"}}</textarea>
     <button class="primary" onclick="enqueueUiTask()">入任务库（填窗口）</button>
   </div>
@@ -1018,6 +1018,135 @@ function enqueueUiTask() {
   catch (e) { return toast("UI 任务 JSON 不合法：" + e.message, true); }
   post("/api/task-queue/ui", spec);
 }
+let UI_POLLING = false;
+async function fillUiWindow(id, raw) {
+  const el = document.getElementById(id);
+  if (!el) throw new Error("页面没有输入窗口：" + id);
+  const spec = (raw && typeof raw === "object") ? raw : {value: raw};
+  let kind = String(spec.type || spec.kind || "auto").toLowerCase();
+  if (kind === "auto") {
+    if (el.tagName === "SELECT") kind = "select";
+    else if (el.type === "file") kind = "file";
+    else if (el.type === "checkbox" || el.type === "radio") kind = "checkbox";
+    else kind = "text";
+  }
+  if (kind === "file" || kind === "image") {
+    let files = Array.isArray(spec.files) ? spec.files : [];
+    if (!files.length && (spec.base64 || spec.data || spec.value)) {
+      files = [{name: spec.name || "file",
+                base64: spec.base64 || spec.data || spec.value}];
+    }
+    if (!files.length) throw new Error("窗口 " + id + " 没有文件数据");
+    const dt = new DataTransfer();
+    for (const f of files) {
+      let rawData = String((f && (f.base64 || f.data || f.value)) || "");
+      if (!rawData) throw new Error("窗口 " + id + " 的文件数据为空");
+      let mime = "";
+      if (rawData.startsWith("data:")) {
+        const parts = rawData.split(",");
+        mime = parts[0].slice(5).split(";")[0];
+        rawData = parts[1] || "";
+      }
+      const bin = atob(rawData);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      dt.items.add(new File([bytes], (f && f.name) || "file", {type: mime}));
+    }
+    el.files = dt.files;
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return;
+  }
+  if (kind === "select") {
+    const vals = Array.isArray(spec.value) ? spec.value.map(String)
+      : [String(spec.value == null ? "" : spec.value)];
+    for (const opt of el.options) opt.selected = vals.includes(String(opt.value));
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return;
+  }
+  if (kind === "checkbox" || kind === "radio") {
+    el.checked = !!spec.value;
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return;
+  }
+  if (!["text", "textarea", "number", "password", "search"].includes(kind)) {
+    throw new Error("窗口 " + id + " 类型不支持：" + kind);
+  }
+  const value = spec.value == null ? "" : String(spec.value);
+  if ("value" in el) el.value = value; else el.innerText = value;
+  el.dispatchEvent(new Event("input", {bubbles: true}));
+  el.dispatchEvent(new Event("change", {bubbles: true}));
+}
+function uiWait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function uiWaitFor(fn, seconds) {
+  const deadline = Date.now() + Math.max(1, Number(seconds) || 10) * 1000;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await uiWait(100);
+  }
+  throw new Error("等待下一步超时");
+}
+async function uiRunNext(spec) {
+  const nxt = spec.next || {};
+  const action = (typeof nxt === "string" ? "click" : (nxt.action || (nxt.id ? "click" : "none")));
+  if (action === "click") {
+    const id = typeof nxt === "string" ? nxt : nxt.id;
+    if (!id) throw new Error("next 缺少按钮 id");
+    const el = document.getElementById(id);
+    if (!el) throw new Error("页面没有下一步按钮：" + id);
+    el.click();
+  } else if (action !== "none") {
+    throw new Error("next.action 不支持：" + action);
+  }
+  const wait = spec.wait || nxt.wait || null;
+  if (wait && wait.selector) {
+    await uiWaitFor(() => !!document.querySelector(wait.selector), wait.timeout);
+  } else if (wait && wait.js) {
+    await uiWaitFor(() => {
+      try { return !!(new Function("return (" + wait.js + ")")()); } catch (e) { return false; }
+    }, wait.timeout);
+  } else {
+    await uiWait(300);
+  }
+}
+async function pollUiTasks() {
+  if (UI_POLLING || document.visibilityState === "hidden") return;
+  UI_POLLING = true;
+  try {
+    const q = await api("/api/task-queue?status=queued&kind=ui&limit=20");
+    for (const t of (q.tasks || [])) {
+      const spec = t.params || {};
+      const windows = spec.windows || {};
+      const ids = Object.keys(windows);
+      if (spec.app && APP && String(spec.app) !== String(APP)) continue;
+      // 只跑本页真有这些输入窗口的任务；别的页面的任务留给别的页认领。
+      if (!ids.length || !ids.every(id => !!document.getElementById(id))) continue;
+      const claimed = await api("/api/task-queue/ui/claim", {
+        id: t.id, client: (location.pathname + location.search).slice(0, 180)
+      }).catch(() => null);
+      if (!claimed || !claimed.ok) continue;
+      try {
+        for (const id of ids) await fillUiWindow(id, windows[id]);
+        await uiRunNext(spec);
+        const captured = {};
+        if (spec.capture && typeof spec.capture === "object") {
+          for (const [key, wid] of Object.entries(spec.capture)) {
+            const el = document.getElementById(String(wid));
+            captured[key] = el ? (("value" in el) ? el.value : el.innerText) : null;
+          }
+        }
+        await api("/api/task-queue/ui/complete", {
+          id: t.id, ok: true,
+          result: {filled: ids, captured, at: new Date().toISOString()},
+        }).catch(() => null);
+      } catch (e) {
+        await api("/api/task-queue/ui/complete", {
+          id: t.id, ok: false, error: String((e && e.message) || e),
+        }).catch(() => null);
+      }
+    }
+  } catch (e) { /* 任务库未启用或网络抖动：下一轮再试 */ }
+  finally { UI_POLLING = false; }
+}
 function showOrchLink(id) {
   const box = $("lastSubmit");
   if (!box) return;
@@ -1185,6 +1314,8 @@ function openLatestDag() {
 }
 load();
 setInterval(() => { if (document.visibilityState === "visible") load(); }, 15000);
+setInterval(() => { if (document.visibilityState === "visible") pollUiTasks(); }, 2000);
+setTimeout(pollUiTasks, 500);
 </script>
 </body>
 </html>
