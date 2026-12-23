@@ -1264,6 +1264,8 @@ def review_group(params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
     dropped = list(dropped) + proof_dropped
     for f in unverified:
         f["soft"] = True
+    # 与 review() 一致：未重跑证明的语义发现保留为 soft，不能静默丢掉
+    kept = kept + unverified
     anchored = [anchor(f, diffs[f["path"]], root) for f in kept]
     anchored.sort(key=lambda f: (f.get("path") or "", f.get("start_line") or 0,
                                  f.get("code") or ""))

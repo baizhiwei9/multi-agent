@@ -35,12 +35,14 @@ ALL_STATUSES = UNFINISHED_STATUSES + TERMINAL_STATUSES
 _COLUMNS = (
     "id", "capability", "action", "params", "agent_id", "model_kind", "source",
     "kind", "status", "attempts", "max_attempts", "hub_task_id", "result", "error",
-    "idempotency_key", "round_id", "created_at", "updated_at", "started_at",
+    "idempotency_key", "hub_idem_key", "lease_owner", "lease_expires_at",
+    "round_id", "created_at", "updated_at", "started_at",
     "finished_at", "next_run_at",
 )
 _UPDATABLE = {
     "capability", "action", "params", "agent_id", "model_kind", "source",
     "kind", "status", "attempts", "max_attempts", "hub_task_id", "result", "error",
+    "hub_idem_key", "lease_owner", "lease_expires_at",
     "round_id", "updated_at", "started_at", "finished_at", "next_run_at",
 }
 
@@ -144,6 +146,9 @@ CREATE TABLE IF NOT EXISTS {self.table} (
     result TEXT,
     error TEXT,
     idempotency_key TEXT UNIQUE,
+    hub_idem_key TEXT NOT NULL DEFAULT '',
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at REAL,
     round_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
@@ -161,10 +166,15 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
             self._conn.commit()
             cols = {str(r.get("name") or "")
                     for r in self._rows(f"PRAGMA table_info({self.table})")}
-            if "kind" not in cols:
-                self._exec(
-                    f"ALTER TABLE {self.table} ADD COLUMN "
-                    "kind TEXT NOT NULL DEFAULT 'dispatch'", commit=True)
+            for col, ddl in (
+                ("kind", "kind TEXT NOT NULL DEFAULT 'dispatch'"),
+                ("hub_idem_key", "hub_idem_key TEXT NOT NULL DEFAULT ''"),
+                ("lease_owner", "lease_owner TEXT NOT NULL DEFAULT ''"),
+                ("lease_expires_at", "lease_expires_at REAL"),
+            ):
+                if col not in cols:
+                    self._exec(
+                        f"ALTER TABLE {self.table} ADD COLUMN {ddl}", commit=True)
             return
         self._exec(f"""
 CREATE TABLE IF NOT EXISTS {self.table} (
@@ -183,6 +193,9 @@ CREATE TABLE IF NOT EXISTS {self.table} (
     result LONGTEXT NULL,
     error TEXT NULL,
     idempotency_key VARCHAR(191) NULL UNIQUE,
+    hub_idem_key VARCHAR(191) NOT NULL DEFAULT '',
+    lease_owner VARCHAR(191) NOT NULL DEFAULT '',
+    lease_expires_at DOUBLE NULL,
     round_id VARCHAR(64) NOT NULL DEFAULT '',
     created_at DOUBLE NOT NULL,
     updated_at DOUBLE NOT NULL,
@@ -192,13 +205,18 @@ CREATE TABLE IF NOT EXISTS {self.table} (
     INDEX idx_{self.table}_status_created (status, created_at)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
 """, commit=True)
-        try:
-            self._exec(
-                f"ALTER TABLE {self.table} ADD COLUMN "
-                "kind VARCHAR(16) NOT NULL DEFAULT 'dispatch'", commit=True)
-        except Exception as e:  # noqa: BLE001 - 已有该列时 MySQL 报 Duplicate column
-            if "Duplicate column" not in str(e) and "duplicate" not in str(e).lower():
-                raise
+        for ddl in (
+            "kind VARCHAR(16) NOT NULL DEFAULT 'dispatch'",
+            "hub_idem_key VARCHAR(191) NOT NULL DEFAULT ''",
+            "lease_owner VARCHAR(191) NOT NULL DEFAULT ''",
+            "lease_expires_at DOUBLE NULL",
+        ):
+            try:
+                self._exec(
+                    f"ALTER TABLE {self.table} ADD COLUMN {ddl}", commit=True)
+            except Exception as e:  # noqa: BLE001 - 已有该列时 MySQL 报 Duplicate column
+                if "Duplicate column" not in str(e) and "duplicate" not in str(e).lower():
+                    raise
         self._exec(f"""
 CREATE TABLE IF NOT EXISTS {self.meta_table} (
     meta_key VARCHAR(64) PRIMARY KEY,
@@ -290,8 +308,12 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
         return self._row(row)
 
     def list_tasks(self, status: Any = None, limit: int = 200,
-                   order: str = "desc", kind: Optional[str] = None) -> List[Dict[str, Any]]:
+                   order: str = "desc", kind: Optional[str] = None,
+                   exclude_kind: Optional[str] = None,
+                   offset: int = 0,
+                   after: Optional[tuple] = None) -> List[Dict[str, Any]]:
         limit = max(1, min(int(limit or 200), 2000))
+        offset = max(0, int(offset or 0))
         direction = "ASC" if str(order).lower() == "asc" else "DESC"
         args: List[Any] = []
         clauses: List[str] = []
@@ -307,13 +329,66 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
         if kind:
             clauses.append("kind = ?")
             args.append(str(kind))
+        if exclude_kind:
+            clauses.append("kind <> ?")
+            args.append(str(exclude_kind))
+        if after is not None:
+            c_created, c_id = after
+            op = ">" if direction == "ASC" else "<"
+            clauses.append(f"(created_at {op} ? OR (created_at = ? AND id {op} ?))")
+            args.extend([c_created, c_created, str(c_id)])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
             rows = self._rows(
                 f"SELECT * FROM {self.table}{where} "
-                f"ORDER BY created_at {direction}, id {direction} LIMIT ?",
-                tuple(args) + (limit,))
+                f"ORDER BY created_at {direction}, id {direction} LIMIT ? OFFSET ?",
+                tuple(args) + (limit, offset))
         return [self._row(r) for r in rows]  # type: ignore[misc]
+
+    def iter_tasks(self, status: Any = None, order: str = "asc",
+                   kind: Optional[str] = None,
+                   exclude_kind: Optional[str] = None,
+                   page_size: int = 500):
+        """按 (created_at, id) 游标分页遍历；遍历期间任务出队/改状态也不漏。"""
+        size = max(1, min(int(page_size or 500), 2000))
+        cursor: Optional[tuple] = None
+        while True:
+            rows = self.list_tasks(status=status, limit=size, order=order,
+                                   kind=kind, exclude_kind=exclude_kind,
+                                   after=cursor)
+            if not rows:
+                return
+            for row in rows:
+                yield row
+            last = rows[-1]
+            cursor = (last.get("created_at"), last.get("id"))
+            if len(rows) < size:
+                return
+
+    def count_tasks(self, status: Any = None, kind: Optional[str] = None,
+                    exclude_kind: Optional[str] = None) -> int:
+        args: List[Any] = []
+        clauses: List[str] = []
+        if isinstance(status, (list, tuple, set)):
+            vals = [str(s) for s in status]
+            if not vals:
+                return 0
+            clauses.append("status IN (" + ",".join("?" for _ in vals) + ")")
+            args.extend(vals)
+        elif status:
+            clauses.append("status = ?")
+            args.append(str(status))
+        if kind:
+            clauses.append("kind = ?")
+            args.append(str(kind))
+        if exclude_kind:
+            clauses.append("kind <> ?")
+            args.append(str(exclude_kind))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            row = self._one(
+                f"SELECT COUNT(*) AS n FROM {self.table}{where}", tuple(args))
+        return int((row or {}).get("n") or 0)
 
     # ---------- 写 ----------
     def enqueue(self, *, capability: str, action: str,
@@ -338,10 +413,11 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
                     f"""INSERT INTO {self.table}
                         (id, capability, action, params, agent_id, model_kind, source,
                          kind, status, attempts, max_attempts, hub_task_id, result, error,
-                         idempotency_key, round_id, created_at, updated_at,
+                         idempotency_key, hub_idem_key, lease_owner,
+                         lease_expires_at, round_id, created_at, updated_at,
                          started_at, finished_at, next_run_at)
-                        VALUES (?,?,?,?,?,?,?,?,'queued',0,?,'',NULL,NULL,?,?,?,?,
-                                NULL,NULL,?)""",
+                        VALUES (?,?,?,?,?,?,?,?,'queued',0,?,'',NULL,NULL,?,'','',NULL,?,?,?,NULL,
+                                NULL,?)""",
                     (task_id, str(capability), str(action),
                      json.dumps(params, ensure_ascii=False, default=str),
                      str(agent_id or ""), str(model_kind or ""), str(source or "panel"),
@@ -357,16 +433,29 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
             row = self._one(f"SELECT * FROM {self.table} WHERE id = ?", (task_id,))
         return self._row(row), True  # type: ignore[return-value]
 
-    def claim(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """原子认领：只有 still queued 的任务能被置为 running。"""
+    def claim(self, task_id: str, owner: str = "",
+              lease_seconds: float = 0.0,
+              agent_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """原子认领：只有 still queued 的任务能被置为 running。
+
+        同时记录认领者与租约到期时间，后续 heartbeat/finish 可做所有权校验。
+        """
         now = time.time()
+        lease_until = now + float(lease_seconds) if lease_seconds and lease_seconds > 0 else None
         with self._lock:
+            sets = ["status='running'", "attempts=attempts+1",
+                    "started_at=?", "updated_at=?", "next_run_at=NULL",
+                    "lease_owner=?", "lease_expires_at=?"]
+            args: List[Any] = [now, now, str(owner or ""), lease_until]
+            if agent_id is not None:
+                sets.append("agent_id=?")
+                args.append(str(agent_id or ""))
+            args.append(str(task_id))
             cur = self._exec(
                 f"""UPDATE {self.table}
-                    SET status='running', attempts=attempts+1,
-                        started_at=?, updated_at=?, next_run_at=NULL
+                    SET {", ".join(sets)}
                     WHERE id=? AND status='queued'""",
-                (now, now, str(task_id)), commit=True)
+                tuple(args), commit=True)
             changed = int(getattr(cur, "rowcount", 0) or 0)
             try:
                 cur.close()
@@ -378,7 +467,26 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
                             (str(task_id),))
         return self._row(row)
 
-    def update(self, task_id: str, **fields) -> Optional[Dict[str, Any]]:
+    def heartbeat(self, task_id: str, owner: str,
+                  lease_seconds: float = 60.0) -> bool:
+        """续租：只有当前 running 且仍在持有租约的认领者可以延长。"""
+        now = time.time()
+        expire = now + max(1.0, float(lease_seconds or 60.0))
+        with self._lock:
+            cur = self._exec(
+                f"""UPDATE {self.table}
+                    SET lease_expires_at=?, updated_at=?
+                    WHERE id=? AND status='running' AND lease_owner=?""",
+                (expire, now, str(task_id), str(owner or "")), commit=True)
+            changed = int(getattr(cur, "rowcount", 0) or 0)
+            try:
+                cur.close()
+            except Exception:  # pragma: no cover
+                pass
+        return changed == 1
+
+    def _update_rows(self, task_id: str, fields: Dict[str, Any],
+                     where: str = "", where_args: tuple = ())             -> Optional[Dict[str, Any]]:
         sets: List[str] = []
         args: List[Any] = []
         for key, value in fields.items():
@@ -393,34 +501,99 @@ CREATE TABLE IF NOT EXISTS {self.meta_table} (
             return self.get(task_id)
         args.append(str(task_id))
         with self._lock:
-            self._exec(
-                f"UPDATE {self.table} SET " + ", ".join(sets) + " WHERE id = ?",
-                tuple(args), commit=True)
+            cur = self._exec(
+                f"UPDATE {self.table} SET " + ", ".join(sets) +
+                " WHERE id = ?" + where,
+                tuple(args) + tuple(where_args), commit=True)
+            changed = int(getattr(cur, "rowcount", 0) or 0)
+            try:
+                cur.close()
+            except Exception:  # pragma: no cover
+                pass
+            if changed != 1:
+                return None
             row = self._one(f"SELECT * FROM {self.table} WHERE id = ?",
                             (str(task_id),))
         return self._row(row)
 
+    def update(self, task_id: str, **fields) -> Optional[Dict[str, Any]]:
+        return self._update_rows(task_id, fields)
+
+    def update_if(self, task_id: str, *, expected_status: Any = None,
+                  expected_owner: Optional[str] = None,
+                  lease_expired_before: Optional[float] = None,
+                  **fields) -> Optional[Dict[str, Any]]:
+        """带状态/认领者/租约条件的更新（CAS）；条件不满足返回 None。"""
+        fields.setdefault("updated_at", time.time())
+        conds: List[str] = []
+        args: List[Any] = []
+        if expected_status is not None:
+            vals = ([str(v) for v in expected_status]
+                    if isinstance(expected_status, (list, tuple, set))
+                    else [str(expected_status)])
+            if not vals:
+                return None
+            conds.append("status IN (" + ",".join("?" for _ in vals) + ")")
+            args.extend(vals)
+        if expected_owner is not None:
+            conds.append("lease_owner = ?")
+            args.append(str(expected_owner or ""))
+        if lease_expired_before is not None:
+            conds.append("(lease_expires_at IS NULL OR lease_expires_at < ?)")
+            args.append(float(lease_expired_before))
+        where = (" AND " + " AND ".join(conds)) if conds else ""
+        return self._update_rows(task_id, fields, where=where,
+                                 where_args=tuple(args))
+
     def finish(self, task_id: str, status: str, result: Any = None,
-               error: str = "") -> Optional[Dict[str, Any]]:
+               error: str = "", *, expected_status: Any = None,
+               expected_owner: Optional[str] = None,
+               lease_expired_before: Optional[float] = None)             -> Optional[Dict[str, Any]]:
         if status not in TERMINAL_STATUSES:
             raise TaskQueueError(f"finish 只接受终态：{status!r}")
         now = time.time()
-        return self.update(task_id, status=status, result=result,
-                           error=str(error or ""), finished_at=now, updated_at=now)
+        return self.update_if(
+            task_id, expected_status=expected_status,
+            expected_owner=expected_owner,
+            lease_expired_before=lease_expired_before,
+            status=status, result=result, error=str(error or ""),
+            finished_at=now, updated_at=now,
+            lease_owner="", lease_expires_at=None)
 
     def requeue(self, task_id: str, error: str = "",
-                next_run_at: Optional[float] = None) -> Optional[Dict[str, Any]]:
-        """重新排队：清掉 Hub 任务号，attempts 保留（由 max_attempts 兜底）。"""
+                next_run_at: Optional[float] = None, *,
+                expected_status: Any = None,
+                expected_owner: Optional[str] = None,
+                lease_expired_before: Optional[float] = None,
+                rotate_hub_key: bool = False,
+                reset_attempts: bool = False) -> Optional[Dict[str, Any]]:
+        """重新排队：清掉 Hub 任务号与租约，attempts 保留（由 max_attempts 兜底）。
+
+        rotate_hub_key=True 用于任务已确认终态后的显式重试：清空上一轮
+        Hub 幂等键，下次提交会生成新一代 key，避免 Hub 永远返回旧终态。
+        """
         now = time.time()
-        return self.update(
-            task_id, status="queued", hub_task_id="", started_at=None,
+        fields: Dict[str, Any] = dict(
+            status="queued", hub_task_id="", started_at=None,
             finished_at=None, error=str(error or ""),
+            lease_owner="", lease_expires_at=None,
             next_run_at=now if next_run_at is None else float(next_run_at),
             updated_at=now)
+        if rotate_hub_key:
+            fields["hub_idem_key"] = ""
+        if reset_attempts:
+            fields["attempts"] = 0
+        return self.update_if(
+            task_id, expected_status=expected_status,
+            expected_owner=expected_owner,
+            lease_expired_before=lease_expired_before, **fields)
 
-    def cancel(self, task_id: str, error: str = "") -> Optional[Dict[str, Any]]:
-        now = time.time()
-        return self.finish(task_id, "canceled", error=error or "已取消")
+    def cancel(self, task_id: str, error: str = "", *,
+               expected_status: Any = None,
+               expected_owner: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        return self.finish(task_id, "canceled", error=error or "已取消",
+                           expected_status=expected_status,
+                           expected_owner=expected_owner)
 
     def purge_history(self, now: Optional[float] = None,
                       retention_days: int = 30) -> int:
@@ -510,13 +683,17 @@ class QueueWorker:
     def wake(self) -> None:
         self._wake.set()
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 5.0) -> bool:
+        """请求停止并等待退出；仍未退出时保留线程引用，避免丢失后在跑任务重叠。"""
         self._stop.set()
         self._wake.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+        if thread is not None and thread.is_alive():
+            return False
         self._thread = None
+        return True
 
     def _run(self) -> None:
         while not self._stop.is_set():

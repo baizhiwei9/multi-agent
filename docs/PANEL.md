@@ -146,7 +146,7 @@ task_queue:
   retry_backoff: 30
   task_timeout: 3600         # 提交给 Hub 的任务超时（秒）
   retention_days: 30         # 已完成/失败/取消的任务历史至少保留天数（0=永久）
-  ui_upload_dir: ""          # UI 任务附件与 quickAssign 上传目录；空=<state 目录>/.panel_uploads
+  ui_upload_dir: ""          # UI 任务附件与 quickAssign 上传目录；空=<state 文件名>.panel_uploads（按 profile 隔离）
   # ui_upload_roots: [uploads]  # 可选；覆盖可读根目录（相对 profile 目录）；[] = 全禁
   allow_wait_js: false       # 默认禁用页面 wait.js；需要才显式开
   # backend: mysql 时：
@@ -184,18 +184,23 @@ MySQL 后端需要额外安装 `PyMySQL`（`pip install PyMySQL`），SQLite 零
   `file`/`image`；不写 `type` 时页面按元素自动判断。图片/文件在入库时读成 base64
   写进任务 JSON（接口可用 `path`/`paths`/`base64`/`data`，也接受 `data:image/...`），
   页面用 `DataTransfer` 塞进 `input[type=file]`。
-- 服务端按路径读附件时只允许 `ui_upload_dir`（默认 `<state 目录>/.panel_uploads`）
+- 服务端按路径读附件时只允许 `ui_upload_dir`（默认 `<state 目录>/<state 文件名>.panel_uploads`，同一 state 目录下不同 profile 互不共享）
   或显式 `ui_upload_roots`（相对 profile 目录；空列表表示全禁）；profile/state
   目录里的其他文件（例如 token、配置里的密钥）不会被这条读取通道碰到。
 - `next`：`{"action": "click", "id": "按钮 DOM id"}` 或 `"按钮 id"`；`wait` 可选，
-  支持 `selector` 或 `js` 等待下一步完成；`capture` 可按 id 抓回结果文本。
+  默认支持声明式等待：`selector` + `text`/`visible`/`value`/`attr`（`attr` 配合 `attrName`），
+  或不带 selector 的页面文本 `text`；`wait.js` 默认禁用，仅当 profile 显式
+  `task_queue.allow_wait_js: true` 才允许执行。`capture` 可按 id 抓回结果文本。
 - 可选 `"app": "<公司/部门 id>"` 只让对应 `?app=` 的面板页认领。
-- 面板页每 2 秒轮询 `GET /api/task-queue?status=queued&kind=ui`，只认领本页真的有
-  这些窗口 id 的任务；`POST /api/task-queue/ui/claim` 原子置 running，
-  `POST /api/task-queue/ui/complete` 回报 succeeded/failed。多个标签页不会抢同一条。
+- 面板页每 2 秒轮询 `GET /api/task-queue?status=queued&kind=ui`（列表接口会剥掉内联
+  base64/大附件，只用于筛窗口 id），只认领本页真的有这些窗口 id 的任务；
+  `POST /api/task-queue/ui/claim` 原子置 running 并带租约，认领后页面用
+  `GET /api/task-queue/task?id=<id>` 取完整任务，执行期间定时
+  `POST /api/task-queue/ui/heartbeat` 续租，`POST /api/task-queue/ui/complete`
+  带 `client` 条件回报 succeeded/failed。多个标签页不会抢同一条。
 - 面板页「任务库」里提供 JSON 输入框可手工入库；`POST /api/task-queue/ui` 同样接受
   上面的对象。页面「安排工作」新增 `quickImages` 多文件输入，`quickAssign()` 会把
-  图片内容随任务一起送走（保存到 `<state_dir>/.panel_uploads/`，并把路径放进任务
+  图片内容随任务一起送走（保存到 `ui_upload_dir`，默认 `<state_dir>/<state 文件名>.panel_uploads/`，并按 profile 隔离；可显式配置 `ui_upload_dir`，路径放进任务
   `params.attachments`）。
 - UI 任务不需要 Hub 在线；它由页面执行，后端只保存和调度状态。执行结果
   （填充了哪些窗口、时间）落在任务 `result`，失败原因落在 `error`；页面关闭期间任务
@@ -280,7 +285,7 @@ task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
   concurrency: 10
   nightly: "03:00"
   retention_days: 30
-  # UI 任务附件默认只允许读 <state 目录>/.panel_uploads；下面可改目录/白名单
+  # UI 任务附件默认只允许读 <state 文件名>.panel_uploads（按 profile 隔离）；下面可改目录/白名单
   # ui_upload_dir: uploads
   # ui_upload_roots: [uploads]   # 显式给则只认这些（相对 profile 目录）；[] = 全禁
   # 页面 wait.js（在面板页里 eval 任务 JSON 的字符串）默认禁用，要开才写 true
@@ -308,14 +313,16 @@ task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
 | GET | `/api/server-develop/run/<id>` | 单次 Server Develop 的轮次/评审/测试/发布详情 |
 | GET | `/api/server-develop/download/<id>` | 下载通过后的发布压缩包（zip） |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
-| GET | `/api/task-queue?status=&kind=&limit=` | 任务库状态：并发 / 夜间巡检 / 保留天数 / 各状态计数 / 任务明细（可按状态/类型回看历史） |
+| GET | `/api/task-queue?status=&kind=&limit=` | 任务库状态：并发 / 夜间巡检 / 保留天数 / 各状态计数 / 任务摘要（剥掉内联大附件，可按状态/类型回看历史） |
+| GET | `/api/task-queue/task?id=` | 单条任务详情（含完整 params/附件），页面认领后读取 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
 | POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?, queue?}` 派活；任务库启用时默认先入库 |
 | POST | `/api/task-queue/enqueue` | 显式入任务库：单条 `{role, action, params?, agent?, model_kind?, idempotency_key?}` 或 `{tasks: [...]}` 批量 |
 | POST | `/api/task-queue/ui` | 输入窗口任务：`{windows: {DOM id: 文本或 {type,value/path/base64}}, next, wait?, capture?}` |
 | POST | `/api/task-queue/ui/claim` | 页面认领一条 queued UI 任务：`{id, client?}` |
-| POST | `/api/task-queue/ui/complete` | 页面回报结果：`{id, ok, result?, error?}` |
+| POST | `/api/task-queue/ui/heartbeat` | 页面续租运行中的 UI 任务：`{id, client}` |
+| POST | `/api/task-queue/ui/complete` | 页面回报结果：`{id, ok, result?, error?, client?}`（按租约 owner 条件更新） |
 | POST | `/api/task-queue/cancel` | `{id}` 取消排队中的任务 |
 | POST | `/api/task-queue/retry` | `{id}` 失败 / 已取消的任务重新排队 |
 | POST | `/api/task-queue/sweep` | 立即执行一次夜间巡检（手工排查 / 运维用） |
@@ -332,7 +339,9 @@ task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
 面板默认**强制鉴权**：`--token` / `MULTI_AGENT_PANEL_TOKEN` 都没给时，启动会生成一个 token
 写到 `<profile>.panel_token`（0600，可用 `MULTI_AGENT_PANEL_TOKEN_FILE` 改位置），并在启动日志
 打印带 token 的地址；请求校验 `X-Panel-Token` / `Authorization: Bearer`，浏览器也可用 `?token=…`。
-仅本机调试需要无鉴权时用 `--no-token`（或 `MULTI_AGENT_PANEL_NO_TOKEN=1`），面板会在日志里提示。
+仅本机调试需要无鉴权时用 `--no-token`（或 `MULTI_AGENT_PANEL_NO_TOKEN=1`），面板会在
+stderr 明确警告并打印绑定地址；非回环地址上默认拒绝无 token 启动（除非显式设置
+`MULTI_AGENT_PANEL_ALLOW_INSECURE_BIND=1`）。
 
 跨域默认不放行：只有同源（`Origin` 与 `Host` 一致）或 `MULTI_AGENT_PANEL_CORS` 列出的来源才回
 `Access-Control-Allow-*`；不再无条件发 `Access-Control-Allow-Origin: *`。

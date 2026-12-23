@@ -138,8 +138,14 @@ def _is_sensitive_rel(rel: Path) -> bool:
     return any(_is_sensitive_name(part) for part in rel.parts)
 
 
-def _ignore_for_copy(_dir: str, names: Sequence[str]) -> set:
-    return {name for name in names if _is_sensitive_name(name)}
+def _ignore_for_copy(directory: str, names: Sequence[str]) -> set:
+    ignored = set()
+    for name in names:
+        path = os.path.join(directory, name)
+        # 符号链接可能指向仓库外的敏感文件，不跟随复制
+        if _is_sensitive_name(name) or os.path.islink(path):
+            ignored.add(name)
+    return ignored
 
 
 def _source_files_for_copy(src: Path) -> Optional[List[Path]]:
@@ -490,13 +496,17 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
     """评审+测试通过后出发布包：最终补丁、报告、manifest、证据文件。"""
     _git(repo, "add", "-A")
     # 打包前先扫密钥：命中即拒绝，不能先写补丁/报告/证据到 release 目录。
+    baseline = str(run.get("baseline_sha") or "") or "HEAD"
+    sensitive = _staged_sensitive_paths(repo, baseline)
+    if sensitive:
+        raise RuntimeError("暂存区包含敏感路径，拒绝打包：" +
+                           ", ".join(sensitive[:20]))
     scan = _scan_release_secrets(repo)
     if not scan.get("ok"):
         raise RuntimeError("密钥扫描未通过，拒绝打包：" +
                            _short(scan.get("output") or "", 2000))
     release = out_dir / "release"
     release.mkdir(parents=True, exist_ok=True)
-    baseline = str(run.get("baseline_sha") or "") or "HEAD"
     patch_proc = _git(repo, "diff", "--cached", baseline, "--binary")
     patch = patch_proc.stdout or ""
     patch_path = release / "patch.diff"
@@ -630,15 +640,30 @@ def _publish(repo: Path, out_dir: Path, run: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _staged_sensitive_paths(repo: Path, baseline: str) -> List[str]:
+    """暂存区相对基线的敏感路径（patch.diff 会带出整份内容，必须拒绝）。"""
+    proc = _git(repo, "diff", "--cached", "--name-only", "-z",
+                "--diff-filter=ACMR", baseline)
+    if proc.returncode != 0:
+        return []
+    out: List[str] = []
+    for raw in (proc.stdout or "").split("\0"):
+        if not raw:
+            continue
+        rel = Path(raw)
+        if rel.is_absolute() or ".." in rel.parts or _is_sensitive_rel(rel):
+            out.append(raw)
+    return sorted(out)
+
+
 def _scan_release_secrets(repo: Path) -> Dict[str, Any]:
-    """在最终暂存文件上运行 scripts/scan_secrets.py（失败即拒绝打包）。"""
-    script = Path(__file__).resolve().parents[2] / "scripts" / "scan_secrets.py"
-    if not script.is_file():
-        return {"ok": False, "output": f"找不到密钥扫描脚本：{script}"}
-    proc = subprocess.run([sys.executable, str(script), "--root", str(repo)],
-                          capture_output=True, text=True, timeout=120)
-    return {"ok": proc.returncode == 0,
-            "output": (proc.stdout or "") + (proc.stderr or "")}
+    """在最终暂存文件上运行包内密钥扫描器（失败即拒绝打包）。"""
+    from ..secret_scan import scan_repo
+    try:
+        hits = scan_repo(repo, "tracked")
+    except Exception as exc:
+        return {"ok": False, "output": f"密钥扫描失败：{type(exc).__name__}: {exc}"}
+    return {"ok": not hits, "output": "\n".join(hits)}
 
 
 def _packaged_files(repo: Path) -> List[Path]:
@@ -654,12 +679,23 @@ def _packaged_files(repo: Path) -> List[Path]:
                 continue
             if _is_sensitive_rel(rel):
                 continue
-            if (repo / rel).is_file():
+            p = repo / rel
+            if p.is_file() and not p.is_symlink():
                 out.append(rel)
         return sorted(out)
-    return sorted(
-        p.relative_to(repo) for p in repo.rglob("*")
-        if p.is_file() and not _is_sensitive_rel(p.relative_to(repo)))
+    root = repo.resolve()
+    out = []
+    for p in repo.rglob("*"):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            p.resolve().relative_to(root)
+        except ValueError:
+            continue
+        rel = p.relative_to(repo)
+        if not _is_sensitive_rel(rel):
+            out.append(rel)
+    return sorted(out)
 
 
 def _bundle_usage(run: Dict[str, Any], review: Dict[str, Any],

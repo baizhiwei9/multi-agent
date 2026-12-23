@@ -321,7 +321,11 @@ class Hub:
         """
         rows: List[Dict[str, Any]] = []
         n = 0
-        for task in self.store.non_terminal_all():
+        candidates = self.store.non_terminal_all()
+        if allow_reexecute:
+            # 之前 recover() 默认收口成 failed 的任务，在显式允许重跑后也要能被捡起
+            candidates += self.store.recover_possibly_executed_all()
+        for task in candidates:
             with self._lock:
                 if task["id"] in self._waiters:
                     continue
