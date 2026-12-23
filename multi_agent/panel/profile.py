@@ -52,7 +52,6 @@ class ProfileError(ValueError):
 MODEL_KINDS = ("judge", "think")          # 判别模型 / 思考模型
 CLAIM_DEFAULTS = {"enabled": False, "capabilities": [], "max_inflight": 1}
 TASK_QUEUE_DEFAULTS = {
-    "enabled": False,
     "backend": "sqlite",
     "path": "",
     "host": "127.0.0.1",
@@ -344,13 +343,13 @@ def _str_list(raw: Any, where: str) -> List[str]:
 
 
 def _parse_task_queue(raw: Any) -> Dict[str, Any]:
-    """解析任务库配置；未配置时保持 enabled=False（不偷偷建库/起线程）。"""
+    """解析任务库配置；面板模式默认就有任务库，这里只调后端/并发/巡检。"""
     if raw is None:
         return dict(TASK_QUEUE_DEFAULTS)
     _require(isinstance(raw, dict), "task_queue 应为映射")
     cfg = dict(TASK_QUEUE_DEFAULTS)
     cfg.update({k: v for k, v in raw.items() if v is not None})
-    cfg["enabled"] = bool(cfg.get("enabled"))
+    cfg.pop("enabled", None)
     backend = str(cfg.get("backend") or "sqlite").strip().lower()
     _require(backend in ("sqlite", "mysql"), "task_queue.backend 只能是 sqlite / mysql")
     cfg["backend"] = backend
@@ -398,16 +397,15 @@ def _parse_task_queue(raw: Any) -> Dict[str, Any]:
                  "task_queue.nightly 应为 HH:MM（如 03:00），留空表示关闭夜间巡检")
         nightly = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
     cfg["nightly"] = nightly
-    if cfg["enabled"]:
-        if backend == "sqlite":
-            cfg["path"] = str(cfg.get("path") or "")
-        else:
-            _require(bool(str(cfg.get("host") or "").strip()),
-                     "task_queue.backend=mysql 需要 host")
-            _require(bool(str(cfg.get("database") or "").strip()),
-                     "task_queue.backend=mysql 需要 database")
-            _require(bool(str(cfg.get("user") or "").strip()),
-                     "task_queue.backend=mysql 需要 user")
+    if backend == "sqlite":
+        cfg["path"] = str(cfg.get("path") or "")
+    else:
+        _require(bool(str(cfg.get("host") or "").strip()),
+                 "task_queue.backend=mysql 需要 host")
+        _require(bool(str(cfg.get("database") or "").strip()),
+                 "task_queue.backend=mysql 需要 database")
+        _require(bool(str(cfg.get("user") or "").strip()),
+                 "task_queue.backend=mysql 需要 user")
     return cfg
 
 

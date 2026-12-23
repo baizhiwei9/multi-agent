@@ -114,7 +114,7 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
 
 ### 4.2 任务库：没空闲就入库，按并发排队执行
 
-面板模式可以配一个**持久化任务库**（SQLite / MySQL）。开启后，派活不再要求
+面板模式自带一个**持久化任务库**（SQLite / MySQL），不需要开关。派活不再要求
 「此刻有空闲 Agent」：提示词、图片处理等任务先进库排队，后台 worker 按并发上限
 把它们提交给 Hub；Hub 没空、暂时连不上时任务留在库里，不丢、不重复提交。
 
@@ -136,7 +136,6 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
 
 ```yaml
 task_queue:
-  enabled: true
   backend: sqlite            # sqlite | mysql
   path: task_queue.db        # sqlite：相对 profile 所在目录
   concurrency: 10            # 同时在途上限；可按机器调到 20 等
@@ -157,8 +156,8 @@ task_queue:
 ```
 
 MySQL 后端需要额外安装 `PyMySQL`（`pip install PyMySQL`），SQLite 零依赖。接口与
-页面快照只回 `password_set`，不回密码；任务库的 `path` 为空时默认是 profile 同目录的
-`task_queue.db`。
+页面快照只回 `password_set`，不回密码；任务库的 `path` 为空时默认是 state 文件旁边
+的 `<state 文件名>.task_queue.db`，不同 profile / state 不共库。
 
 ### 4.3 输入窗口任务：按 DOM id 把内容塞进面板页，再执行下一步
 
@@ -269,8 +268,7 @@ tasks:                       # 面板上的「一键派活」模板
     model_kind: judge        # 可选；派活前校验模型类型
     params: {topic: 今日A股}
 
-task_queue:                  # 可选；持久化任务库（见 4.2），不配 = 关闭
-  enabled: true
+task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
   backend: sqlite            # sqlite | mysql
   path: task_queue.db
   concurrency: 10

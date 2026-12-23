@@ -21,7 +21,6 @@ models: {fast: {kind: judge, model: "m", provider: "x"}}
 agents: [{id: a1, model: fast, roles: [r1]}]
 roles: [{name: r1, agent: a1, actions: [argue]}]
 task_queue:
-  enabled: true
   backend: sqlite
   path: queue.db
   concurrency: 2
@@ -86,7 +85,7 @@ def test_profile_task_queue_config_and_validation(tmp_path):
     src.write_text(BASE, encoding="utf-8")
     prof = load_profile(str(src))
     cfg = prof.task_queue
-    assert cfg["enabled"] is True and cfg["backend"] == "sqlite"
+    assert "enabled" not in cfg and cfg["backend"] == "sqlite"
     assert cfg["concurrency"] == 2 and cfg["max_attempts"] == 3
     view = prof.as_dict()["task_queue"]
     assert "password" not in view and view["password_set"] is False
@@ -168,18 +167,18 @@ def test_history_keeps_30_days_and_purges_older_terminal_only(tmp_path):
     assert q.get(queued["id"])["status"] == "queued"
 
 
-def test_reload_picks_up_task_queue_config(tmp_path):
+def test_task_queue_on_by_default_without_config(tmp_path):
     no_queue = BASE.split("task_queue:")[0]
     src = tmp_path / "p.yaml"
     src.write_text(no_queue, encoding="utf-8")
     st = PanelState(str(src), state_path=str(tmp_path / "s.json"),
                     hub=FakeHub())
-    assert st.queue is None and st.task_queue_snapshot()["enabled"] is False
-    src.write_text(BASE, encoding="utf-8")
-    assert st.reload()["ok"] is True
     assert st.queue is not None
     snap = st.task_queue_snapshot()
     assert snap["enabled"] is True and snap["backend"] == "sqlite"
+    assert snap["configured"] is True
+    # 没配 path 时默认落在 state 文件旁边，不同 profile 不共库。
+    assert str(tmp_path / "s.task_queue.db") == st.queue.sqlite_path
 
 
 def test_worker_respects_concurrency_and_finishes_tasks(tmp_path):

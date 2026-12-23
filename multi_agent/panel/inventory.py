@@ -425,7 +425,8 @@ class PanelState:
     """profile + 认领/派活状态 + Hub 快照。线程安全，单进程内存态 + JSON 落盘。"""
 
     def __init__(self, profile_path: str, state_path: Optional[str] = None,
-                 overlay: Optional[str] = None, hub: Optional[HubProbe] = None):
+                 overlay: Optional[str] = None, hub: Optional[HubProbe] = None,
+                 queue_enabled: bool = True):
         self.profile_path = str(profile_path)
         self.overlay_path = overlay or ""
         self.profile: Profile = load_profile(profile_path, overlay=overlay)
@@ -456,12 +457,17 @@ class PanelState:
         self.queue: Optional[TaskQueue] = None
         self._queue_error = ""
         self._queue_worker: Optional[QueueWorker] = None
+        self._queue_enabled = bool(queue_enabled)
         self._init_task_queue()
 
     def _init_task_queue(self) -> None:
         cfg = dict(self.profile.task_queue or {})
-        if not cfg.get("enabled"):
+        if not self._queue_enabled:
             return
+        if str(cfg.get("backend") or "sqlite") == "sqlite" and not cfg.get("path"):
+            # 没显式配置路径时按 state 文件隔离，避免同一目录下多个 profile 共库。
+            cfg["path"] = str(self.state_path.with_name(
+                self.state_path.stem + ".task_queue.db"))
         try:
             self.queue = TaskQueue(
                 cfg, base_dir=str(Path(self.profile_path).expanduser().parent))
@@ -566,7 +572,7 @@ class PanelState:
         worker_error = self._queue_worker.error if self._queue_worker else ""
         return {
             "enabled": self.queue is not None,
-            "configured": bool(cfg.get("enabled")),
+            "configured": bool(self._queue_enabled),
             "backend": str(cfg.get("backend") or ""),
             "concurrency": int(cfg.get("concurrency") or 0),
             "nightly": str(cfg.get("nightly") or ""),
@@ -720,11 +726,8 @@ class PanelState:
     def enqueue_ui_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """把一条「按 DOM id 填输入窗口 + 下一步」任务放进任务库。"""
         if self.queue is None:
-            if (self.profile.task_queue or {}).get("enabled"):
-                return {"ok": False, "code": "queue_error",
-                        "error": self._queue_error or "任务库不可用"}
-            return {"ok": False, "code": "queue_disabled",
-                    "error": "任务库未启用：在 profile 里配置 task_queue.enabled=true"}
+            return {"ok": False, "code": "queue_error",
+                    "error": self._queue_error or "任务库不可用"}
         payload = payload if isinstance(payload, dict) else {}
         spec = self._normalize_ui_spec(payload)
         if spec is None:
@@ -760,12 +763,8 @@ class PanelState:
                                 and not payload.get("capability")):
                 return self.enqueue_ui_task(payload)
         if self.queue is None:
-            if (self.profile.task_queue or {}).get("enabled"):
-                return {"ok": False, "code": "queue_error",
-                        "error": self._queue_error or "任务库不可用"}
-            return {"ok": False, "code": "queue_disabled",
-                    "error": ("任务库未启用：在 profile 里配置 task_queue.enabled=true，"
-                              "backend 可选 sqlite / mysql")}
+            return {"ok": False, "code": "queue_error",
+                    "error": self._queue_error or "任务库不可用"}
         payload = payload if isinstance(payload, dict) else {}
         role_name = str(payload.get("role") or payload.get("capability")
                         or "").strip()
@@ -999,7 +998,7 @@ class PanelState:
 
     def run_queue_sweep(self) -> Dict[str, Any]:
         if self.queue is None:
-            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+            return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         try:
             summary = self._queue_nightly(self.queue, time.time(), force=True)
         except Exception as e:  # noqa: BLE001
@@ -1116,7 +1115,7 @@ class PanelState:
 
     def retry_queue_task(self, task_id: str) -> Dict[str, Any]:
         if self.queue is None:
-            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+            return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         task = self.queue.get(task_id)
         if task is None:
             return {"ok": False, "code": "task_missing",
@@ -1132,7 +1131,7 @@ class PanelState:
 
     def cancel_queue_task(self, task_id: str) -> Dict[str, Any]:
         if self.queue is None:
-            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+            return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         task = self.queue.get(task_id)
         if task is None:
             return {"ok": False, "code": "task_missing",
@@ -1146,7 +1145,7 @@ class PanelState:
     def claim_ui_queue_task(self, task_id: str, client: str = "") -> Dict[str, Any]:
         """页面轮询脚本认领一条 queued 的 UI 任务（原子置 running）。"""
         if self.queue is None:
-            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+            return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         task = self.queue.get(task_id)
         if task is None:
             return {"ok": False, "code": "task_missing",
@@ -1169,7 +1168,7 @@ class PanelState:
                                result: Any = None, error: str = "") -> Dict[str, Any]:
         """页面填完窗口并点了下一步后回报结果。"""
         if self.queue is None:
-            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+            return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         task = self.queue.get(task_id)
         if task is None:
             return {"ok": False, "code": "task_missing",
