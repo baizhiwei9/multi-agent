@@ -1564,7 +1564,7 @@ class PanelState:
 
         attachments: List[Dict[str, Any]] = []
         if isinstance(images, list) and images:
-            upload_dir = (self.state_path.parent / ".panel_uploads"
+            upload_dir = (self.ui_upload_dir()
                           / ("up-" + uuid.uuid4().hex[:10]))
             try:
                 upload_dir.mkdir(parents=True, exist_ok=True)

@@ -146,7 +146,7 @@ task_queue:
   retry_backoff: 30
   task_timeout: 3600         # 提交给 Hub 的任务超时（秒）
   retention_days: 30         # 已完成/失败/取消的任务历史至少保留天数（0=永久）
-  ui_upload_dir: ""          # 附件默认目录；空=<state 目录>/.panel_uploads
+  ui_upload_dir: ""          # UI 任务附件与 quickAssign 上传目录；空=<state 目录>/.panel_uploads
   # ui_upload_roots: [uploads]  # 可选；覆盖可读根目录（相对 profile 目录）；[] = 全禁
   allow_wait_js: false       # 默认禁用页面 wait.js；需要才显式开
   # backend: mysql 时：

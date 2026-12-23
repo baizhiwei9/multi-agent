@@ -353,11 +353,14 @@ def _parse_task_queue(raw: Any) -> Dict[str, Any]:
     cfg = dict(TASK_QUEUE_DEFAULTS)
     cfg.update({k: v for k, v in raw.items() if v is not None})
     cfg.pop("enabled", None)
-    cfg["ui_upload_dir"] = str(cfg.get("ui_upload_dir") or "")
+    _require(isinstance(cfg.get("ui_upload_dir"), str),
+             "task_queue.ui_upload_dir 应为目录字符串")
     if cfg.get("ui_upload_roots") is not None:
         _require(isinstance(cfg["ui_upload_roots"], (list, tuple)),
                  "task_queue.ui_upload_roots 应为目录列表")
-        cfg["ui_upload_roots"] = [str(x) for x in cfg["ui_upload_roots"]]
+        _require(all(isinstance(x, str) for x in cfg["ui_upload_roots"]),
+                 "task_queue.ui_upload_roots 的每一项都应为目录字符串")
+        cfg["ui_upload_roots"] = list(cfg["ui_upload_roots"])
     _require(isinstance(cfg.get("allow_wait_js"), bool),
              "task_queue.allow_wait_js 应为 true / false")
     backend = str(cfg.get("backend") or "sqlite").strip().lower()
