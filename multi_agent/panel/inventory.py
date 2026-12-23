@@ -664,7 +664,7 @@ class PanelState:
     def _ui_upload_roots(self) -> List[Path]:
         """UI 任务附件允许读取的根目录。
 
-        默认只到 profile 目录、state/任务库目录与系统临时目录；profile 里写
+        默认只到 profile 目录、state 目录与任务库文件目录；profile 里写
         ``task_queue.ui_upload_roots`` 时按它来（相对路径按 profile 目录解析），
         显式给了就只认这几条，不再并默认值。
         """
@@ -685,7 +685,7 @@ class PanelState:
         state_dir = Path(str(self.state_path)).expanduser().resolve().parent
         if state_dir not in roots:
             roots.append(state_dir)
-        db = str(getattr(self.queue, "path", "") or "")
+        db = str(getattr(self.queue, "sqlite_path", "") or "")
         if db:
             db_dir = Path(db).expanduser().resolve().parent
             if db_dir not in roots:

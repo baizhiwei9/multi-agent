@@ -220,6 +220,30 @@ def test_no_token_opt_in(tmp_path, monkeypatch):
         srv.stop()
 
 
+def test_workspace_token_file_sits_next_to_workspace_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("MULTI_AGENT_PANEL_TOKEN", raising=False)
+    monkeypatch.delenv("MULTI_AGENT_PANEL_NO_TOKEN", raising=False)
+    monkeypatch.delenv("MULTI_AGENT_PANEL_TOKEN_FILE", raising=False)
+    src = _write_profile(tmp_path)
+    ws = tmp_path / "ws.yaml"
+    ws.write_text(f"""
+workspace: demo
+title: 园区
+apps:
+  - id: tq
+    profile: {src}
+    """, encoding="utf-8")
+    srv = PanelServer(workspace=str(ws), port=0)
+    srv.start_background()
+    try:
+        assert srv.require_token is True and srv.token
+        token_file = Path(str(ws) + ".panel_token")
+        assert token_file.read_text(encoding="utf-8").strip() == srv.token
+        assert not (ws / ".panel_token").exists()
+    finally:
+        srv.stop()
+
+
 def test_page_renders_wait_js_flag(tmp_path):
     srv = _server(tmp_path)
     try:

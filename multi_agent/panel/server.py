@@ -220,7 +220,11 @@ def _resolve_panel_token(token: Optional[str], require_token: Optional[bool],
         token_path = Path(profile_path).expanduser().with_suffix(
             Path(profile_path).suffix + ".panel_token")
     elif workspace:
-        token_path = Path(workspace).expanduser() / ".panel_token"
+        ws = Path(workspace).expanduser()
+        if ws.is_dir():
+            token_path = ws / ".panel_token"
+        else:
+            token_path = ws.with_suffix(ws.suffix + ".panel_token")
     else:
         return secrets.token_urlsafe(24), True
     try:
