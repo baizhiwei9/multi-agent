@@ -146,6 +146,9 @@ task_queue:
   retry_backoff: 30
   task_timeout: 3600         # 提交给 Hub 的任务超时（秒）
   retention_days: 30         # 已完成/失败/取消的任务历史至少保留天数（0=永久）
+  ui_upload_dir: ""          # UI 任务附件与 quickAssign 上传目录；空=<state 目录>/.panel_uploads
+  # ui_upload_roots: [uploads]  # 可选；覆盖可读根目录（相对 profile 目录）；[] = 全禁
+  allow_wait_js: false       # 默认禁用页面 wait.js；需要才显式开
   # backend: mysql 时：
   # host: 127.0.0.1
   # port: 3306
@@ -181,6 +184,9 @@ MySQL 后端需要额外安装 `PyMySQL`（`pip install PyMySQL`），SQLite 零
   `file`/`image`；不写 `type` 时页面按元素自动判断。图片/文件在入库时读成 base64
   写进任务 JSON（接口可用 `path`/`paths`/`base64`/`data`，也接受 `data:image/...`），
   页面用 `DataTransfer` 塞进 `input[type=file]`。
+- 服务端按路径读附件时只允许 `ui_upload_dir`（默认 `<state 目录>/.panel_uploads`）
+  或显式 `ui_upload_roots`（相对 profile 目录；空列表表示全禁）；profile/state
+  目录里的其他文件（例如 token、配置里的密钥）不会被这条读取通道碰到。
 - `next`：`{"action": "click", "id": "按钮 DOM id"}` 或 `"按钮 id"`；`wait` 可选，
   支持 `selector` 或 `js` 等待下一步完成；`capture` 可按 id 抓回结果文本。
 - 可选 `"app": "<公司/部门 id>"` 只让对应 `?app=` 的面板页认领。
@@ -274,8 +280,9 @@ task_queue:                  # 可选；不配就用默认 SQLite（见 4.2）
   concurrency: 10
   nightly: "03:00"
   retention_days: 30
-  # UI 任务附件只允许读这些根目录（相对 profile 目录）；不配就是 profile 目录 + state 目录
-  ui_upload_roots: [uploads]
+  # UI 任务附件默认只允许读 <state 目录>/.panel_uploads；下面可改目录/白名单
+  # ui_upload_dir: uploads
+  # ui_upload_roots: [uploads]   # 显式给则只认这些（相对 profile 目录）；[] = 全禁
   # 页面 wait.js（在面板页里 eval 任务 JSON 的字符串）默认禁用，要开才写 true
   allow_wait_js: false
 ```

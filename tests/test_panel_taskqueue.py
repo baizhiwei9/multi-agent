@@ -102,6 +102,17 @@ def test_profile_task_queue_config_and_validation(tmp_path):
         with pytest.raises(ProfileError):
             load_profile(str(src))
 
+    for text in [
+        "ui_upload_dir: [uploads]",
+        "ui_upload_roots: uploads",
+        "ui_upload_roots: [1]",
+        'allow_wait_js: "yes"',
+    ]:
+        src.write_text(BASE.replace('nightly: ""', f'nightly: ""\n  {text}'),
+                       encoding="utf-8")
+        with pytest.raises(ProfileError):
+            load_profile(str(src))
+
     src.write_text(BASE.replace("backend: sqlite", "backend: mysql"),
                    encoding="utf-8")
     with pytest.raises(ProfileError):
@@ -273,7 +284,9 @@ def test_cancel_and_manual_retry(tmp_path):
 
 def test_ui_task_windows_and_next_are_normalized(tmp_path):
     st = _state(tmp_path, FakeHub(alive=False))
-    img = tmp_path / "a.png"
+    uploads = tmp_path / ".panel_uploads"
+    uploads.mkdir()
+    img = uploads / "a.png"
     img.write_bytes(b"img-bytes")
     ok = st.enqueue_ui_task({
         "windows": {
@@ -418,4 +431,30 @@ def test_assign_agent_saves_images_and_passes_attachments(tmp_path, monkeypatch)
     assert params["goal"] == "带图任务"
     atts = params["attachments"]
     assert len(atts) == 1 and atts[0]["name"] == "chart.png"
-    assert Path(atts[0]["path"]).read_bytes() == b"PNG-DATA"
+    path = Path(atts[0]["path"])
+    assert path.read_bytes() == b"PNG-DATA"
+    assert (tmp_path / ".panel_uploads").resolve() in path.resolve().parents
+
+
+def test_assign_agent_uses_custom_upload_dir(tmp_path, monkeypatch):
+    uploads = tmp_path / "my-uploads"
+    uploads.mkdir()
+    yaml_text = BASE.replace('nightly: ""',
+                             'nightly: ""\n  ui_upload_dir: my-uploads')
+    st = _state(tmp_path, yaml_text=yaml_text)
+    captured = {}
+
+    def fake_orchestrate(goal, planner=None, wait=False, **kwargs):
+        plan = planner("", "") if planner else {"text": "{}"}
+        captured["plan"] = json.loads(plan["text"])
+        return {"ok": True, "run": {"id": "orch-test"}}
+
+    monkeypatch.setattr(st, "orchestrate", fake_orchestrate)
+    raw = base64.b64encode(b"PNG-DATA").decode()
+    res = st.assign_agent(
+        "带图任务", images=[{"name": "chart.png", "type": "image/png",
+                             "data_base64": raw}])
+    assert res["ok"] is True
+    path = Path(captured["plan"]["nodes"][0]["params"]["attachments"][0]["path"])
+    assert uploads.resolve() in path.resolve().parents
+    assert path.read_bytes() == b"PNG-DATA"

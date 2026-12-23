@@ -661,17 +661,29 @@ class PanelState:
         cfg = dict(self.profile.task_queue or {})
         return bool(cfg.get("allow_wait_js", False))
 
+    def ui_upload_dir(self) -> Path:
+        """UI 任务附件的默认目录：和配置/状态目录分开，避免把凭据一起放进来。"""
+        cfg = dict(self.profile.task_queue or {})
+        raw = cfg.get("ui_upload_dir")
+        if raw:
+            p = Path(str(raw)).expanduser()
+            if not p.is_absolute():
+                p = Path(self.profile_path).expanduser().resolve().parent / p
+            return p.resolve()
+        state_dir = Path(str(self.state_path)).expanduser().resolve().parent
+        return (state_dir / ".panel_uploads").resolve()
+
     def _ui_upload_roots(self) -> List[Path]:
         """UI 任务附件允许读取的根目录。
 
-        默认只到 profile 目录、state 目录与任务库文件目录；profile 里写
-        ``task_queue.ui_upload_roots`` 时按它来（相对路径按 profile 目录解析），
-        显式给了就只认这几条，不再并默认值。
+        默认只允许 ``ui_upload_dir()``（默认 state 目录下的 ``.panel_uploads``）；
+        profile 里写 ``task_queue.ui_upload_roots`` 时按它来（相对路径按 profile
+        目录解析），显式给了就只认这几条；空列表表示禁止读取任何附件。
         """
         prof_dir = Path(self.profile_path).expanduser().resolve().parent
         cfg = dict(self.profile.task_queue or {})
         raw = cfg.get("ui_upload_roots")
-        if isinstance(raw, (list, tuple)) and raw:
+        if isinstance(raw, (list, tuple)):
             roots: List[Path] = []
             for item in raw:
                 p = Path(str(item)).expanduser()
@@ -681,16 +693,7 @@ class PanelState:
                 if resolved not in roots:
                     roots.append(resolved)
             return roots
-        roots = [prof_dir]
-        state_dir = Path(str(self.state_path)).expanduser().resolve().parent
-        if state_dir not in roots:
-            roots.append(state_dir)
-        db = str(getattr(self.queue, "sqlite_path", "") or "")
-        if db:
-            db_dir = Path(db).expanduser().resolve().parent
-            if db_dir not in roots:
-                roots.append(db_dir)
-        return roots
+        return [self.ui_upload_dir()]
 
     def _ui_wait_js_allowed_for(self, spec: Dict[str, Any]) -> bool:
         """这条任务是否允许带 ``wait.js``：默认只有 profile 显式开启才放行。"""
@@ -1372,6 +1375,7 @@ class PanelState:
                 "cost": cost,
                 "task_queue": self.task_queue_snapshot(),
                 "security": {"wait_js_allowed": self.ui_wait_js_allowed(),
+                             "ui_upload_dir": str(self.ui_upload_dir()),
                              "ui_upload_roots": [str(p) for p in self._ui_upload_roots()]},
             }
 
@@ -1560,7 +1564,7 @@ class PanelState:
 
         attachments: List[Dict[str, Any]] = []
         if isinstance(images, list) and images:
-            upload_dir = (self.state_path.parent / ".panel_uploads"
+            upload_dir = (self.ui_upload_dir()
                           / ("up-" + uuid.uuid4().hex[:10]))
             try:
                 upload_dir.mkdir(parents=True, exist_ok=True)
