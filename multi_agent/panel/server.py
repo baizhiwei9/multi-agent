@@ -173,9 +173,11 @@ class PanelServer:
             return self.url + "/"
         return self.url + "/?token=" + quote(self.token, safe="")
 
-    def _wait_js_allowed(self) -> bool:
-        return any(st.ui_wait_js_allowed() for st in self._worker_states()
-                   if hasattr(st, "ui_wait_js_allowed"))
+    def _wait_js_allowed(self, st: Optional[PanelState] = None) -> bool:
+        """按当前选中应用（workspace 下 ?app= 对应状态）取 wait.js 开关。"""
+        target = st if st is not None else self.state
+        getter = getattr(target, "ui_wait_js_allowed", None)
+        return bool(getter()) if callable(getter) else False
 
     def serve_forever(self) -> None:
         self._start_workers()
@@ -575,8 +577,14 @@ def _make_handler(state: PanelState, token: Optional[str],
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
-                allowed = (wait_js_allowed() if callable(wait_js_allowed)
-                           else bool(wait_js_allowed))
+                if callable(wait_js_allowed):
+                    try:
+                        selected_state = self._app_state(parsed)
+                    except KeyError as e:
+                        return self._error(404, "app_missing", str(e))
+                    allowed = bool(wait_js_allowed(selected_state))
+                else:
+                    allowed = bool(wait_js_allowed)
                 page = PANEL_HTML.replace("__PANEL_BASE__", base_path)
                 page = page.replace("__WAIT_JS_ALLOWED__",
                                     "true" if allowed else "false")

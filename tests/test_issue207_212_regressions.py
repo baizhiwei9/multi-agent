@@ -166,6 +166,9 @@ def test_ui_claim_lease_heartbeat_and_owner_checked_complete(tmp_path):
     assert st.heartbeat_ui_queue_task(tid, "tab-b")["ok"] is False
     assert st.heartbeat_ui_queue_task(tid, "tab-a")["ok"] is True
     assert st.complete_ui_queue_task(tid, True, client="tab-b")["ok"] is False
+    # 不带 client 不能绕过已设置 lease_owner 的任务。
+    assert st.complete_ui_queue_task(tid, True)["ok"] is False
+    assert st.queue.get(tid)["status"] == "running"
     assert st.complete_ui_queue_task(tid, True, client="tab-a")["ok"] is True
 
 
@@ -307,5 +310,52 @@ def test_reload_updates_wait_js_allowed_on_server_and_page(tmp_path):
             body = json.loads(r.read().decode())
         assert body["wait_js_allowed"] is True
         assert "let WAIT_JS_ALLOWED = true;" in page()
+    finally:
+        srv.stop()
+
+
+def test_workspace_wait_js_allowed_uses_selected_app(tmp_path):
+    """workspace 多 app：页面与 reload 都必须按 ?app=<id> 选中的应用取 wait.js 开关。"""
+    pa = tmp_path / "a.yaml"
+    pb = tmp_path / "b.yaml"
+    pa.write_text(BASE.replace("profile: tq", "profile: a")
+                      .replace('nightly: ""', 'nightly: ""\n  allow_wait_js: true'),
+                  encoding="utf-8")
+    pb.write_text(BASE.replace("profile: tq", "profile: b"),
+                  encoding="utf-8")
+    ws = tmp_path / "ws.yaml"
+    ws.write_text(f"""
+workspace: demo
+title: 多应用测试
+apps:
+  - id: a
+    title: 应用 A
+    profile: {pa}
+  - id: b
+    title: 应用 B
+    profile: {pb}
+""", encoding="utf-8")
+    srv = PanelServer(workspace=str(ws), port=0, require_token=False)
+    srv.start_background()
+    try:
+        def page(app_id):
+            with urllib.request.urlopen(
+                    srv.url + "/?app=" + app_id, timeout=5) as r:
+                return r.read().decode()
+
+        assert "let WAIT_JS_ALLOWED = true;" in page("a")
+        assert "let WAIT_JS_ALLOWED = false;" in page("b")
+        req = urllib.request.Request(
+            srv.url + "/api/reload?app=b", data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = json.loads(r.read().decode())
+        assert body["wait_js_allowed"] is False
+        req = urllib.request.Request(
+            srv.url + "/api/reload?app=a", data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = json.loads(r.read().decode())
+        assert body["wait_js_allowed"] is True
     finally:
         srv.stop()

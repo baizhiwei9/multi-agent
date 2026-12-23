@@ -1475,7 +1475,8 @@ class PanelState:
         if task.get("status") != "running":
             return {"ok": False, "code": "bad_state",
                     "error": f"任务状态是 {task.get('status')!r}，不能回报完成"}
-        expected_owner = str(client) if client else None
+        # 空 client 也作为 owner 条件：只能匹配空 owner，不能绕过已认领任务的租约。
+        expected_owner = str(client or "")
         if ok:
             done = self.queue.finish(task_id, "succeeded", result=result,
                                      expected_status="running",

@@ -333,7 +333,7 @@ def test_ui_task_is_claimed_and_completed_by_page(tmp_path):
     assert st.queue.get(tid)["status"] == "running"
     assert st.queue.get(tid)["agent_id"] == "/?app=tq"
     done = st.complete_ui_queue_task(
-        tid, True, result={"filled": ["quickGoal"]})
+        tid, True, result={"filled": ["quickGoal"]}, client="/?app=tq")
     assert done["ok"] is True
     task = st.queue.get(tid)
     assert task["status"] == "succeeded"
@@ -403,7 +403,7 @@ def test_http_task_queue_endpoints(tmp_path):
                        {"id": ui_id, "client": "/?app=tq"})
         assert claimed["ok"] is True and claimed["task"]["status"] == "running"
         done = post("/api/task-queue/ui/complete",
-                    {"id": ui_id, "ok": True,
+                    {"id": ui_id, "ok": True, "client": "/?app=tq",
                      "result": {"filled": ["quickGoal"]}})
         assert done["ok"] is True and done["task"]["status"] == "succeeded"
         got = get("/api/task-queue?status=succeeded&kind=ui&limit=20")
