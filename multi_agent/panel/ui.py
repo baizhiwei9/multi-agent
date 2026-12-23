@@ -322,7 +322,12 @@ function renderHead(d) {
              c.deployable_roles < c.roles ? "warn" : "ok")
     + metric(c.skills, "技能") + metric(c.knowledge, "知识库")
     + metric(`${c.judge_models}`, "判别模型") + metric(`${c.think_models}`, "思考模型")
-    + metric(c.tasks, "任务模板");
+    + metric(c.tasks, "任务模板")
+    + (d.task_queue && d.task_queue.enabled
+        ? metric(`${(d.task_queue.counts || {}).running || 0}/`
+                 + `${(d.task_queue.counts || {}).unfinished || 0}`,
+                 "任务库执行中/未完成", "warn")
+        : "");
   $("warnings").innerHTML = (d.warnings || []).length
     ? `<div class="sub warn">注意：${d.warnings.map(esc).join("；")}</div>` : "";
 }
