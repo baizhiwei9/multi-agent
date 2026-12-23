@@ -126,6 +126,20 @@ def test_queue_enqueue_idempotent_and_counts(tmp_path):
     assert snap["tasks"][0]["params"]["prompt"] == "hello"
 
 
+def test_reload_picks_up_task_queue_config(tmp_path):
+    no_queue = BASE.split("task_queue:")[0]
+    src = tmp_path / "p.yaml"
+    src.write_text(no_queue, encoding="utf-8")
+    st = PanelState(str(src), state_path=str(tmp_path / "s.json"),
+                    hub=FakeHub())
+    assert st.queue is None and st.task_queue_snapshot()["enabled"] is False
+    src.write_text(BASE, encoding="utf-8")
+    assert st.reload()["ok"] is True
+    assert st.queue is not None
+    snap = st.task_queue_snapshot()
+    assert snap["enabled"] is True and snap["backend"] == "sqlite"
+
+
 def test_worker_respects_concurrency_and_finishes_tasks(tmp_path):
     hub = FakeHub()
     st = _state(tmp_path, hub)

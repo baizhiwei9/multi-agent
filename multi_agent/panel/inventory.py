@@ -2360,8 +2360,23 @@ class PanelState:
         return src.with_suffix(".overlay.json")
 
     def reload(self) -> Dict[str, Any]:
+        new_profile = load_profile(self.profile_path, overlay=self.overlay_path or None)
         with self._lock:
-            self.profile = load_profile(self.profile_path, overlay=self.overlay_path or None)
+            was_running = bool(self._queue_worker and self._queue_worker.alive)
+            if was_running:
+                self.stop_queue_worker()
+            old_queue = self.queue
+            self.profile = new_profile
+            self._queue_error = ""
+            self.queue = None
+            self._init_task_queue()
+            if old_queue is not None and old_queue is not self.queue:
+                try:
+                    old_queue.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if was_running and self.queue is not None:
+                self.start_queue_worker()
             return {"ok": True, "counts": self.profile.counts()}
 
     # ---------- 接入 Hub / 团队模板 / 外部绑定器 ----------
