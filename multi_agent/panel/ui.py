@@ -961,7 +961,7 @@ function renderTaskQueue(d) {
   if (!box) return;
   $("queueCount").textContent = q.enabled
     ? `${c.running || 0} 个执行中 · ${c.unfinished || 0} 个未完成`
-    : "未启用";
+    : (q.configured ? "初始化失败" : "未启用");
   $("queueMeta").innerHTML = q.enabled
     ? `后端 <b>${esc(q.backend)}</b> · 并发上限 ${esc(q.concurrency)} · 夜间巡检 ${esc(q.nightly || "关")}`
       + ` · 已完成 ${esc(c.succeeded || 0)} · 失败 ${esc(c.failed || 0)}`
@@ -969,7 +969,9 @@ function renderTaskQueue(d) {
       + (q.last_nightly && q.last_nightly.date
           ? ` · 上次巡检 ${esc(q.last_nightly.date)}（重排 ${esc(q.last_nightly.requeued || 0)}）`
           : "")
-    : '任务库未启用：在 profile 里配置 <code>task_queue: {enabled: true, backend: sqlite|mysql}</code>';
+    : (q.configured
+        ? `<span class="bad">任务库不可用：${esc(q.error || "初始化失败")}</span>`
+        : '任务库未启用：在 profile 里配置 <code>task_queue: {enabled: true, backend: sqlite|mysql}</code>');
   box.querySelector("tbody").innerHTML = (q.tasks || []).map(t => {
     const st = t.status || "";
     const cls = st === "succeeded" ? "ok" : (st === "failed" ? "bad"

@@ -579,6 +579,9 @@ class PanelState:
     def enqueue_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """把一条活放进任务库；不要求当前有空闲 Agent，排队等 worker 提交。"""
         if self.queue is None:
+            if (self.profile.task_queue or {}).get("enabled"):
+                return {"ok": False, "code": "queue_error",
+                        "error": self._queue_error or "任务库不可用"}
             return {"ok": False, "code": "queue_disabled",
                     "error": ("任务库未启用：在 profile 里配置 task_queue.enabled=true，"
                               "backend 可选 sqlite / mysql")}
@@ -758,6 +761,14 @@ class PanelState:
         for t in q.list_tasks(status="running", limit=1000):
             started = float(t.get("started_at") or t.get("updated_at") or 0)
             if now - started <= stale_timeout:
+                continue
+            hub_id = str(t.get("hub_task_id") or "")
+            remote = (self.hub.task(hub_id)
+                      if self.hub.configured and hub_id else None)
+            if remote and str(remote.get("state") or "") not in (
+                    "succeeded", "failed", "canceled", "cancelled",
+                    "timeout", "expired"):
+                # Hub 上还在排队/执行：不是卡住，不能因为本地计时长就重排。
                 continue
             stale += 1
             if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
