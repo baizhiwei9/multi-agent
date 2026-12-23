@@ -30,6 +30,7 @@ from .costs import collect_cost
 from .profile import Profile, ProfileError, load_profile
 from .orchestrate import (build_catalog, dispatchable_catalog, merge_results,
                           split_goal)
+from .taskqueue import QueueWorker, TaskQueue
 from .teams import discover_teams, sibling_profile_paths
 from ..observability.usage_context import scope as usage_scope
 from ..observability import usage_store
@@ -451,6 +452,20 @@ class PanelState:
                 self._hub_url = str(hub.url).rstrip("/")
         else:
             self.hub = HubProbe(url=self._hub_url, token=token)
+        self.queue: Optional[TaskQueue] = None
+        self._queue_error = ""
+        self._queue_worker: Optional[QueueWorker] = None
+        self._init_task_queue()
+
+    def _init_task_queue(self) -> None:
+        cfg = dict(self.profile.task_queue or {})
+        if not cfg.get("enabled"):
+            return
+        try:
+            self.queue = TaskQueue(
+                cfg, base_dir=str(Path(self.profile_path).expanduser().parent))
+        except Exception as e:  # noqa: BLE001
+            self._queue_error = f"任务库初始化失败：{type(e).__name__}: {e}"
 
     # ---------- 持久化 ----------
     def _load_state(self) -> None:
@@ -518,6 +533,402 @@ class PanelState:
                     time.sleep(0.05)
         self._state_error = f"{type(last).__name__}: {last}"
         raise OSError(self._state_error)
+
+    # ---------- 任务库（持久化队列） ----------
+    def task_queue_snapshot(self, limit: int = 200) -> Dict[str, Any]:
+        cfg = dict(self.profile.task_queue or {})
+        counts = {s: 0 for s in ("queued", "running", "succeeded", "failed",
+                                 "canceled")}
+        counts.update({"unfinished": 0, "total": 0})
+        tasks: List[Dict[str, Any]] = []
+        last_nightly: Dict[str, Any] = {}
+        error = self._queue_error
+        if self.queue is not None:
+            try:
+                counts = self.queue.counts()
+                tasks = self.queue.list_tasks(limit=limit)
+                for t in tasks:
+                    t["created_iso"] = _iso(t.get("created_at"))
+                    t["updated_iso"] = _iso(t.get("updated_at"))
+                    t["started_iso"] = _iso(t.get("started_at"))
+                    t["finished_iso"] = _iso(t.get("finished_at"))
+                try:
+                    last_nightly = json.loads(
+                        self.queue.get_meta("last_nightly_summary") or "{}")
+                except ValueError:
+                    last_nightly = {}
+            except Exception as e:  # noqa: BLE001
+                error = error or f"任务库读取失败：{type(e).__name__}: {e}"
+        worker_error = self._queue_worker.error if self._queue_worker else ""
+        return {
+            "enabled": self.queue is not None,
+            "configured": bool(cfg.get("enabled")),
+            "backend": str(cfg.get("backend") or ""),
+            "concurrency": int(cfg.get("concurrency") or 0),
+            "nightly": str(cfg.get("nightly") or ""),
+            "max_attempts": int(cfg.get("max_attempts") or 0),
+            "path": self.queue.sqlite_path if self.queue is not None else "",
+            "worker": bool(self._queue_worker and self._queue_worker.alive),
+            "error": error or worker_error,
+            "counts": counts,
+            "tasks": tasks,
+            "last_nightly": last_nightly,
+            "config": {k: v for k, v in cfg.items() if k != "password"},
+        }
+
+    def enqueue_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """把一条活放进任务库；不要求当前有空闲 Agent，排队等 worker 提交。"""
+        if self.queue is None:
+            return {"ok": False, "code": "queue_disabled",
+                    "error": ("任务库未启用：在 profile 里配置 task_queue.enabled=true，"
+                              "backend 可选 sqlite / mysql")}
+        payload = payload if isinstance(payload, dict) else {}
+        role_name = str(payload.get("role") or payload.get("capability")
+                        or "").strip()
+        action = str(payload.get("action") or "").strip()
+        params = payload.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return {"ok": False, "code": "bad_request",
+                    "error": "params 应为 JSON 对象"}
+        agent_id = str(payload.get("agent") or payload.get("agent_id")
+                       or "").strip()
+        model_kind = str(payload.get("model_kind") or "").strip().lower()
+        idempotency_key = str(payload.get("idempotency_key") or "").strip()
+        source = str(payload.get("source") or "panel")
+        max_attempts = payload.get("max_attempts")
+        live_only = False
+        role = self.profile.roles.get(role_name)
+        if role is None:
+            live = self.hub.agents() if self.hub.configured else None
+            live_actions: List[str] = []
+            for a in live or []:
+                if not a.get("alive"):
+                    continue
+                for r in a.get("roles") or []:
+                    if str(r.get("name") or "") != role_name:
+                        continue
+                    for act in r.get("actions") or []:
+                        if str(act) not in live_actions:
+                            live_actions.append(str(act))
+            if not role_name or not live_actions:
+                return {"ok": False, "code": "role_missing",
+                        "error": (f"没有这个角色：{role_name!r}"
+                                  "（profile 未登记，Hub 上也没有在线席位）")}
+            if not action:
+                action = live_actions[0]
+            if action not in live_actions:
+                return {"ok": False, "code": "action_missing",
+                        "error": (f"角色 {role_name!r} 不支持动作 {action!r}"
+                                  f"（在线可选：{live_actions}）")}
+            if agent_id:
+                ok = False
+                for a in live or []:
+                    if str(a.get("agent_id") or "") != agent_id or not a.get("alive"):
+                        continue
+                    for r in a.get("roles") or []:
+                        if (str(r.get("name") or "") == role_name
+                                and action in (r.get("actions") or [])):
+                            ok = True
+                if not ok:
+                    return {"ok": False, "code": "agent_missing",
+                            "error": (f"在线 Agent {agent_id!r} 不支持 "
+                                      f"{role_name}/{action}")}
+            if model_kind and model_kind not in ("judge", "think"):
+                return {"ok": False, "code": "bad_request",
+                        "error": "model_kind 只能是 judge / think"}
+            live_only = True
+            model_info: Dict[str, Any] = {"key": "", "kind": model_kind, "model": ""}
+        else:
+            if not action:
+                action = role.actions[0] if role.actions else ""
+            if action not in role.actions:
+                return {"ok": False, "code": "action_missing",
+                        "error": (f"角色 {role_name!r} 不支持动作 {action!r}"
+                                  f"（可选：{role.actions}）")}
+            deployable = self.profile.deployable(role)
+            if not deployable["ok"]:
+                return {"ok": False, "code": deployable["code"],
+                        "error": f"不可入库：{deployable['reason']}"}
+            if model_kind:
+                if model_kind not in ("judge", "think"):
+                    return {"ok": False, "code": "bad_request",
+                            "error": "model_kind 只能是 judge / think"}
+                actual = str((deployable.get("model") or {}).get("kind") or "")
+                if actual != model_kind:
+                    return {"ok": False, "code": "model_kind_mismatch",
+                            "error": (f"任务要求 {model_kind} 模型，但角色 "
+                                      f"{role_name!r} 绑的是 {actual or '未配置'} 模型")}
+            if agent_id and agent_id not in self.profile.agents:
+                return {"ok": False, "code": "agent_missing",
+                        "error": f"没有这个 Agent：{agent_id!r}"}
+            if agent_id and role.agent and agent_id != role.agent:
+                return {"ok": False, "code": "not_in_agent",
+                        "error": (f"角色 {role_name!r} 不属于 Agent {agent_id!r}")}
+            model_info = deployable.get("model") or {}
+        try:
+            task, created = self.queue.enqueue(
+                capability=role_name, action=action, params=params,
+                agent_id=agent_id, model_kind=model_kind, source=source,
+                idempotency_key=idempotency_key, max_attempts=max_attempts)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "queue_error",
+                    "error": f"任务入库失败：{type(e).__name__}: {e}"}
+        if isinstance(task, dict):
+            task = dict(task)
+            task["model"] = model_info
+            task["live_only"] = live_only
+        self.wake_queue()
+        return {"ok": True, "task": task, "queued": True,
+                "idempotent": not created}
+
+    def wake_queue(self) -> None:
+        worker = self._queue_worker
+        if worker is not None:
+            worker.wake()
+
+    def start_queue_worker(self) -> None:
+        if self.queue is None:
+            return
+        if self._queue_worker is not None and self._queue_worker.alive:
+            return
+        interval = float((self.profile.task_queue or {}).get("poll_interval") or 2.0)
+        worker = QueueWorker(
+            self._queue_tick, interval=interval,
+            name=f"panel-task-queue-{self.profile.name}")
+        self._queue_worker = worker
+        worker.start()
+
+    def stop_queue_worker(self) -> None:
+        worker = self._queue_worker
+        self._queue_worker = None
+        if worker is not None:
+            worker.stop()
+
+    def tick_queue(self) -> None:
+        """跑一轮：对账 running → 夜间巡检 → 按并发补提交 queued。"""
+        self._queue_tick()
+
+    def _queue_tick(self) -> None:
+        q = self.queue
+        if q is None:
+            return
+        now = time.time()
+        self._queue_reconcile(q, now)
+        self._queue_nightly(q, now)
+        self._queue_dispatch(q, now)
+
+    def _queue_reconcile(self, q: TaskQueue, now: float) -> None:
+        if not self.hub.configured:
+            return
+        for t in q.list_tasks(status="running", limit=1000, order="asc"):
+            hub_id = str(t.get("hub_task_id") or "")
+            if not hub_id:
+                q.requeue(t["id"],
+                          error="任务库记录缺少 Hub 任务号，重新排队",
+                          next_run_at=now)
+                continue
+            remote = self.hub.task(hub_id)
+            if not remote:
+                continue
+            state = str(remote.get("state") or "")
+            if state in ("succeeded", "failed", "canceled", "cancelled",
+                         "timeout", "expired"):
+                self._queue_finish_from_hub(q, t["id"], remote)
+
+    def _queue_nightly(self, q: TaskQueue, now: float,
+                       force: bool = False) -> Optional[Dict[str, Any]]:
+        nightly = str(q.cfg.get("nightly") or "")
+        local = datetime.now()
+        today = local.strftime("%Y-%m-%d")
+        if not force:
+            if not nightly:
+                return None
+            try:
+                hh, mm = [int(x) for x in nightly.split(":")]
+            except (ValueError, AttributeError):
+                return None
+            if (local.hour, local.minute) < (hh, mm):
+                return None
+            if q.get_meta("last_nightly_date") == today:
+                return None
+        stale_timeout = float(q.cfg.get("stale_timeout") or 3600.0)
+        requeued = stale = gave_up = 0
+        for t in q.list_tasks(status="running", limit=1000):
+            started = float(t.get("started_at") or t.get("updated_at") or 0)
+            if now - started <= stale_timeout:
+                continue
+            stale += 1
+            if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
+                q.requeue(t["id"], error="夜间巡检：执行超时，重新排队",
+                          next_run_at=now)
+                requeued += 1
+            else:
+                q.finish(t["id"], "failed",
+                         error="夜间巡检：执行超时且已达最大重试次数")
+                gave_up += 1
+        for t in q.list_tasks(status="failed", limit=1000):
+            if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
+                prev = str(t.get("error") or "")
+                q.requeue(t["id"],
+                          error=(prev + " | 夜间巡检重试").strip(" |"),
+                          next_run_at=now)
+                requeued += 1
+        summary = {"date": today, "at": now, "stale": stale,
+                   "requeued": requeued, "gave_up": gave_up,
+                   "unfinished": q.counts().get("unfinished", 0)}
+        q.set_meta("last_nightly_summary",
+                   json.dumps(summary, ensure_ascii=False))
+        if not force:
+            q.set_meta("last_nightly_date", today)
+        return summary
+
+    def run_queue_sweep(self) -> Dict[str, Any]:
+        if self.queue is None:
+            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+        try:
+            summary = self._queue_nightly(self.queue, time.time(), force=True)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "code": "queue_error",
+                    "error": f"任务库巡检失败：{type(e).__name__}: {e}"}
+        self.wake_queue()
+        return {"ok": True, "summary": summary,
+                "counts": self.queue.counts()}
+
+    @staticmethod
+    def _queue_supports(task: Dict[str, Any],
+                        alive: Sequence[Dict[str, Any]]) -> bool:
+        cap = str(task.get("capability") or "")
+        action = str(task.get("action") or "")
+        for a in alive:
+            for r in a.get("roles") or []:
+                if (str(r.get("name") or "") == cap
+                        and action in (r.get("actions") or [])):
+                    return True
+        return False
+
+    def _queue_dispatch(self, q: TaskQueue, now: float) -> None:
+        if not self.hub.configured:
+            return
+        live = self.hub.agents()
+        if live is None:
+            return
+        alive = [a for a in live if a.get("alive")]
+        if not alive:
+            return
+        cfg = self.profile.task_queue or {}
+        try:
+            running = int(q.counts().get("running", 0))
+        except Exception:  # noqa: BLE001
+            return
+        slots = int(cfg.get("concurrency") or 10) - running
+        if slots <= 0:
+            return
+        for t in q.list_tasks(status="queued", limit=1000, order="asc"):
+            if slots <= 0:
+                break
+            nxt = t.get("next_run_at")
+            if nxt is not None and float(nxt) > now:
+                continue
+            if not self._queue_supports(t, alive):
+                continue
+            claimed = q.claim(t["id"])
+            if claimed is None:
+                continue
+            slots -= 1
+            try:
+                self._queue_submit(q, claimed, alive)
+            except Exception as e:  # noqa: BLE001
+                self._queue_submit_failed(q, claimed, e, now)
+
+    def _queue_submit(self, q: TaskQueue, task: Dict[str, Any],
+                      alive: Sequence[Dict[str, Any]]) -> None:
+        cap = str(task.get("capability") or "")
+        action = str(task.get("action") or "")
+        requested = str(task.get("agent_id") or "")
+        live_ids = set()
+        for a in alive:
+            for r in a.get("roles") or []:
+                if (str(r.get("name") or "") == cap
+                        and action in (r.get("actions") or [])):
+                    live_ids.add(str(a.get("agent_id") or ""))
+        target = requested if requested and requested in live_ids else ""
+        params = dict(task.get("params") or {})
+        round_id = str(task.get("round_id") or "") or (
+            "round-" + uuid.uuid4().hex[:10])
+        params.setdefault("_round", round_id)
+        params.setdefault("_app", self.profile.name)
+        idem = "queue-" + str(task.get("id") or "")
+        timeout_s = float((self.profile.task_queue or {}).get("task_timeout")
+                          or ORCH_TASK_TIMEOUT_S)
+        res = self._hub_submit(cap, action, params, target, idem,
+                               timeout_s=timeout_s)
+        body = (res.get("task") if isinstance(res, dict)
+                and isinstance(res.get("task"), dict) else res) or {}
+        hub_id = str(body.get("id") or (res or {}).get("id") or "")
+        state = str(body.get("state") or (res or {}).get("state") or "")
+        now = time.time()
+        q.update(task["id"], hub_task_id=hub_id, round_id=round_id,
+                 updated_at=now)
+        if state in ("succeeded", "failed", "canceled", "cancelled",
+                     "timeout", "expired"):
+            self._queue_finish_from_hub(q, task["id"], body or res)
+
+    def _queue_submit_failed(self, q: TaskQueue, task: Dict[str, Any],
+                             exc: Exception, now: float) -> None:
+        msg = f"Hub 提交失败：{type(exc).__name__}: {exc}"
+        attempts = int(task.get("attempts") or 0)
+        max_attempts = int(task.get("max_attempts") or 1)
+        if attempts >= max_attempts:
+            q.finish(task["id"], "failed", error=msg)
+        else:
+            backoff = float((self.profile.task_queue or {}).get("retry_backoff")
+                            or 30.0)
+            q.requeue(task["id"], error=msg, next_run_at=now + max(0.0, backoff))
+
+    @staticmethod
+    def _queue_finish_from_hub(q: TaskQueue, task_id: str,
+                               remote: Dict[str, Any]) -> None:
+        remote = remote if isinstance(remote, dict) else {}
+        state = str(remote.get("state") or "")
+        error = str(remote.get("error") or "")
+        if state == "succeeded":
+            q.finish(task_id, "succeeded", result=remote.get("result"))
+        elif state in ("canceled", "cancelled"):
+            q.finish(task_id, "canceled", error=error or "Hub 已取消")
+        else:
+            q.finish(task_id, "failed",
+                     error=error or f"Hub 任务 {state or '失败'}")
+
+    def retry_queue_task(self, task_id: str) -> Dict[str, Any]:
+        if self.queue is None:
+            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+        task = self.queue.get(task_id)
+        if task is None:
+            return {"ok": False, "code": "task_missing",
+                    "error": f"任务库里没有 {task_id!r}"}
+        if task.get("status") not in ("failed", "canceled"):
+            return {"ok": False, "code": "bad_state",
+                    "error": "只有失败 / 已取消的任务可以手动重新排队"}
+        now = time.time()
+        self.queue.update(task_id, attempts=0, updated_at=now)
+        self.queue.requeue(task_id, error="手动重新排队", next_run_at=now)
+        self.wake_queue()
+        return {"ok": True, "task": self.queue.get(task_id)}
+
+    def cancel_queue_task(self, task_id: str) -> Dict[str, Any]:
+        if self.queue is None:
+            return {"ok": False, "code": "queue_disabled", "error": "任务库未启用"}
+        task = self.queue.get(task_id)
+        if task is None:
+            return {"ok": False, "code": "task_missing",
+                    "error": f"任务库里没有 {task_id!r}"}
+        if task.get("status") != "queued":
+            return {"ok": False, "code": "bad_state",
+                    "error": "只有还在排队的任务可以从任务库取消"}
+        self.queue.cancel(task_id, error="面板取消")
+        return {"ok": True, "task": self.queue.get(task_id)}
 
     # ---------- 读 ----------
     def snapshot(self) -> Dict[str, Any]:
@@ -634,6 +1045,7 @@ class PanelState:
                           "error": self._state_error,
                           "path": str(self.state_path)},
                 "cost": cost,
+                "task_queue": self.task_queue_snapshot(),
             }
 
     def _orchestration_artifact_files(self, run: Dict[str, Any]) -> List[tuple[str, str, Path]]:
@@ -1158,8 +1570,14 @@ class PanelState:
 
     def dispatch(self, role_name: str, action: str = "", params: Optional[Dict[str, Any]] = None,
                  agent_id: str = "", model_kind: str = "",
-                 idempotency_key: str = "") -> Dict[str, Any]:
+                 idempotency_key: str = "", queued: bool = False) -> Dict[str, Any]:
         """派活：先判可派活（模型！），再落到 Hub；Hub 离线就进本地面板待认领队列。"""
+        if queued:
+            return self.enqueue_task({
+                "role": role_name, "action": action, "params": params or {},
+                "agent": agent_id, "model_kind": model_kind,
+                "idempotency_key": idempotency_key,
+            })
         with self._lock:
             idempotency_key = str(idempotency_key or "").strip()
             if idempotency_key:
@@ -1375,10 +1793,11 @@ class PanelState:
         return {"ok": True, "task": task}
 
     def _hub_submit(self, capability: str, action: str, params: Dict[str, Any],
-                    agent_id: str, idempotency_key: str = "") -> Dict[str, Any]:
+                    agent_id: str, idempotency_key: str = "",
+                    timeout_s: float = ORCH_TASK_TIMEOUT_S) -> Dict[str, Any]:
         """调用 HubProbe.submit；兼容测试桩里没有 idempotency_key 参数的 submit。"""
         kwargs: Dict[str, Any] = {"idempotency_key": idempotency_key,
-                                  "timeout_s": ORCH_TASK_TIMEOUT_S}
+                                  "timeout_s": timeout_s}
         while True:
             try:
                 return self.hub.submit(capability, action, params, agent_id,

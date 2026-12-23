@@ -190,6 +190,15 @@ PANEL_HTML = r"""<!doctype html>
   </div>
 </div>
 
+<h2>任务库 <span class="count" id="queueCount"></span></h2>
+<div class="box">
+  <div class="sub" id="queueMeta"></div>
+  <div style="overflow:auto"><table id="queue">
+    <thead><tr><th>任务</th><th>角色/动作</th><th>Agent</th><th>状态</th>
+      <th>尝试</th><th>Hub 任务</th><th>创建时间</th><th>错误</th><th></th></tr></thead>
+    <tbody></tbody></table></div>
+</div>
+
 <h2>新建角色 <span class="count">写 overlay，不动原 YAML</span></h2>
 <div class="box">
   <div class="form">
@@ -911,7 +920,7 @@ async function load() {
     renderRunning(d); renderLiveAgents(d);
     renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
     renderMounts(d); renderCost(d); renderActivity(d);
-    renderOrchestrations(d); renderTables(d); renderModes();
+    renderOrchestrations(d); renderTables(d); renderTaskQueue(d); renderModes();
   } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
 }
 async function post(path, body) {
@@ -943,6 +952,49 @@ function dispatchTemplate(agentId, templateId) {
                          params: t.params || {}, agent: agentId,
                          model_kind: t.model_kind || ""});
 }
+const QUEUE_STATE = {queued: "排队", running: "执行中", succeeded: "已完成",
+                     failed: "失败", canceled: "已取消"};
+function renderTaskQueue(d) {
+  const q = d.task_queue || {};
+  const c = q.counts || {};
+  const box = $("queue");
+  if (!box) return;
+  $("queueCount").textContent = q.enabled
+    ? `${c.running || 0} 个执行中 · ${c.unfinished || 0} 个未完成`
+    : "未启用";
+  $("queueMeta").innerHTML = q.enabled
+    ? `后端 <b>${esc(q.backend)}</b> · 并发上限 ${esc(q.concurrency)} · 夜间巡检 ${esc(q.nightly || "关")}`
+      + ` · 已完成 ${esc(c.succeeded || 0)} · 失败 ${esc(c.failed || 0)}`
+      + (q.error ? ` · <span class="bad">${esc(q.error)}</span>` : "")
+      + (q.last_nightly && q.last_nightly.date
+          ? ` · 上次巡检 ${esc(q.last_nightly.date)}（重排 ${esc(q.last_nightly.requeued || 0)}）`
+          : "")
+    : '任务库未启用：在 profile 里配置 <code>task_queue: {enabled: true, backend: sqlite|mysql}</code>';
+  box.querySelector("tbody").innerHTML = (q.tasks || []).map(t => {
+    const st = t.status || "";
+    const cls = st === "succeeded" ? "ok" : (st === "failed" ? "bad"
+      : (st === "running" ? "warn" : ""));
+    const act = [];
+    if (st === "queued")
+      act.push(`<button onclick="queueCancel('${esc(t.id)}')">取消</button>`);
+    if (st === "failed" || st === "canceled")
+      act.push(`<button onclick="queueRetry('${esc(t.id)}')">重试</button>`);
+    const params = t.params ? JSON.stringify(t.params) : "";
+    return `<tr>
+      <td class="mono">${esc(t.id)}</td>
+      <td><code>${esc(t.capability || "")}/${esc(t.action || "")}</code>
+        ${params ? `<div class="muted" title="${esc(params)}" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(params)}</div>` : ""}</td>
+      <td><code>${esc(t.agent_id || "")}</code></td>
+      <td class="${cls}">${esc(QUEUE_STATE[st] || st)}</td>
+      <td>${esc(t.attempts || 0)}/${esc(t.max_attempts || 0)}</td>
+      <td class="mono muted">${esc(t.hub_task_id || "")}</td>
+      <td class="muted">${esc(t.created_iso || "")}</td>
+      <td class="bad">${esc(t.error || "")}</td>
+      <td>${act.join(" ")}</td></tr>`;
+  }).join("") || `<tr><td colspan="9" class="muted">${q.enabled ? "任务库是空的" : "—"}</td></tr>`;
+}
+function queueCancel(id) { post("/api/task-queue/cancel", {id}); }
+function queueRetry(id) { post("/api/task-queue/retry", {id}); }
 function showOrchLink(id) {
   const box = $("lastSubmit");
   if (!box) return;

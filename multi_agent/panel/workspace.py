@@ -715,6 +715,8 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
         prof = app.get("profile") or {}
         counts = app.get("counts") or {}
         cost = app.get("cost") or {}
+        queue = app.get("task_queue") or {}
+        queue_counts = queue.get("counts") or {}
         lr = cost.get("latest_round") or {}
         role_cost = _role_cost(cost)
         roles = app.get("roles") or []
@@ -751,6 +753,11 @@ def render_company_html(ws: Dict[str, Any], *, links: bool = True,
             f"<span>最近一轮费用 · {_esc(lr.get('round') or '-')}</span></div>"
             f"<div class='metric'><b>{_money(cost.get('total'), cost.get('currency'))}</b>"
             f"<span>近 {int(cost.get('window_hours') or 0)} 小时</span></div>"
+            + (f"<div class='metric'><b>{queue_counts.get('running', 0)}"
+               f"/{queue_counts.get('unfinished', 0)}</b>"
+               "<span>任务库执行中 / 未完成</span></div>"
+               if queue.get("enabled") else "")
+            +
             "</div>"
             + (f"<div class='sub warn'>注意：{'；'.join(_esc(w) for w in app.get('warnings') or [])}</div>"
                if app.get("warnings") else "")

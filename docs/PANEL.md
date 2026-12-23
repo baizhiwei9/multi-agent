@@ -112,6 +112,53 @@ idle ──claim──▶ claimed ──dispatch──▶ busy（Hub 上有未�
 `agent.claim.enabled` 是给「空闲 Agent 自动认领」留的开关。当前版本只提供手动认领与派活，
 自动认领留给调度侧（`docs/ORCHESTRATION.md`），避免面板偷偷替你派活。
 
+### 4.2 任务库：没空闲就入库，按并发排队执行
+
+面板模式可以配一个**持久化任务库**（SQLite / MySQL）。开启后，派活不再要求
+「此刻有空闲 Agent」：提示词、图片处理等任务先进库排队，后台 worker 按并发上限
+把它们提交给 Hub；Hub 没空、暂时连不上时任务留在库里，不丢、不重复提交。
+
+- 状态：`queued`（排队）/ `running`（已提交 Hub，执行中）/ `succeeded` /
+  `failed` / `canceled`；`attempts` 记录尝试次数；
+- 面板「任务库」区块始终显示：有几个执行中、几个未完成、每条任务的状态 /
+  Hub 任务号 / 错误；
+- 面板「派活」与 `POST /api/dispatch` 在任务库启用时**默认先入库**；要沿用原来的
+  同步提交，显式传 `queue: false`；
+- 后台 worker 每 `poll_interval` 秒对账一次，并最多让
+  `concurrency`（默认 10）条任务处于在途 `running`；实际的并发执行数仍受 Hub
+  在线 Agent 的槽位限制——任务库只是不再让人工等空闲；
+- 每天 `nightly`（本地时间 `HH:MM`，默认 `03:00`）巡检一次：`running` 超过
+  `stale_timeout` 的重新排队（达到 `max_attempts` 则判失败）；`failed` 且未到
+  重试上限的重新排队；排队的任务继续按并发提交；
+- Hub 提交失败 / 网络错误按 `retry_backoff` 秒退避重试，不静默吞；
+- 也可显式入队：`POST /api/task-queue/enqueue`（单条或 `tasks: [...]` 批量）；
+  排队中的任务可取消，失败 / 已取消的可手动重试。
+
+```yaml
+task_queue:
+  enabled: true
+  backend: sqlite            # sqlite | mysql
+  path: task_queue.db        # sqlite：相对 profile 所在目录
+  concurrency: 10            # 同时在途上限；可按机器调到 20 等
+  poll_interval: 2           # worker 轮询间隔（秒）
+  nightly: "03:00"           # 每晚巡检时间；留空表示关闭
+  max_attempts: 3
+  stale_timeout: 3600        # running 多久算卡住
+  retry_backoff: 30
+  task_timeout: 3600         # 提交给 Hub 的任务超时（秒）
+  # backend: mysql 时：
+  # host: 127.0.0.1
+  # port: 3306
+  # user: user
+  # password_env: MYSQL_PASSWORD   # 密码只从环境变量读，不写进配置/状态
+  # database: multi_agent
+  # table: ma_task_queue
+```
+
+MySQL 后端需要额外安装 `PyMySQL`（`pip install PyMySQL`），SQLite 零依赖。接口与
+页面快照只回 `password_set`，不回密码；任务库的 `path` 为空时默认是 profile 同目录的
+`task_queue.db`。
+
 ## 5. profile 字段表
 
 ```yaml
@@ -179,6 +226,13 @@ tasks:                       # 面板上的「一键派活」模板
     agent: research-a        # 可选；限制模板属于哪个团队
     model_kind: judge        # 可选；派活前校验模型类型
     params: {topic: 今日A股}
+
+task_queue:                  # 可选；持久化任务库（见 4.2），不配 = 关闭
+  enabled: true
+  backend: sqlite            # sqlite | mysql
+  path: task_queue.db
+  concurrency: 10
+  nightly: "03:00"
 ```
 
 校验（`ProfileError`，不静默降级）：引用必须存在（Agent / 角色 / 技能 / 知识库 / 模型档位）、
@@ -202,9 +256,14 @@ tasks:                       # 面板上的「一键派活」模板
 | GET | `/api/server-develop/run/<id>` | 单次 Server Develop 的轮次/评审/测试/发布详情 |
 | GET | `/api/server-develop/download/<id>` | 下载通过后的发布压缩包（zip） |
 | GET | `/api/task/<id>` | 一条派活（轮次）的 DAG：节点 / 父子边 / 本轮费用 |
+| GET | `/api/task-queue` | 任务库状态：并发 / 夜间巡检 / 各状态计数 / 任务明细 |
 | POST | `/api/claim` | `{role, agent}` 认领 |
 | POST | `/api/release` | `{role}` 释放 |
-| POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?}` 派活 |
+| POST | `/api/dispatch` | `{role, action, params, agent, model_kind?, idempotency_key?, queue?}` 派活；任务库启用时默认先入库 |
+| POST | `/api/task-queue/enqueue` | 显式入任务库：单条 `{role, action, params?, agent?, model_kind?, idempotency_key?}` 或 `{tasks: [...]}` 批量 |
+| POST | `/api/task-queue/cancel` | `{id}` 取消排队中的任务 |
+| POST | `/api/task-queue/retry` | `{id}` 失败 / 已取消的任务重新排队 |
+| POST | `/api/task-queue/sweep` | 立即执行一次夜间巡检（手工排查 / 运维用） |
 | POST | `/api/orchestrate` | `{goal, template_id?, params?, wait?, planner?, timeout_s?, idempotency_key?}` 有模板直派 / 无模板拆派归并 |
 | POST | `/api/roles` | `{name, agent, actions, model?, skills?, knowledge?, want_to_do?, can_do?}` 建角色 |
 | POST | `/api/reload` | 重载 profile |

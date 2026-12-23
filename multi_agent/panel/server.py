@@ -141,15 +141,31 @@ class PanelServer:
         return f"http://{host}:{self.port}"
 
     def serve_forever(self) -> None:
+        self._start_workers()
         self._httpd.serve_forever()
 
     def start_background(self) -> threading.Thread:
+        self._start_workers()
         self._thread = threading.Thread(target=self._httpd.serve_forever,
                                         name="panel-http", daemon=True)
         self._thread.start()
         return self._thread
 
+    def _worker_states(self):
+        if self.workspace is not None:
+            return list(self.workspace.apps.values())
+        return [self.state]
+
+    def _start_workers(self) -> None:
+        for st in self._worker_states():
+            st.start_queue_worker()
+
+    def _stop_workers(self) -> None:
+        for st in self._worker_states():
+            st.stop_queue_worker()
+
     def stop(self) -> None:
+        self._stop_workers()
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -490,6 +506,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(200, {"ok": True, "profile": snap["profile"],
                                             "counts": snap["counts"], "hub": snap["hub"],
                                             "modes": list_modes()})
+                if path == "/api/task-queue":
+                    q = parse_qs(parsed.query)
+                    limit = int((q.get("limit") or ["200"])[0])
+                    return self._send(200, {"ok": True,
+                                            **st.task_queue_snapshot(limit=limit)})
                 if path == "/api/tasks":
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["100"])[0])
@@ -589,12 +610,47 @@ def _make_handler(state: PanelState, token: Optional[str],
                 if path == "/api/release":
                     return self._send(200, st.release(str(body.get("role") or "")))
                 if path == "/api/dispatch":
-                    res = st.dispatch(str(body.get("role") or ""),
-                                      str(body.get("action") or ""),
-                                      body.get("params") or {},
-                                      str(body.get("agent") or ""),
-                                      str(body.get("model_kind") or ""),
-                                      str(body.get("idempotency_key") or ""))
+                    queue_flag = body.get("queue", body.get("queued"))
+                    if queue_flag is None and st.queue is not None:
+                        queue_flag = True
+                    if queue_flag:
+                        res = st.enqueue_task({
+                            "role": str(body.get("role") or ""),
+                            "action": str(body.get("action") or ""),
+                            "params": body.get("params") or {},
+                            "agent": str(body.get("agent") or ""),
+                            "model_kind": str(body.get("model_kind") or ""),
+                            "idempotency_key": str(body.get("idempotency_key") or ""),
+                            "source": "panel",
+                        })
+                    else:
+                        res = st.dispatch(str(body.get("role") or ""),
+                                          str(body.get("action") or ""),
+                                          body.get("params") or {},
+                                          str(body.get("agent") or ""),
+                                          str(body.get("model_kind") or ""),
+                                          str(body.get("idempotency_key") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path in ("/api/task-queue", "/api/task-queue/enqueue"):
+                    tasks = body.get("tasks")
+                    if isinstance(tasks, list):
+                        results = [st.enqueue_task(dict(t))
+                                   for t in tasks if isinstance(t, dict)]
+                        ok = bool(results) and all(r.get("ok") for r in results)
+                        return self._send(200 if ok else 409,
+                                          {"ok": ok, "results": results,
+                                           "enqueued": sum(
+                                               1 for r in results if r.get("ok"))})
+                    res = st.enqueue_task(body)
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/retry":
+                    res = st.retry_queue_task(str(body.get("id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/cancel":
+                    res = st.cancel_queue_task(str(body.get("id") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/sweep":
+                    res = st.run_queue_sweep()
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/orchestrate":
                     wait = body.get("wait", True)
