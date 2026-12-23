@@ -9,10 +9,13 @@
     GET  /api/catalog     可派能力目录（含模型、槽位、角色自我上报）
     GET  /api/orchestrations       编排记录列表
     GET  /api/orchestration/<id>   单次编排（计划/节点状态/归并结果）
+    GET  /api/task-queue           任务库状态与明细（SQLite / MySQL）
     GET  /api/teams       团队模板目录（debate_stock / meeting 等 + 在线状态 + attach 命令）
     POST /api/claim       {role, agent}        认领角色
     POST /api/release     {role}               释放
     POST /api/dispatch    {role, action, params, agent, idempotency_key}  派活
+    POST /api/task-queue/enqueue {role, action, params} 或 {tasks:[...]}  显式入任务库
+    POST /api/task-queue/{cancel,retry,sweep}  取消 / 重试 / 立即巡检
     POST /api/orchestrate {goal, template_id, params, wait, ...}  有模板直派/无模板拆分编排
     POST /api/roles       {name, agent, actions, ...}    建角色（写 overlay）
     POST /api/reload      重载 profile
@@ -613,6 +616,9 @@ def _make_handler(state: PanelState, token: Optional[str],
                     queue_flag = body.get("queue", body.get("queued"))
                     if queue_flag is None and st.queue is not None:
                         queue_flag = True
+                    if isinstance(queue_flag, str):
+                        queue_flag = queue_flag.strip().lower() not in (
+                            "", "0", "false", "no")
                     if queue_flag:
                         res = st.enqueue_task({
                             "role": str(body.get("role") or ""),
