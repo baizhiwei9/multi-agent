@@ -716,7 +716,7 @@ def test_panel_server_catalog_orchestration_and_idempotent_dispatch(tmp_path):
     src.write_text(BASE, encoding="utf-8")
     srv = PanelServer(profile_path=str(src),
                       state_path=str(tmp_path / "s.json"),
-                      host="127.0.0.1", port=0)
+                      host="127.0.0.1", port=0, require_token=False)
     srv.start_background()
     try:
         code, data = _http(srv.url + "/api/catalog")
