@@ -312,6 +312,34 @@ class TaskStore:
             offset += page
         return out
 
+    def recover_possibly_executed_all(self) -> List[Dict[str, Any]]:
+        """被恢复流程标记为 recover_possibly_executed 的失败任务。
+
+        HubServer 启动时先跑一次 recover() 会把这类任务写成 failed；之后显式
+        allow_reexecute=True 重跑时仍需要能再次找到它们。
+        """
+        out: List[Dict[str, Any]] = []
+        offset = 0
+        page = 500
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT * FROM tasks WHERE state='failed' "
+                    "AND error LIKE '%recover_possibly_executed%' "
+                    "ORDER BY created LIMIT ? OFFSET ?", (page, offset)).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                task = _row_to_task(row)
+                err = task.get("error") or {}
+                code = err.get("code") if isinstance(err, dict) else None
+                if code == "recover_possibly_executed":
+                    out.append(task)
+            if len(rows) < page:
+                break
+            offset += page
+        return out
+
     def assigned_load(self) -> Dict[str, int]:
         """按 agent_id 聚合 assigned 任务数，供槽位负载统计（不受 LIMIT 截断）。"""
         with self._lock:

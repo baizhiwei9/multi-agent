@@ -40,7 +40,7 @@ def test_build_html_replaces_wait_js_flag():
                        "agents": []},
                       {"ok": True}, offline=True, when="now")
     assert "__WAIT_JS_ALLOWED__" not in html
-    assert "const WAIT_JS_ALLOWED = false;" in html
+    assert "let WAIT_JS_ALLOWED = false;" in html
 
 
 def test_render_snapshot_writes_offline_file(tmp_path):

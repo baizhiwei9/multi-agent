@@ -270,7 +270,8 @@ let DATA = null, MODES = [];
 const PARAMS = new URLSearchParams(location.search);
 const APP = PARAMS.get("app") || "";
 const TOKEN = PARAMS.get("token") || "";
-const WAIT_JS_ALLOWED = __WAIT_JS_ALLOWED__;
+const UI_CLIENT = (location.pathname + location.search).slice(0, 180);
+let WAIT_JS_ALLOWED = __WAIT_JS_ALLOWED__;
 const BASE = "__PANEL_BASE__";
 let TEAMS = [];
 const $ = id => document.getElementById(id);
@@ -1132,17 +1133,26 @@ async function pollUiTasks() {
   try {
     const q = await api("/api/task-queue?status=queued&kind=ui&limit=20");
     for (const t of (q.tasks || [])) {
-      const spec = t.params || {};
-      const windows = spec.windows || {};
-      const ids = Object.keys(windows);
-      if (spec.app && APP && String(spec.app) !== String(APP)) continue;
-      // 只跑本页真有这些输入窗口的任务；别的页面的任务留给别的页认领。
-      if (!ids.length || !ids.every(id => !!document.getElementById(id))) continue;
+      const summarySpec = t.params || {};
+      const summaryWindows = summarySpec.windows || {};
+      const summaryIds = Object.keys(summaryWindows);
+      if (summarySpec.app && APP && String(summarySpec.app) !== String(APP)) continue;
+      // 列表接口会剥掉内联 base64/大附件，只用来筛窗口 id；真正认领后再取详情。
+      if (!summaryIds.length || !summaryIds.every(id => !!document.getElementById(id))) continue;
       const claimed = await api("/api/task-queue/ui/claim", {
-        id: t.id, client: (location.pathname + location.search).slice(0, 180)
+        id: t.id, client: UI_CLIENT
       }).catch(() => null);
       if (!claimed || !claimed.ok) continue;
+      let heartbeat = null;
       try {
+        const detail = await api("/api/task-queue/task?id=" + encodeURIComponent(t.id));
+        if (!detail || !detail.ok || !detail.task) throw new Error((detail && detail.error) || "任务详情读取失败");
+        const spec = detail.task.params || {};
+        const windows = spec.windows || {};
+        const ids = Object.keys(windows);
+        heartbeat = setInterval(() => {
+          api("/api/task-queue/ui/heartbeat", {id: t.id, client: UI_CLIENT}).catch(() => null);
+        }, 30000);
         for (const id of ids) await fillUiWindow(id, windows[id]);
         await uiRunNext(spec);
         const captured = {};
@@ -1153,13 +1163,16 @@ async function pollUiTasks() {
           }
         }
         await api("/api/task-queue/ui/complete", {
-          id: t.id, ok: true,
+          id: t.id, ok: true, client: UI_CLIENT,
           result: {filled: ids, captured, at: new Date().toISOString()},
         }).catch(() => null);
       } catch (e) {
         await api("/api/task-queue/ui/complete", {
-          id: t.id, ok: false, error: String((e && e.message) || e),
+          id: t.id, ok: false, client: UI_CLIENT,
+          error: String((e && e.message) || e),
         }).catch(() => null);
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
       }
     }
   } catch (e) { /* 任务库不可用或网络抖动：下一轮再试 */ }
@@ -1245,7 +1258,14 @@ function createRole() {
                       want_to_do: $("rWant") ? $("rWant").value : "",
                       can_do: $("rCan") ? $("rCan").value : ""});
 }
-const reloadProfile = () => post("/api/reload", {});
+async function reloadProfile() {
+  try {
+    const r = await api("/api/reload", {});
+    if (r && typeof r.wait_js_allowed === "boolean") WAIT_JS_ALLOWED = r.wait_js_allowed;
+    toast("完成：" + JSON.stringify(r).slice(0, 200));
+    await load();
+  } catch (e) { toast("失败：" + e.message, true); }
+}
 async function connectHub() {
   const url = $("hubUrl").value.trim();
   const token = $("hubToken").value.trim();

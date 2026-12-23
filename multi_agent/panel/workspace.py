@@ -156,6 +156,7 @@ class WorkspaceState:
         self._server_develop_lock = threading.RLock()
         self._lock = threading.RLock()
         self._resource_leases: Dict[str, Dict[str, Any]] = {}
+        self._app_installed_hooks: List[Any] = []
         self.apps: Dict[str, PanelState] = {}
         for app in self.workspace.apps:
             hub = HubProbe("", offline=True) if offline else None
@@ -163,6 +164,11 @@ class WorkspaceState:
         self.companies_dir = Path(self.workspace.companies_dir)
         self._load_companies()
         self._app_meta = {a.id: a for a in self.workspace.apps}
+
+    def set_app_installed_hook(self, hook: Any) -> None:
+        """登记新公司/部门后回调（PanelServer 用于动态拉起队列 worker）。"""
+        if hook not in self._app_installed_hooks:
+            self._app_installed_hooks.append(hook)
 
     @_synchronized
     def app(self, app_id: str) -> Optional[PanelState]:
@@ -191,10 +197,22 @@ class WorkspaceState:
         self.workspace.apps[:] = [a for a in self.workspace.apps
                                   if a.id != prof.name]
         self.workspace.apps.append(spec)
+        old = self.apps.get(prof.name)
+        if old is not None:
+            try:
+                old.stop_queue_worker(timeout=5.0)
+            except Exception:
+                pass
         hub = HubProbe("", offline=True) if self.offline else None
-        self.apps[prof.name] = PanelState(str(path), hub=hub)
+        new_state = PanelState(str(path), hub=hub)
+        self.apps[prof.name] = new_state
         if hasattr(self, "_app_meta"):
             self._app_meta[prof.name] = spec
+        for hook in list(self._app_installed_hooks):
+            try:
+                hook(new_state)
+            except Exception:
+                pass
 
     @staticmethod
     def _company_id_ok(company_id: str) -> bool:

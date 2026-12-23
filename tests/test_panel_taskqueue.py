@@ -284,7 +284,7 @@ def test_cancel_and_manual_retry(tmp_path):
 
 def test_ui_task_windows_and_next_are_normalized(tmp_path):
     st = _state(tmp_path, FakeHub(alive=False))
-    uploads = tmp_path / ".panel_uploads"
+    uploads = tmp_path / "s.panel_uploads"
     uploads.mkdir()
     img = uploads / "a.png"
     img.write_bytes(b"img-bytes")
@@ -433,7 +433,7 @@ def test_assign_agent_saves_images_and_passes_attachments(tmp_path, monkeypatch)
     assert len(atts) == 1 and atts[0]["name"] == "chart.png"
     path = Path(atts[0]["path"])
     assert path.read_bytes() == b"PNG-DATA"
-    assert (tmp_path / ".panel_uploads").resolve() in path.resolve().parents
+    assert (tmp_path / "s.panel_uploads").resolve() in path.resolve().parents
 
 
 def test_assign_agent_uses_custom_upload_dir(tmp_path, monkeypatch):

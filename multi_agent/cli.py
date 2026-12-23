@@ -308,7 +308,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--token", default=None,
                    help="面板鉴权 token；留空则用 MULTI_AGENT_PANEL_TOKEN 或生成并落到 <profile>.panel_token")
     p.add_argument("--no-token", action="store_true",
-                   help="显式关掉面板鉴权（仅本机调试；日志会提示）")
+                   help="显式关掉面板鉴权（仅本机调试；会警告绑定地址，非回环地址默认拒绝）")
 
     p = sub.add_parser("modes", help="三种运行模式：plugin / standalone / panel")
     p.add_argument("--json", action="store_true")

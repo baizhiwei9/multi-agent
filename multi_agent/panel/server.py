@@ -41,6 +41,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -120,6 +121,7 @@ class PanelServer:
                  token: Optional[str] = None, workspace: Optional[str] = None,
                  require_token: Optional[bool] = None):
         self.workspace: Optional[WorkspaceState] = None
+        self._workers_running = False
         if workspace:
             self.workspace = WorkspaceState(workspace)
             self.state = self.workspace.apps[self.workspace.default_app_id()]
@@ -129,6 +131,19 @@ class PanelServer:
             self.state = PanelState(profile_path, state_path=state_path, overlay=overlay)
         self.token, self.require_token = _resolve_panel_token(
             token, require_token, profile_path=profile_path, workspace=workspace)
+        loopback = str(host) in ("127.0.0.1", "::1", "localhost")
+        if not self.token:
+            # 无 token 鉴权是显式本机调试选项：必须给出明确警告，非回环绑定直接拒绝。
+            print(f"[panel] 警告：未启用 token 鉴权（--no-token），绑定 {host}:{port}；"
+                  "任意本机/网络客户端都可访问面板 API 与本地文件读取入口。",
+                  file=sys.stderr)
+            if not loopback and os.environ.get(
+                    "MULTI_AGENT_PANEL_ALLOW_INSECURE_BIND", "").strip() != "1":
+                raise ValueError(
+                    f"拒绝在非回环地址 {host}:{port} 上以无 token 模式启动面板；"
+                    "请启用 token，或显式设置 MULTI_AGENT_PANEL_ALLOW_INSECURE_BIND=1")
+        if self.workspace is not None:
+            self.workspace.set_app_installed_hook(self._on_app_installed)
         base_path = os.environ.get("MULTI_AGENT_PANEL_BASE", "").strip()
         if base_path and not base_path.startswith("/"):
             base_path = "/" + base_path
@@ -136,9 +151,10 @@ class PanelServer:
         self.cors_origins: List[str] = [x.strip() for x in
                                         os.environ.get("MULTI_AGENT_PANEL_CORS", "").split(",")
                                         if x.strip()]
+        # 传 callable：每次渲染页面/重载都按当前 profile 动态计算，而不是启动时定死。
         handler = _make_handler(self.state, self.token, self.workspace,
                                 self.base_path, cors_origins=self.cors_origins,
-                                wait_js_allowed=self._wait_js_allowed())
+                                wait_js_allowed=self._wait_js_allowed)
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
         self.host = host
@@ -179,11 +195,18 @@ class PanelServer:
             return list(self.workspace.apps.values())
         return [self.state]
 
+    def _on_app_installed(self, st: PanelState) -> None:
+        """workspace 动态登记新公司/部门时，如果服务已启动就给它起队列 worker。"""
+        if self._workers_running:
+            st.start_queue_worker()
+
     def _start_workers(self) -> None:
+        self._workers_running = True
         for st in self._worker_states():
             st.start_queue_worker()
 
     def _stop_workers(self) -> None:
+        self._workers_running = False
         for st in self._worker_states():
             st.stop_queue_worker()
 
@@ -191,6 +214,50 @@ class PanelServer:
         self._stop_workers()
         self._httpd.shutdown()
         self._httpd.server_close()
+
+
+def _read_existing_token(token_path: Path) -> str:
+    try:
+        return token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _persist_token_atomic(token_path: Path, value: str) -> str:
+    """原子写 token 文件（0600）；已有非空值则返回已有值，空/不可读文件会被覆盖。"""
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = token_path.with_name(
+        token_path.name + f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        try:
+            os.write(fd, (value + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(str(tmp), 0o600)
+        except OSError:
+            pass
+        try:
+            os.link(str(tmp), str(token_path))
+            return value
+        except FileExistsError:
+            existing = _read_existing_token(token_path)
+            if existing:
+                return existing
+            # 文件存在但为空/不可读：原子替换成刚写入的 token。
+            os.replace(str(tmp), str(token_path))
+            try:
+                os.chmod(str(token_path), 0o600)
+            except OSError:
+                pass
+            return value
+    finally:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
 
 
 def _resolve_panel_token(token: Optional[str], require_token: Optional[bool],
@@ -227,31 +294,18 @@ def _resolve_panel_token(token: Optional[str], require_token: Optional[bool],
             token_path = ws.with_suffix(ws.suffix + ".panel_token")
     else:
         return secrets.token_urlsafe(24), True
-    try:
-        existing = token_path.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing, True
-    except OSError:
-        pass
+    existing = _read_existing_token(token_path)
+    if existing:
+        return existing, True
     value = secrets.token_urlsafe(24)
     try:
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(token_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, (value + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-    except FileExistsError:
-        try:
-            existing = token_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            existing = ""
-        if existing:
-            return existing, True
+        persisted = _persist_token_atomic(token_path, value)
+        return persisted, True
     except OSError:
-        return value, True  # 落不了盘也不退化成无鉴权，只退化成进程内 token
-    return value, True
-
+        # 落不了盘也不退化成无鉴权：仍使用进程内 token，并在日志里明确提示。
+        print(f"[panel] 警告：无法写入 token 文件 {token_path}，本次使用进程内临时 token，"
+              "重启后会变化。", file=sys.stderr)
+        return value, True
 
 def _cors_allowed(origin: str, host: str, extra: Optional[List[str]] = None) -> bool:
     """跨域放行判定：同源（Origin 与 Host 一致）或显式白名单。"""
@@ -270,7 +324,7 @@ def _make_handler(state: PanelState, token: Optional[str],
                   workspace: Optional[WorkspaceState] = None,
                   base_path: str = "",
                   cors_origins: Optional[List[str]] = None,
-                  wait_js_allowed: bool = False):
+                  wait_js_allowed: Any = False):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MultiAgentPanel/1.0"
         protocol_version = "HTTP/1.1"
@@ -521,9 +575,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                         except Exception as e:
                             return self._error(500, "server_error",
                                                f"{type(e).__name__}: {e}")
+                allowed = (wait_js_allowed() if callable(wait_js_allowed)
+                           else bool(wait_js_allowed))
                 page = PANEL_HTML.replace("__PANEL_BASE__", base_path)
                 page = page.replace("__WAIT_JS_ALLOWED__",
-                                    "true" if wait_js_allowed else "false")
+                                    "true" if allowed else "false")
                 return self._html(page)
             if path == "/healthz":
                 return self._send(200, {"ok": True})
@@ -614,6 +670,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                     return self._send(200, {"ok": True, "profile": snap["profile"],
                                             "counts": snap["counts"], "hub": snap["hub"],
                                             "modes": list_modes()})
+                if path == "/api/task-queue/task":
+                    q = parse_qs(parsed.query)
+                    task_id = (q.get("id") or q.get("task_id") or [""])[0]
+                    res = st.queue_task_detail(task_id)
+                    return self._send(200 if res.get("ok") else 404, res)
                 if path == "/api/task-queue":
                     q = parse_qs(parsed.query)
                     limit = int((q.get("limit") or ["200"])[0])
@@ -773,7 +834,13 @@ def _make_handler(state: PanelState, token: Optional[str],
                     res = st.complete_ui_queue_task(
                         str(body.get("id") or ""), bool(ok),
                         result=body.get("result"),
-                        error=str(body.get("error") or ""))
+                        error=str(body.get("error") or ""),
+                        client=str(body.get("client") or ""))
+                    return self._send(200 if res.get("ok") else 409, res)
+                if path == "/api/task-queue/ui/heartbeat":
+                    res = st.heartbeat_ui_queue_task(
+                        str(body.get("id") or ""),
+                        str(body.get("client") or ""))
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/task-queue/retry":
                     res = st.retry_queue_task(str(body.get("id") or ""))
@@ -805,7 +872,11 @@ def _make_handler(state: PanelState, token: Optional[str],
                     res = st.create_role(body)
                     return self._send(200 if res.get("ok") else 409, res)
                 if path == "/api/reload":
-                    return self._send(200, st.reload())
+                    res = st.reload()
+                    if isinstance(res, dict):
+                        res = dict(res)
+                        res["wait_js_allowed"] = st.ui_wait_js_allowed()
+                    return self._send(200, res)
                 if path == "/api/agents/remove":
                     res = st.remove_agent(str(body.get("agent_id") or ""),
                                           str(body.get("team_id") or ""))

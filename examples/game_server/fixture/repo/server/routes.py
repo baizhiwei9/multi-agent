@@ -2,7 +2,7 @@
 from .router import route, tx
 
 # 故意留一个硬编码密钥（审计会报 secret_hardcoded）
-API_KEY = "sk_live_abcdef1234567890"   # TODO: 移到密钥管理
+API_KEY = "<fixture-api-key>"   # TODO: 移到密钥管理
 
 
 @route("POST", "/v1/player/login", auth=False)

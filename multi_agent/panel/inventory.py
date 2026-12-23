@@ -458,6 +458,11 @@ class PanelState:
         self._queue_error = ""
         self._queue_worker: Optional[QueueWorker] = None
         self._queue_enabled = bool(queue_enabled)
+        self._queue_lock = threading.Lock()
+        self._queue_generation = 0
+        self._queue_owner = "worker-" + uuid.uuid4().hex[:12]
+        self._queue_ui_recovered = False
+        self._queue_recover_error = ""
         self._init_task_queue()
 
     def _init_task_queue(self) -> None:
@@ -551,17 +556,15 @@ class PanelState:
         counts.update({"unfinished": 0, "total": 0})
         tasks: List[Dict[str, Any]] = []
         last_nightly: Dict[str, Any] = {}
-        error = self._queue_error
+        error = self._queue_error or self._queue_recover_error
         if self.queue is not None:
             try:
                 counts = self.queue.counts()
                 tasks = self.queue.list_tasks(status=status, limit=limit,
                                               kind=kind)
-                for t in tasks:
-                    t["created_iso"] = _iso(t.get("created_at"))
-                    t["updated_iso"] = _iso(t.get("updated_at"))
-                    t["started_iso"] = _iso(t.get("started_at"))
-                    t["finished_iso"] = _iso(t.get("finished_at"))
+                # 列表接口不返回整段 inline base64：每 15 秒轮询 200/2000 条任务时
+                # 附件会把响应撑爆；详情单独走 queue_task_detail 按需取。
+                tasks = [self._task_public_summary(t) for t in tasks]
                 try:
                     last_nightly = json.loads(
                         self.queue.get_meta("last_nightly_summary") or "{}")
@@ -586,6 +589,62 @@ class PanelState:
             "last_nightly": last_nightly,
             "config": {k: v for k, v in cfg.items() if k != "password"},
         }
+
+    @staticmethod
+    def _task_public_summary(task: Dict[str, Any]) -> Dict[str, Any]:
+        """复制一条任务用于列表展示：剥掉内联 base64/data 附件，保留元信息。"""
+        out = copy.deepcopy(task or {})
+        out["created_iso"] = _iso(out.get("created_at"))
+        out["updated_iso"] = _iso(out.get("updated_at"))
+        out["started_iso"] = _iso(out.get("started_at"))
+        out["finished_iso"] = _iso(out.get("finished_at"))
+
+        def scrub(obj: Any, depth: int = 0) -> Any:
+            if depth > 12:
+                return obj
+            if isinstance(obj, dict):
+                for k in list(obj.keys()):
+                    v = obj[k]
+                    if k in ("base64", "data"):
+                        size = len(v) if isinstance(v, str) else 0
+                        obj[k] = ""
+                        obj["omitted_attachment"] = True
+                        obj["attachment_size"] = size
+                        continue
+                    if k == "value" and isinstance(v, str) and v.startswith("data:"):
+                        obj[k] = ""
+                        obj["omitted_attachment"] = True
+                        obj["attachment_size"] = len(v)
+                        continue
+                    obj[k] = scrub(v, depth + 1)
+                return obj
+            if isinstance(obj, list):
+                return [scrub(x, depth + 1) for x in obj]
+            if isinstance(obj, str) and (obj.startswith("data:") or len(obj) > 4096) \
+                    and ("base64" in obj[:64] or obj.startswith("data:")):
+                return "[omitted:%d]" % len(obj)
+            return obj
+
+        out["params"] = scrub(out.get("params"))
+        if "result" in out:
+            out["result"] = scrub(out.get("result"))
+        return out
+
+    def queue_task_detail(self, task_id: str) -> Dict[str, Any]:
+        """单条任务详情（含内联附件），页面认领后按需获取。"""
+        if self.queue is None:
+            return {"ok": False, "code": "queue_error",
+                    "error": self._queue_error or "任务库不可用"}
+        task = self.queue.get(str(task_id or ""))
+        if task is None:
+            return {"ok": False, "code": "task_missing",
+                    "error": f"任务库里没有 {task_id!r}"}
+        task = copy.deepcopy(task)
+        task["created_iso"] = _iso(task.get("created_at"))
+        task["updated_iso"] = _iso(task.get("updated_at"))
+        task["started_iso"] = _iso(task.get("started_at"))
+        task["finished_iso"] = _iso(task.get("finished_at"))
+        return {"ok": True, "task": task}
 
     @staticmethod
     def _normalize_ui_spec(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -671,7 +730,8 @@ class PanelState:
                 p = Path(self.profile_path).expanduser().resolve().parent / p
             return p.resolve()
         state_dir = Path(str(self.state_path)).expanduser().resolve().parent
-        return (state_dir / ".panel_uploads").resolve()
+        # 同一配置目录下多个 profile 各用各的目录，避免附件互相可见/串用。
+        return (state_dir / (Path(str(self.state_path)).stem + ".panel_uploads")).resolve()
 
     def _ui_upload_roots(self) -> List[Path]:
         """UI 任务附件允许读取的根目录。
@@ -856,45 +916,78 @@ class PanelState:
         live_only = False
         role = self.profile.roles.get(role_name)
         if role is None:
+            # 和 _dispatch_live_only 保持同一套校验：公司/园区前缀、model_kind、
+            # 在线席位必须真的支持该角色/动作，并按模型类型筛席位。
+            if str(getattr(self.profile, "kind", "") or "") in ("company", "park"):
+                own_prefix = str(self.profile.name) + "/"
+                if not role_name.startswith(own_prefix):
+                    return {"ok": False, "code": "role_missing",
+                            "error": (f"角色 {role_name!r} 不属于当前公司/部门 "
+                                      f"{self.profile.name!r}（需要 {own_prefix} 前缀）")}
+            if model_kind and model_kind not in ("judge", "think"):
+                return {"ok": False, "code": "bad_request",
+                        "error": "model_kind 只能是 judge / think"}
             live = self.hub.agents() if self.hub.configured else None
+            if live is None:
+                return {"ok": False, "code": "role_missing",
+                        "error": (f"profile 未登记角色 {role_name!r}，且 Hub 不可用/离线；"
+                                  "先接通 Hub 或把角色写进 profile")}
+            alive = [a for a in live if a.get("alive")]
+            role_agents: List[Dict[str, Any]] = []
             live_actions: List[str] = []
-            for a in live or []:
-                if not a.get("alive"):
-                    continue
+            for a in alive:
                 for r in a.get("roles") or []:
                     if str(r.get("name") or "") != role_name:
                         continue
+                    role_agents.append(a)
                     for act in r.get("actions") or []:
                         if str(act) not in live_actions:
                             live_actions.append(str(act))
-            if not role_name or not live_actions:
+            if not role_name or not role_agents:
                 return {"ok": False, "code": "role_missing",
                         "error": (f"没有这个角色：{role_name!r}"
                                   "（profile 未登记，Hub 上也没有在线席位）")}
             if not action:
-                action = live_actions[0]
+                action = live_actions[0] if live_actions else ""
             if action not in live_actions:
                 return {"ok": False, "code": "action_missing",
                         "error": (f"角色 {role_name!r} 不支持动作 {action!r}"
                                   f"（在线可选：{live_actions}）")}
+            supports = []
+            for a in role_agents:
+                ok = any(str(r.get("name") or "") == role_name
+                         and action in (r.get("actions") or [])
+                         for r in (a.get("roles") or []))
+                if ok:
+                    supports.append(a)
+            if model_kind:
+                supports = [a for a in supports
+                            if str(a.get("model_kind") or "").strip().lower() == model_kind]
+                if not supports:
+                    return {"ok": False, "code": "model_kind_mismatch",
+                            "error": (f"任务要求 {model_kind} 模型，但在线席位里没有"
+                                      f"同时支持 {role_name}/{action} 的 {model_kind} Agent")}
+            target = ""
             if agent_id:
-                ok = False
-                for a in live or []:
-                    if str(a.get("agent_id") or "") != agent_id or not a.get("alive"):
-                        continue
-                    for r in a.get("roles") or []:
-                        if (str(r.get("name") or "") == role_name
-                                and action in (r.get("actions") or [])):
-                            ok = True
-                if not ok:
+                target = str(agent_id)
+                if not any(str(a.get("agent_id") or "") == target for a in supports):
                     return {"ok": False, "code": "agent_missing",
-                            "error": (f"在线 Agent {agent_id!r} 不支持 "
-                                      f"{role_name}/{action}")}
-            if model_kind and model_kind not in ("judge", "think"):
-                return {"ok": False, "code": "bad_request",
-                        "error": "model_kind 只能是 judge / think"}
+                            "error": (f"在线 Agent {target!r} 不支持 {role_name}/{action}"
+                                      + (f" 且模型类型为 {model_kind}" if model_kind else ""))}
+            elif model_kind:
+                best = sorted(supports, key=lambda a: (
+                    1 if int(a.get("available_slots") or 0) <= 0 else 0,
+                    -int(a.get("available_slots") or 0),
+                    int(a.get("in_use") or 0),
+                    str(a.get("agent_id") or "")))
+                target = str(best[0].get("agent_id") or "") if best else ""
+            chosen = next((a for a in supports
+                           if not target or str(a.get("agent_id") or "") == target), {})
+            agent_id = target or agent_id
             live_only = True
-            model_info: Dict[str, Any] = {"key": "", "kind": model_kind, "model": ""}
+            model_info = {"key": "",
+                          "kind": str(chosen.get("model_kind") or model_kind or ""),
+                          "model": str(chosen.get("model") or "")}
         else:
             if not action:
                 action = role.actions[0] if role.actions else ""
@@ -948,22 +1041,35 @@ class PanelState:
             return
         if self._queue_worker is not None and self._queue_worker.alive:
             return
-        try:
-            self._queue_recover_ui(self.queue, time.time())
-        except Exception:  # noqa: BLE001 - 恢复失败不阻挡 worker 启动
-            pass
+        if not self._queue_ui_recovered:
+            # 只在进程首次启动时恢复上次没跑完的 UI 任务；后续 reload / 重启
+            # worker 不能把其它页面正在执行中的任务误判为中断。
+            self._queue_ui_recovered = True
+            try:
+                self._queue_recover_ui(self.queue, time.time())
+                self._queue_recover_error = ""
+            except Exception as e:  # noqa: BLE001 - 记录错误并通过快照上报
+                self._queue_recover_error = (
+                    f"UI 任务恢复失败：{type(e).__name__}: {e}")
         interval = float((self.profile.task_queue or {}).get("poll_interval") or 2.0)
+        self._queue_generation += 1
+        gen = self._queue_generation
         worker = QueueWorker(
-            self._queue_tick, interval=interval,
+            lambda: self._queue_tick(gen), interval=interval,
             name=f"panel-task-queue-{self.profile.name}")
         self._queue_worker = worker
         worker.start()
 
-    def stop_queue_worker(self) -> None:
+    def stop_queue_worker(self, timeout: float = 5.0) -> bool:
+        self._queue_generation += 1
         worker = self._queue_worker
-        self._queue_worker = None
-        if worker is not None:
-            worker.stop()
+        if worker is None:
+            return True
+        stopped = worker.stop(timeout=timeout)
+        if stopped or not worker.alive:
+            if self._queue_worker is worker:
+                self._queue_worker = None
+        return stopped
 
     def tick_queue(self) -> None:
         """跑一轮：对账 running → 夜间巡检 → 按并发补提交 queued。"""
@@ -971,36 +1077,48 @@ class PanelState:
 
     def _queue_recover_ui(self, q: TaskQueue, now: float) -> None:
         """服务重启后，上一次没跑完的 UI 任务不能永远卡在 running。"""
-        for t in q.list_tasks(status="running", limit=1000, order="asc"):
+        for t in q.iter_tasks(status="running", order="asc"):
             if str(t.get("kind") or "dispatch") != "ui":
                 continue
             if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
                 q.requeue(t["id"], error="服务重启：UI 执行中断，重新排队",
-                          next_run_at=now)
+                          next_run_at=now, expected_status="running")
             else:
                 q.finish(t["id"], "failed",
-                         error="服务重启：UI 执行中断且已达最大重试次数")
+                         error="服务重启：UI 执行中断且已达最大重试次数",
+                         expected_status="running")
 
-    def _queue_tick(self) -> None:
-        q = self.queue
-        if q is None:
+    def _queue_tick(self, generation: Optional[int] = None) -> None:
+        if generation is not None and generation != self._queue_generation:
             return
-        now = time.time()
-        self._queue_reconcile(q, now)
-        self._queue_nightly(q, now)
-        self._queue_dispatch(q, now)
+        # tick 互斥：reload 期间旧 worker 还在跑 Hub I/O 时，新 worker 不能并发
+        # 认领/提交同一批任务造成超并发或覆盖队列认领。
+        if not self._queue_lock.acquire(blocking=False):
+            return
+        try:
+            if generation is not None and generation != self._queue_generation:
+                return
+            q = self.queue
+            if q is None:
+                return
+            now = time.time()
+            self._queue_reconcile(q, now)
+            self._queue_nightly(q, now)
+            self._queue_dispatch(q, now)
+        finally:
+            self._queue_lock.release()
 
     def _queue_reconcile(self, q: TaskQueue, now: float) -> None:
         if not self.hub.configured:
             return
-        for t in q.list_tasks(status="running", limit=1000, order="asc"):
+        for t in q.iter_tasks(status="running", order="asc"):
             if str(t.get("kind") or "dispatch") == "ui":
                 continue
             hub_id = str(t.get("hub_task_id") or "")
             if not hub_id:
                 q.requeue(t["id"],
                           error="任务库记录缺少 Hub 任务号，重新排队",
-                          next_run_at=now)
+                          next_run_at=now, expected_status="running")
                 continue
             remote = self.hub.task(hub_id)
             if not remote:
@@ -1008,7 +1126,8 @@ class PanelState:
             state = str(remote.get("state") or "")
             if state in ("succeeded", "failed", "canceled", "cancelled",
                          "timeout", "expired"):
-                self._queue_finish_from_hub(q, t["id"], remote)
+                self._queue_finish_from_hub(q, t["id"], remote,
+                                            expected_status="running")
 
     def _queue_nightly(self, q: TaskQueue, now: float,
                        force: bool = False) -> Optional[Dict[str, Any]]:
@@ -1028,34 +1147,61 @@ class PanelState:
                 return None
         stale_timeout = float(q.cfg.get("stale_timeout") or 3600.0)
         requeued = stale = gave_up = 0
-        for t in q.list_tasks(status="running", limit=1000):
-            started = float(t.get("started_at") or t.get("updated_at") or 0)
-            if now - started <= stale_timeout:
-                continue
+        for t in q.iter_tasks(status="running", order="asc"):
+            kind = str(t.get("kind") or "dispatch")
             hub_id = str(t.get("hub_task_id") or "")
             remote = (self.hub.task(hub_id)
-                      if self.hub.configured and hub_id else None)
-            if remote and str(remote.get("state") or "") not in (
-                    "succeeded", "failed", "canceled", "cancelled",
-                    "timeout", "expired"):
-                # Hub 上还在排队/执行：不是卡住，不能因为本地计时长就重排。
-                continue
+                      if kind != "ui" and self.hub.configured and hub_id else None)
+            if remote:
+                rstate = str(remote.get("state") or "")
+                if rstate in ("succeeded", "failed", "canceled", "cancelled",
+                              "timeout", "expired"):
+                    # Hub 上已经终态：先对账落终态，不能当成本地卡住再重排。
+                    self._queue_finish_from_hub(q, t["id"], remote,
+                                                expected_status="running")
+                    continue
+                if remote is not None:
+                    # Hub 上还有记录（即使 state 暂时为空）说明未确认终态，
+                    # 不是本地卡住，不能因为本地计时长就重排。
+                    continue
+            if kind == "ui":
+                lease_until = t.get("lease_expires_at")
+                if lease_until is None:
+                    started = float(t.get("started_at") or t.get("updated_at") or 0)
+                    if now - started <= stale_timeout:
+                        continue
+                elif float(lease_until) > now:
+                    continue
+            else:
+                started = float(t.get("started_at") or t.get("updated_at") or 0)
+                if now - started <= stale_timeout:
+                    continue
             stale += 1
             if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
-                q.requeue(t["id"], error="夜间巡检：执行超时，重新排队",
-                          next_run_at=now)
-                requeued += 1
+                done = q.requeue(
+                    t["id"], error="夜间巡检：执行超时，重新排队",
+                    next_run_at=now, expected_status="running",
+                    lease_expired_before=now if kind == "ui" else None)
+                if done is not None:
+                    requeued += 1
             else:
-                q.finish(t["id"], "failed",
-                         error="夜间巡检：执行超时且已达最大重试次数")
-                gave_up += 1
-        for t in q.list_tasks(status="failed", limit=1000):
+                done = q.finish(
+                    t["id"], "failed",
+                    error="夜间巡检：执行超时且已达最大重试次数",
+                    expected_status="running",
+                    lease_expired_before=now if kind == "ui" else None)
+                if done is not None:
+                    gave_up += 1
+        for t in q.iter_tasks(status="failed", order="asc"):
             if int(t.get("attempts") or 0) < int(t.get("max_attempts") or 1):
                 prev = str(t.get("error") or "")
-                q.requeue(t["id"],
-                          error=(prev + " | 夜间巡检重试").strip(" |"),
-                          next_run_at=now)
-                requeued += 1
+                # 已确认 Hub 终态的失败任务必须换新幂等键，否则重试只会拿回旧失败。
+                done = q.requeue(
+                    t["id"], error=(prev + " | 夜间巡检重试").strip(" |"),
+                    next_run_at=now, expected_status="failed",
+                    rotate_hub_key=bool(t.get("hub_task_id")))
+                if done is not None:
+                    requeued += 1
         retention_days = int(q.cfg.get("retention_days") or 0)
         purged = q.purge_history(now, retention_days) if retention_days > 0 else 0
         summary = {"date": today, "at": now, "stale": stale,
@@ -1072,7 +1218,9 @@ class PanelState:
         if self.queue is None:
             return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         try:
-            summary = self._queue_nightly(self.queue, time.time(), force=True)
+            now = time.time()
+            self._queue_reconcile(self.queue, now)
+            summary = self._queue_nightly(self.queue, now, force=True)
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "code": "queue_error",
                     "error": f"任务库巡检失败：{type(e).__name__}: {e}"}
@@ -1080,12 +1228,17 @@ class PanelState:
         return {"ok": True, "summary": summary,
                 "counts": self.queue.counts()}
 
-    @staticmethod
-    def _queue_supports(task: Dict[str, Any],
+    def _queue_supports(self, task: Dict[str, Any],
                         alive: Sequence[Dict[str, Any]]) -> bool:
         cap = str(task.get("capability") or "")
         action = str(task.get("action") or "")
+        if str(getattr(self.profile, "kind", "") or "") in ("company", "park"):
+            if not cap.startswith(str(self.profile.name) + "/"):
+                return False
+        model_kind = str(task.get("model_kind") or "").strip().lower()
         for a in alive:
+            if model_kind and str(a.get("model_kind") or "").strip().lower() != model_kind:
+                continue
             for r in a.get("roles") or []:
                 if (str(r.get("name") or "") == cap
                         and action in (r.get("actions") or [])):
@@ -1095,7 +1248,7 @@ class PanelState:
     def _queue_dispatch(self, q: TaskQueue, now: float) -> None:
         cfg = self.profile.task_queue or {}
         try:
-            running = int(q.counts().get("running", 0))
+            running = q.count_tasks(status="running", exclude_kind="ui")
         except Exception:  # noqa: BLE001
             return
         slots = int(cfg.get("concurrency") or 10) - running
@@ -1103,21 +1256,21 @@ class PanelState:
             return
         live = self.hub.agents() if self.hub.configured else None
         alive = [a for a in (live or []) if a.get("alive")]
-        for t in q.list_tasks(status="queued", limit=1000, order="asc"):
+        # 只取 dispatch 任务（SQL 里排除 ui），并游标分页，UI 队列再长也不会
+        # 把真正要派发的任务挤到 1000 条窗口之外。
+        for t in q.iter_tasks(status="queued", order="asc",
+                              exclude_kind="ui"):
             if slots <= 0:
                 break
             nxt = t.get("next_run_at")
             if nxt is not None and float(nxt) > now:
                 continue
-            kind = str(t.get("kind") or "dispatch")
-            if kind == "ui":
-                # UI 任务由面板页自己的轮询脚本按 DOM id 填窗口；后端不碰浏览器。
-                continue
             if not self.hub.configured or live is None or not alive:
                 continue
             if not self._queue_supports(t, alive):
                 continue
-            claimed = q.claim(t["id"])
+            claimed = q.claim(t["id"], owner=self._queue_owner,
+                              lease_seconds=float(cfg.get("stale_timeout") or 3600.0))
             if claimed is None:
                 continue
             slots -= 1
@@ -1130,20 +1283,51 @@ class PanelState:
                       alive: Sequence[Dict[str, Any]]) -> None:
         cap = str(task.get("capability") or "")
         action = str(task.get("action") or "")
+        if str(getattr(self.profile, "kind", "") or "") in ("company", "park"):
+            own_prefix = str(self.profile.name) + "/"
+            if not cap.startswith(own_prefix):
+                raise ValueError(
+                    f"角色 {cap!r} 不属于当前公司/部门 {self.profile.name!r}")
         requested = str(task.get("agent_id") or "")
-        live_ids = set()
+        model_kind = str(task.get("model_kind") or "").strip().lower()
+        supports: List[Dict[str, Any]] = []
         for a in alive:
-            for r in a.get("roles") or []:
-                if (str(r.get("name") or "") == cap
-                        and action in (r.get("actions") or [])):
-                    live_ids.add(str(a.get("agent_id") or ""))
-        target = requested if requested and requested in live_ids else ""
+            if model_kind and str(a.get("model_kind") or "").strip().lower() != model_kind:
+                continue
+            if any(str(r.get("name") or "") == cap
+                   and action in (r.get("actions") or [])
+                   for r in (a.get("roles") or [])):
+                supports.append(a)
+        if not supports:
+            raise ValueError(
+                f"没有在线席位支持 {cap}/{action}"
+                + (f" 且模型类型为 {model_kind}" if model_kind else ""))
+        live_ids = {str(a.get("agent_id") or "") for a in supports}
+        if requested and requested not in live_ids:
+            raise ValueError(f"在线 Agent {requested!r} 不支持 {cap}/{action}")
+        target = requested
+        if not target and model_kind:
+            best = sorted(supports, key=lambda a: (
+                1 if int(a.get("available_slots") or 0) <= 0 else 0,
+                -int(a.get("available_slots") or 0),
+                int(a.get("in_use") or 0),
+                str(a.get("agent_id") or "")))
+            target = str(best[0].get("agent_id") or "") if best else ""
         params = dict(task.get("params") or {})
         round_id = str(task.get("round_id") or "") or (
             "round-" + uuid.uuid4().hex[:10])
-        params.setdefault("_round", round_id)
-        params.setdefault("_app", self.profile.name)
-        idem = "queue-" + str(task.get("id") or "")
+        params["_round"] = round_id
+        # 服务端强制归属，忽略客户端自带的 _app。
+        params["_app"] = self.profile.name
+        idem = str(task.get("hub_idem_key") or "").strip()
+        if not idem:
+            idem = "queue-" + str(task.get("id") or "") + "-" + uuid.uuid4().hex[:8]
+            saved = q.update_if(task["id"], expected_status="running",
+                                expected_owner=self._queue_owner,
+                                hub_idem_key=idem, updated_at=time.time())
+            if saved is None:
+                raise ValueError("任务认领已失效，不能提交 Hub")
+            task["hub_idem_key"] = idem
         timeout_s = float((self.profile.task_queue or {}).get("task_timeout")
                           or ORCH_TASK_TIMEOUT_S)
         res = self._hub_submit(cap, action, params, target, idem,
@@ -1153,11 +1337,15 @@ class PanelState:
         hub_id = str(body.get("id") or (res or {}).get("id") or "")
         state = str(body.get("state") or (res or {}).get("state") or "")
         now = time.time()
-        q.update(task["id"], hub_task_id=hub_id, round_id=round_id,
-                 updated_at=now)
+        q.update_if(task["id"], expected_status="running",
+                    expected_owner=self._queue_owner,
+                    hub_task_id=hub_id, round_id=round_id,
+                    agent_id=target if model_kind and target else task.get("agent_id") or "",
+                    updated_at=now)
         if state in ("succeeded", "failed", "canceled", "cancelled",
                      "timeout", "expired"):
-            self._queue_finish_from_hub(q, task["id"], body or res)
+            self._queue_finish_from_hub(q, task["id"], body or res,
+                                        expected_status="running")
 
     def _queue_submit_failed(self, q: TaskQueue, task: Dict[str, Any],
                              exc: Exception, now: float) -> None:
@@ -1165,25 +1353,31 @@ class PanelState:
         attempts = int(task.get("attempts") or 0)
         max_attempts = int(task.get("max_attempts") or 1)
         if attempts >= max_attempts:
-            q.finish(task["id"], "failed", error=msg)
+            q.finish(task["id"], "failed", error=msg,
+                     expected_status="running")
         else:
             backoff = float((self.profile.task_queue or {}).get("retry_backoff")
                             or 30.0)
-            q.requeue(task["id"], error=msg, next_run_at=now + max(0.0, backoff))
+            # 不确定 Hub 是否收到请求：保留 hub_idem_key，重试沿用同一幂等键。
+            q.requeue(task["id"], error=msg, next_run_at=now + max(0.0, backoff),
+                      expected_status="running",
+                      expected_owner=self._queue_owner)
 
     @staticmethod
     def _queue_finish_from_hub(q: TaskQueue, task_id: str,
-                               remote: Dict[str, Any]) -> None:
+                               remote: Dict[str, Any],
+                               expected_status: Any = None) -> None:
         remote = remote if isinstance(remote, dict) else {}
         state = str(remote.get("state") or "")
         error = str(remote.get("error") or "")
+        kwargs = {"expected_status": expected_status}
         if state == "succeeded":
-            q.finish(task_id, "succeeded", result=remote.get("result"))
+            q.finish(task_id, "succeeded", result=remote.get("result"), **kwargs)
         elif state in ("canceled", "cancelled"):
-            q.finish(task_id, "canceled", error=error or "Hub 已取消")
+            q.finish(task_id, "canceled", error=error or "Hub 已取消", **kwargs)
         else:
             q.finish(task_id, "failed",
-                     error=error or f"Hub 任务 {state or '失败'}")
+                     error=error or f"Hub 任务 {state or '失败'}", **kwargs)
 
     def retry_queue_task(self, task_id: str) -> Dict[str, Any]:
         if self.queue is None:
@@ -1196,8 +1390,17 @@ class PanelState:
             return {"ok": False, "code": "bad_state",
                     "error": "只有失败 / 已取消的任务可以手动重新排队"}
         now = time.time()
-        self.queue.update(task_id, attempts=0, updated_at=now)
-        self.queue.requeue(task_id, error="手动重新排队", next_run_at=now)
+        # 只有已确认 Hub 终态（有 hub_task_id）的失败任务才换新幂等键；
+        # 网络不确定导致的失败保留旧 key，避免 Hub 重复执行同一任务。
+        rotate = bool(task.get("hub_task_id")) or (
+            task.get("status") == "canceled" and bool(task.get("hub_idem_key")))
+        done = self.queue.requeue(
+            task_id, error="手动重新排队", next_run_at=now,
+            expected_status=["failed", "canceled"],
+            rotate_hub_key=rotate, reset_attempts=True)
+        if done is None:
+            return {"ok": False, "code": "bad_state",
+                    "error": "任务状态已变化，无法重新排队"}
         self.wake_queue()
         return {"ok": True, "task": self.queue.get(task_id)}
 
@@ -1211,11 +1414,15 @@ class PanelState:
         if task.get("status") != "queued":
             return {"ok": False, "code": "bad_state",
                     "error": "只有还在排队的任务可以从任务库取消"}
-        self.queue.cancel(task_id, error="面板取消")
+        done = self.queue.cancel(task_id, error="面板取消",
+                                 expected_status="queued")
+        if done is None:
+            return {"ok": False, "code": "bad_state",
+                    "error": "任务已被认领或状态已变化，无法取消"}
         return {"ok": True, "task": self.queue.get(task_id)}
 
     def claim_ui_queue_task(self, task_id: str, client: str = "") -> Dict[str, Any]:
-        """页面轮询脚本认领一条 queued 的 UI 任务（原子置 running）。"""
+        """页面轮询脚本认领一条 queued 的 UI 任务（原子置 running + 租约）。"""
         if self.queue is None:
             return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         task = self.queue.get(task_id)
@@ -1228,17 +1435,34 @@ class PanelState:
         if task.get("status") != "queued":
             return {"ok": False, "code": "bad_state",
                     "error": f"任务状态是 {task.get('status')!r}，不能认领"}
-        claimed = self.queue.claim(task_id)
+        lease_seconds = float((self.profile.task_queue or {}).get(
+            "ui_lease_seconds") or 120.0)
+        owner = str(client or "")
+        claimed = self.queue.claim(task_id, owner=owner,
+                                   lease_seconds=lease_seconds,
+                                   agent_id=owner[:190] if owner else None)
         if claimed is None:
             return {"ok": False, "code": "bad_state",
                     "error": "任务已被别的页面认领"}
-        if client:
-            claimed = self.queue.update(task_id, agent_id=str(client)[:190])
         return {"ok": True, "task": claimed}
 
+    def heartbeat_ui_queue_task(self, task_id: str, client: str = "") -> Dict[str, Any]:
+        """页面执行中续租，避免长任务被夜间巡检误判为卡住。"""
+        if self.queue is None:
+            return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
+        lease_seconds = float((self.profile.task_queue or {}).get(
+            "ui_lease_seconds") or 120.0)
+        ok = self.queue.heartbeat(str(task_id), str(client or ""),
+                                  lease_seconds=lease_seconds)
+        if not ok:
+            return {"ok": False, "code": "bad_state",
+                    "error": "任务不在运行中或认领者不匹配"}
+        return {"ok": True, "task": self.queue.get(str(task_id))}
+
     def complete_ui_queue_task(self, task_id: str, ok: bool,
-                               result: Any = None, error: str = "") -> Dict[str, Any]:
-        """页面填完窗口并点了下一步后回报结果。"""
+                               result: Any = None, error: str = "",
+                               client: str = "") -> Dict[str, Any]:
+        """页面填完窗口并点了下一步后回报结果（带状态/认领者条件）。"""
         if self.queue is None:
             return {"ok": False, "code": "queue_error", "error": self._queue_error or "任务库不可用"}
         task = self.queue.get(task_id)
@@ -1251,11 +1475,19 @@ class PanelState:
         if task.get("status") != "running":
             return {"ok": False, "code": "bad_state",
                     "error": f"任务状态是 {task.get('status')!r}，不能回报完成"}
+        expected_owner = str(client) if client else None
         if ok:
-            done = self.queue.finish(task_id, "succeeded", result=result)
+            done = self.queue.finish(task_id, "succeeded", result=result,
+                                     expected_status="running",
+                                     expected_owner=expected_owner)
         else:
             done = self.queue.finish(task_id, "failed",
-                                     error=str(error or "页面执行失败"))
+                                     error=str(error or "页面执行失败"),
+                                     expected_status="running",
+                                     expected_owner=expected_owner)
+        if done is None:
+            return {"ok": False, "code": "bad_state",
+                    "error": "任务状态或认领者已变化，无法回报完成"}
         return {"ok": True, "task": done}
 
     # ---------- 读 ----------
@@ -1350,7 +1582,7 @@ class PanelState:
                         "url": str(getattr(self.hub, "url", "") or ""),
                         "token_set": bool(getattr(self.hub, "token", "")),
                         "agents_alive": sum(1 for a in hub["agents"] if a.get("alive")),
-                        "tasks_running": sum(1 for t in hub["tasks"]
+                        "tasks_running": sum(1 for t in owned_hub_tasks
                                              if t.get("state") not in TERMINAL)},
                 "agents": agents,
                 "roles": [self._role_view(r, hub, busy, activities)
@@ -1679,7 +1911,8 @@ class PanelState:
             return {"ok": False, "code": "bad_request", "error": "缺少任务 id"}
         with self._lock:
             hub = self.hub.snapshot()
-            tasks = list(hub.get("tasks") or [])
+            # 只在本面板自己的任务范围内构图：不能看到/引用别家公司/应用的节点。
+            tasks = self._owned_hub_tasks(hub.get("tasks") or [])
             by_id = {str(t.get("id")): t for t in tasks if t.get("id")}
             local = next((t for t in self._tasks
                           if str(t.get("id")) == target_id
@@ -2011,7 +2244,7 @@ class PanelState:
             round_id = str(user_params.get("_round") or "round-" + uuid.uuid4().hex[:10])
             wire_params = dict(user_params)
             wire_params.setdefault("_round", round_id)
-            wire_params.setdefault("_app", self.profile.name)
+            wire_params["_app"] = self.profile.name
             idempotency_key = idempotency_key or ("panel-" + uuid.uuid4().hex[:12])
             task = {
                 "id": "panel-" + uuid.uuid4().hex[:10], "capability": role_name,
@@ -2125,7 +2358,7 @@ class PanelState:
         round_id = str(user_params.get("_round") or "round-" + uuid.uuid4().hex[:10])
         wire_params = dict(user_params)
         wire_params.setdefault("_round", round_id)
-        wire_params.setdefault("_app", self.profile.name)
+        wire_params["_app"] = self.profile.name
         idempotency_key = idempotency_key or ("panel-" + uuid.uuid4().hex[:12])
         task = {
             "id": "panel-" + uuid.uuid4().hex[:10], "capability": role_name,
@@ -2161,6 +2394,9 @@ class PanelState:
                     agent_id: str, idempotency_key: str = "",
                     timeout_s: float = ORCH_TASK_TIMEOUT_S) -> Dict[str, Any]:
         """调用 HubProbe.submit；兼容测试桩里没有 idempotency_key 参数的 submit。"""
+        # 归属标记由服务端强制写入，不信任客户端传入的 params._app。
+        params = dict(params or {})
+        params["_app"] = self.profile.name
         kwargs: Dict[str, Any] = {"idempotency_key": idempotency_key,
                                   "timeout_s": timeout_s}
         while True:
@@ -2718,7 +2954,9 @@ class PanelState:
         with self._lock:
             was_running = bool(self._queue_worker and self._queue_worker.alive)
             if was_running:
-                self.stop_queue_worker()
+                # 等旧 worker 完成当前 tick（Hub I/O 可能到 10s）；即使超时，
+                # tick 锁 + generation 也保证新旧 worker 不会并跑。
+                self.stop_queue_worker(timeout=12.0)
             old_queue = self.queue
             self.profile = new_profile
             self._queue_error = ""

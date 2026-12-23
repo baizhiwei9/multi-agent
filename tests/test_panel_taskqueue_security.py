@@ -72,7 +72,7 @@ def _post(url: str, body: dict):
 # ---------------------------------------------------------------- 附件白名单
 def test_ui_upload_roots_allow_only_upload_dir(tmp_path):
     st = _state(tmp_path)
-    uploads = tmp_path / ".panel_uploads"
+    uploads = tmp_path / "s.panel_uploads"
     uploads.mkdir()
     img = uploads / "a.png"
     img.write_bytes(b"img")
@@ -112,7 +112,7 @@ def test_ui_value_path_is_also_whitelisted(tmp_path):
                                "next": "go"})
     assert bad2["ok"] is False and "允许读取的范围" in bad2["error"]
 
-    uploads = tmp_path / ".panel_uploads"
+    uploads = tmp_path / "s.panel_uploads"
     uploads.mkdir()
     inside = uploads / "b.png"
     inside.write_bytes(b"v")
@@ -280,13 +280,13 @@ def test_page_renders_wait_js_flag(tmp_path):
     srv = _server(tmp_path)
     try:
         with _get(srv.url + "/") as r:
-            assert "const WAIT_JS_ALLOWED = false;" in r.read().decode()
+            assert "let WAIT_JS_ALLOWED = false;" in r.read().decode()
     finally:
         srv.stop()
     yaml_text = BASE.replace('nightly: ""', 'nightly: ""\n  allow_wait_js: true')
     srv2 = _server(tmp_path, yaml_text)
     try:
         with _get(srv2.url + "/") as r:
-            assert "const WAIT_JS_ALLOWED = true;" in r.read().decode()
+            assert "let WAIT_JS_ALLOWED = true;" in r.read().decode()
     finally:
         srv2.stop()
