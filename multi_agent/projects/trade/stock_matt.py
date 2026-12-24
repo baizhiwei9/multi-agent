@@ -127,8 +127,6 @@ class StockMattProject(Project):
                  "辩论编排：多空各说一轮算一轮，跑满后交裁决官；轮数/token 按 config/limits.json"),
         RoleSpec("supervisor", ["pack", "handoff", "ledger"],
                  "管理员/监理：送审件压缩与送审台账（多空辩论的结论留痕）"),
-        RoleSpec("anomaly", ["scan", "verify"],
-                 "反常席：立论前扫反常清单（反常识四类+高信息熵五类），四席认领或反驳，不判对错"),
         RoleSpec("equity_pick", ["pick"],
                  "行业多空 → 名单 → 仓位（组合层：只做多、权重按多空差归一化并封顶）"),
     ]
