@@ -80,6 +80,21 @@ PANEL_HTML = r"""<!doctype html>
   .hidden { display: none; }
   details > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   details textarea { width: 100%; }
+  /* 统计柱状图：纯 DOM 柱，不引外部图表库 */
+  .bars { display: flex; gap: 8px; align-items: flex-end; padding: 6px 2px 0;
+          min-height: 150px; overflow-x: auto; }
+  .bar-wrap { display: flex; flex-direction: column; align-items: center; gap: 2px;
+              min-width: 46px; }
+  .bar { width: 24px; border-radius: 4px 4px 0 0; background: var(--blue); }
+  .bar.ok { background: var(--green); } .bar.warn { background: var(--amber); }
+  .bar.bad { background: var(--red); } .bar.mute { background: #94a3b8; }
+  .bar-val { font-size: 11px; color: var(--muted); }
+  .bar-lb { font-size: 11px; color: var(--muted); max-width: 64px; overflow: hidden;
+            text-overflow: ellipsis; white-space: nowrap; }
+  .bar-stack { display: flex; flex-direction: column-reverse; width: 24px; gap: 1px; }
+  .bar-seg { width: 24px; }
+  mark { background: #fde68a; color: #111; border-radius: 2px; padding: 0 1px; }
+  #filterBar .form label { min-width: 120px; }
 </style>
 </head>
 <body>
@@ -98,6 +113,38 @@ PANEL_HTML = r"""<!doctype html>
 <div class="metrics" id="metrics"></div>
 <div id="warnings"></div>
 <div id="dataInterface"></div>
+
+<h2>统计 <span class="count" id="statsNote"></span></h2>
+<div class="box">
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+    <div><div class="sub">每个 Agent 的角色构成（在跑 / 已认领 / 空闲）</div>
+      <div id="chartAgents"></div></div>
+    <div><div class="sub">角色状态分布</div><div id="chartStates"></div></div>
+    <div><div class="sub">模型档位使用数（谁在用）</div><div id="chartModels"></div></div>
+  </div>
+  <div class="sub muted" style="margin-top:6px">图表跟着下面的搜索 / 筛选联动；鼠标悬停看明细。</div>
+</div>
+
+<h2>搜索与筛选 <span class="count" id="filterScope">作用于 Agent / 角色 / 技能 / 知识库 / 模型</span></h2>
+<div class="box" id="filterBar">
+  <div class="form">
+    <label style="flex:1;min-width:240px">关键字
+      <input id="q" placeholder="Agent / 角色 / 技能 / 知识库 / 模型" oninput="applyFilters()">
+    </label>
+    <label>Agent<select id="fAgent" onchange="applyFilters()"><option value="">全部</option></select></label>
+    <label>角色状态<select id="fState" onchange="applyFilters()">
+      <option value="">全部</option><option value="idle">空闲</option>
+      <option value="claimed">已认领</option><option value="busy">在跑</option></select></label>
+    <label>模型类别<select id="fKind" onchange="applyFilters()">
+      <option value="">全部</option><option value="think">思考</option>
+      <option value="judge">判别</option><option value="none">无模型</option></select></label>
+    <label>能否派活<select id="fDeploy" onchange="applyFilters()">
+      <option value="">全部</option><option value="ok">可派活</option>
+      <option value="no">不可派活</option></select></label>
+    <button onclick="resetFilters()">重置</button>
+    <span class="muted" id="filterHit"></span>
+  </div>
+</div>
 
 <h2>正在执行 <span class="count" id="runningCount"></span></h2>
 <div class="box" id="runningBox"></div>
@@ -311,6 +358,196 @@ function panelHref(href) {
   return (BASE || "") + href + (TOKEN ? sep + "token=" + encodeURIComponent(TOKEN) : "");
 }
 
+// ================= 搜索 / 筛选 / 统计柱状图 =================
+// 筛选只作用在“组织关系”上（Agent、角色、技能、知识库、模型），
+// 运行态（正在执行、活动、任务库、费用）不受影响；能力判定仍只认服务端。
+const F = {q: "", agent: "", state: "", kind: "", deploy: ""};
+
+// 角色状态归一：inventory 在 Hub 未配置/未探测时 state 为 null，页面原本就当“空闲”显示，
+// 这里 surfaced 成同一个口径，否则按状态筛选/出图会全落空。
+const stOf = r => (r && r.state) || "idle";
+
+// 命中高亮：先按位置切分原文再逐段转义，避免把标签注入进来
+function hl(s) {
+  const q = F.q ? F.q.trim() : "";
+  const text = String(s == null ? "" : s);
+  if (!q) return esc(text);
+  const lower = text.toLowerCase(), lq = q.toLowerCase();
+  const out = [];
+  let i = 0;
+  while (i <= text.length) {
+    const j = lower.indexOf(lq, i);
+    if (j < 0) { out.push(esc(text.slice(i))); break; }
+    out.push(esc(text.slice(i, j)));
+    out.push("<mark>" + esc(text.slice(j, j + q.length)) + "</mark>");
+    i = j + q.length;
+  }
+  return out.join("");
+}
+
+// 柱状图（纯 DOM，无外部依赖）：items = [{label, value, cls, tip}]
+function barChart(elId, items) {
+  const el = $(elId);
+  if (!el) return;
+  if (!items || !items.length) { el.innerHTML = '<div class="muted">没有数据</div>'; return; }
+  const H = 110;
+  const max = Math.max(1, ...items.map(x => Number(x.value) || 0));
+  el.innerHTML = '<div class="bars">' + items.map(x => {
+    const v = Number(x.value) || 0;
+    const h = v ? Math.max(4, Math.round(v / max * H)) : 0;
+    return `<div class="bar-wrap" title="${esc(x.tip || (x.label + "：" + v))}">
+      <div class="bar-val">${v}</div>
+      <div class="bar ${x.cls || ""}" style="height:${h}px"></div>
+      <div class="bar-lb">${esc(x.label)}</div></div>`;
+  }).join("") + "</div>";
+}
+
+// 堆叠柱：每个 Agent 的角色构成（系列从下到上按 series 顺序）
+function stackChart(elId, items, series) {
+  const el = $(elId);
+  if (!el) return;
+  if (!items || !items.length) { el.innerHTML = '<div class="muted">没有数据</div>'; return; }
+  const H = 110;
+  const totals = items.map(x => series.reduce((s, k) => s + (x.values[k.key] || 0), 0));
+  const max = Math.max(1, ...totals);
+  el.innerHTML = '<div class="bars">' + items.map((x, idx) => {
+    const total = totals[idx];
+    const h = total ? Math.max(4, Math.round(total / max * H)) : 0;
+    const segs = series.map(k => {
+      const v = x.values[k.key] || 0;
+      if (!v || !total) return "";
+      return `<div class="bar-seg" style="height:${Math.round(v / total * h)}px;background:${k.color}"></div>`;
+    }).join("");
+    const tip = x.label + "：" + series.map(k => k.label + (x.values[k.key] || 0)).join(" / ");
+    return `<div class="bar-wrap" title="${esc(tip)}">
+      <div class="bar-val">${total}</div>
+      <div class="bar-stack" style="height:${h}px">${segs}</div>
+      <div class="bar-lb">${esc(x.label)}</div></div>`;
+  }).join("") + "</div>";
+}
+
+function filteredData() {
+  const d = DATA || {};
+  const q = F.q.trim().toLowerCase();
+  const hit = s => !q || String(s == null ? "" : s).toLowerCase().includes(q);
+  const roleFilterOn = !!(F.state || F.kind || F.deploy);
+
+  const roleHit = r => {
+    if (F.state && stOf(r) !== F.state) return false;
+    if (F.kind) {
+      const k = r.effective_model ? (r.effective_model.kind || "") : "";
+      if (F.kind === "none" ? !!r.effective_model : k !== F.kind) return false;
+    }
+    const ok = !!(r.deployable && r.deployable.ok);
+    if (F.deploy === "ok" && !ok) return false;
+    if (F.deploy === "no" && ok) return false;
+    if (!q) return true;
+    return [r.name, r.agent, (r.actions || []).join(" "),
+            (r.effective_skills || []).join(" "), (r.effective_knowledge || []).join(" "),
+            r.effective_model ? r.effective_model.model : "", r.title].some(hit);
+  };
+
+  const agents = [];
+  for (const a of (d.agents || [])) {
+    if (F.agent && a.id !== F.agent) continue;
+    const rv = (a.role_views || []).filter(roleHit);
+    const selfHit = !q || [a.id, a.title, (a.skills || []).join(" "),
+                           (a.knowledge || []).join(" ")].some(hit);
+    if (!rv.length && !(selfHit && !roleFilterOn)) continue;
+    agents.push(Object.assign({}, a, {role_views: rv}));
+  }
+
+  const roles = (d.roles || []).filter(r =>
+    (!F.agent || r.agent === F.agent) && roleHit(r));
+  const skills = (d.skills || []).filter(s => !q || [s.name, s.kind, s.path,
+    (s.tools || []).join(" "), (s.knowledge || []).join(" "), s.description].some(hit));
+  const knowledge = (d.knowledge || []).filter(k => !q || [k.name, k.kind, k.path,
+    k.config, k.description].some(hit));
+  const models = (d.models || []).filter(m => !q || [m.key, m.model, m.provider,
+    m.kind === "think" ? "思考" : "判别"].some(hit));
+
+  return {agents, roles, skills, knowledge, models,
+          tasks: d.tasks || [], templates: d.templates || [],
+          dispatchable_actions: d.dispatchable_actions || []};
+}
+
+function renderCharts(f) {
+  const roles = f.roles || [];
+  const models = f.models || [];
+  const items = (f.agents || []).map(a => {
+    const rv = a.role_views || [];
+    return {label: a.id, values: {
+      idle: rv.filter(r => stOf(r) === "idle").length,
+      claimed: rv.filter(r => stOf(r) === "claimed").length,
+      busy: rv.filter(r => stOf(r) === "busy").length,
+    }};
+  });
+  stackChart("chartAgents", items, [
+    {key: "idle", label: "空闲", color: "#1a7f37"},
+    {key: "claimed", label: "已认领", color: "#9a6700"},
+    {key: "busy", label: "在跑", color: "#0b6bcb"},
+  ]);
+  barChart("chartStates", [
+    {label: "空闲", value: roles.filter(r => stOf(r) === "idle").length, cls: "ok"},
+    {label: "已认领", value: roles.filter(r => stOf(r) === "claimed").length, cls: "warn"},
+    {label: "在跑", value: roles.filter(r => stOf(r) === "busy").length, cls: ""},
+    {label: "不可派活", cls: "bad",
+     value: roles.filter(r => !(r.deployable && r.deployable.ok)).length},
+  ]);
+  barChart("chartModels", models.map(m => ({
+    label: m.key,
+    value: roles.filter(r => r.deployable && r.deployable.model_key === m.key).length,
+    cls: m.configured ? "ok" : "bad",
+    tip: `${m.key} · ${m.model || "未填"} · ${m.configured ? "已配置" : "空"}`,
+  })));
+  const note = $("statsNote");
+  if (note) note.textContent = `当前显示：Agent ${(f.agents || []).length} · 角色 ${roles.length}`;
+}
+
+function renderFilterOptions(d) {
+  const sel = $("fAgent");
+  if (!sel) return;
+  const keep = F.agent;
+  sel.innerHTML = '<option value="">全部</option>' + (d.agents || []).map(a =>
+    `<option value="${esc(a.id)}">${esc(a.title || a.id)} · ${esc(a.id)}</option>`).join("");
+  sel.value = keep;
+  if (sel.value !== keep) { F.agent = ""; sel.value = ""; }
+}
+
+// 只重绘受筛选影响的区块（不动运行态与表单），图表跟同一份 filtered 数据走
+function applyView() {
+  if (!DATA) return;
+  const f = filteredData();
+  const d = DATA;
+  renderAgents(f.agents);
+  renderMounts(f);
+  renderTables(f);
+  renderCharts(f);
+  const hit = $("filterHit");
+  if (hit) {
+    hit.textContent = `显示 Agent ${f.agents.length}/${(d.agents || []).length}`
+      + ` · 角色 ${f.roles.length}/${(d.roles || []).length}`
+      + ` · 技能 ${f.skills.length}/${(d.skills || []).length}`
+      + ` · 知识库 ${f.knowledge.length}/${(d.knowledge || []).length}`
+      + ` · 模型 ${f.models.length}/${(d.models || []).length}`;
+  }
+}
+
+function applyFilters() {
+  F.q = $("q") ? $("q").value : "";
+  F.agent = $("fAgent") ? $("fAgent").value : "";
+  F.state = $("fState") ? $("fState").value : "";
+  F.kind = $("fKind") ? $("fKind").value : "";
+  F.deploy = $("fDeploy") ? $("fDeploy").value : "";
+  applyView();
+}
+function resetFilters() {
+  ["q", "fAgent", "fState", "fKind", "fDeploy"].forEach(id => {
+    if ($(id)) $(id).value = "";
+  });
+  applyFilters();
+}
+
 function metric(v, k, cls) {
   return `<div class="metric"><b class="${cls || ""}">${esc(v)}</b><span>${esc(k)}</span></div>`;
 }
@@ -350,7 +587,7 @@ function roleRow(r, agentId) {
     ? `${esc(r.effective_model.model)} <span class="muted">(${esc(r.effective_model.kind === "think" ? "思考" : "判别")})</span>`
     : '<span class="bad">无模型</span>';
   return `<div class="role">
-    <span class="nm">${esc(r.name)}</span>
+    <span class="nm">${hl(r.name)}</span>
     <span class="chip mono">${esc((r.actions || []).join("/"))}</span>
     <span class="${st}">${stText}</span>
     ${model}
@@ -378,7 +615,7 @@ function renderAgents(agents) {
           ${(a.live.models || []).length ? " · [" + esc(a.live.models.join("、")) + "]" : ""}</div>`
       : "";
     return `<div class="card">
-      <h3>${esc(a.title || a.id)} <code class="muted">${esc(a.id)}</code>
+      <h3>${hl(a.title || a.id)} <code class="muted">${hl(a.id)}</code>
         ${live} ${idle}
         ${a.manager ? `<span class="badge">经理 ${esc(a.manager)}</span>` : ""}
         <span class="badge">认领${claim.enabled ? "开" : "关"} · 上限 ${claim.max_inflight || 1}</span>
@@ -461,7 +698,7 @@ function renderMounts(d) {
     if ((r.want_to_do || []).length) reports.push("想做：" + r.want_to_do.map(esc).join("、"));
     if ((r.can_do || []).length) reports.push("能做：" + r.can_do.map(esc).join("、"));
     return `<tr>
-      <td><b>${esc(r.name)}</b><div class="muted">${esc((r.actions || []).join("/"))}</div>
+      <td><b>${hl(r.name)}</b><div class="muted">${esc((r.actions || []).join("/"))}</div>
         ${reports.length ? `<div class="muted" style="font-size:12px">${reports.join(" · ")}</div>` : ""}</td>
       <td><code>${esc(r.agent || "-")}</code></td>
       <td>${mk}<div class="muted">档位 ${esc(r.deployable && r.deployable.model_key || "-")}</div></td>
@@ -863,7 +1100,7 @@ function renderDag(g) {
 function renderTables(d) {
   $("skillsCount").textContent = (d.skills || []).length + " 个";
   $("skills").querySelector("tbody").innerHTML = (d.skills || []).map(s => `<tr>
-    <td><b>${esc(s.name)}</b></td><td>${esc(s.kind)}</td>
+    <td><b>${hl(s.name)}</b></td><td>${esc(s.kind)}</td>
     <td class="mono muted">${esc(s.path || "-")}</td>
     <td>${(s.tools || []).map(t => `<span class="chip">${esc(t)}</span>`).join(" ") || "-"}</td>
     <td>${(s.knowledge || []).map(k => `<span class="chip">${esc(k)}</span>`).join(" ") || "-"}</td>
@@ -882,7 +1119,7 @@ function renderTables(d) {
   };
   $("kbCount").textContent = (d.knowledge || []).length + " 个";
   $("kb").querySelector("tbody").innerHTML = (d.knowledge || []).map(k => `<tr>
-    <td><b>${esc(k.name)}</b></td><td>${esc(k.kind)}</td>
+    <td><b>${hl(k.name)}</b></td><td>${esc(k.kind)}</td>
     <td class="mono muted">${esc(k.path || k.config || "-")}</td>
     <td class="${k.exists === false ? "bad" : (k.exists ? "ok" : "muted")}">${k.exists === false ? "缺失" : (k.exists ? "在" : "未判")}</td>
     <td>${mountOf(k.name).map(x => `<span class="chip">${esc(x)}</span>`).join(" ") || '<span class="muted">未挂</span>'}</td>
@@ -893,7 +1130,7 @@ function renderTables(d) {
     .map(r => r.name);
   $("modelsCount").textContent = (d.models || []).length + " 个";
   $("models").querySelector("tbody").innerHTML = (d.models || []).map(m => `<tr>
-    <td><code>${esc(m.key)}</code></td>
+    <td><code>${hl(m.key)}</code></td>
     <td>${m.kind === "think" ? "思考模型" : "判别模型"}</td>
     <td>${esc(m.model || "-")}</td><td>${m.reasoning ? "开" : "关"}</td>
     <td>${esc(m.provider || "-")}</td><td class="mono muted">${esc(m.token_env || "-")}</td>
@@ -933,9 +1170,10 @@ async function load() {
     DATA = d; MODES = o.modes || [];
     renderHead(d); renderDataInterface(diag); renderHubForm(d.hub || {}); renderTeams(t);
     renderRunning(d); renderLiveAgents(d);
-    renderAgents(d.agents || []); renderTeamDispatch(d); renderForms(d);
-    renderMounts(d); renderCost(d); renderActivity(d);
-    renderOrchestrations(d); renderTables(d); renderTaskQueue(d); renderModes();
+    renderTeamDispatch(d); renderForms(d);
+    renderCost(d); renderActivity(d);
+    renderOrchestrations(d); renderTaskQueue(d); renderModes();
+    renderFilterOptions(d); applyView();
   } catch (e) { toast("加载失败：" + e.message + "（若是 401，请在地址后加 ?token=…）", true); }
 }
 async function post(path, body) {
