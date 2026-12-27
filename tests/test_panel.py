@@ -173,6 +173,16 @@ def test_claim_is_idempotent_for_same_owner(tmp_path):
     assert snap["roles"][0]["state"] == "claimed"
 
 
+def test_agent_role_views_carry_runtime_state(tmp_path):
+    """agents[].role_views[].state 要与顶层 roles[].state 一致：前端堆叠图与状态筛选读它。"""
+    st = _state(tmp_path)
+    snap = st.snapshot()
+    assert snap["agents"][0]["role_views"][0].get("state") == "idle"
+    assert st.claim("r1", "a1")["ok"] is True
+    snap = st.snapshot()
+    assert snap["agents"][0]["role_views"][0].get("state") == "claimed"
+
+
 def test_claim_blocks_second_agent(tmp_path):
     st = _state(tmp_path)
     st.profile.agents["a2"] = type(st.profile.agents["a1"])(

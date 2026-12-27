@@ -2053,6 +2053,12 @@ class PanelState:
                 models[model.key] = {"key": model.key, "kind": model.kind,
                                      "model": model.model}
         d["role_states"] = states
+        # 前端 Agent 卡片 / 堆叠图 / 状态筛选读的都是 role_views[].state，而 profile
+        # 口径的 role_view 不含运行态。这里与顶层 roles[]（_role_view）用同一套判定补齐，
+        # 否则 Hub 未配置/未探测时堆叠图全算「空闲」，按「已认领/在跑」筛选会清空 Agent 卡片。
+        for rv in d["role_views"]:
+            rv["state"] = ("busy" if rv["name"] in busy
+                           else ("claimed" if rv["name"] in self._claims else "idle"))
         d["model_kinds"] = sorted(kinds)
         d["models"] = list(models.values())
         d["idle"] = bool(d["alive"]) and bool(states) and all(
