@@ -508,6 +508,29 @@ def resolve(params: Optional[Dict[str, Any]] = None,
 
 
 # ═══════════════════════════════════════════════════════════ 动作
+def _budget_route(p: Dict[str, Any]) -> Dict[str, Any]:
+    """调用前的预算钩子：读缓存的预算快照，决定这一档是否降档 / 跳过。
+
+    预算模块不可用（导入失败、配置坏掉）时一律不改档，不拦模型调用。
+    """
+    profile = str(p.get("profile") or "chat")
+    try:
+        from ..observability import budget
+        return budget.route(profile, p)
+    except Exception:  # noqa: BLE001
+        return {"profile": profile, "requested": profile, "mode": "",
+                "action": "none", "reason": ""}
+
+
+def _budget_fields(route: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "profile": str(route.get("profile") or ""),
+        "profile_requested": str(route.get("requested") or ""),
+        "budget_mode": str(route.get("mode") or ""),
+        "budget_action": str(route.get("action") or "none"),
+    }
+
+
 def chat(params: Optional[Dict[str, Any]] = None,
          ctx: Optional[Dict[str, Any]] = None,
          caller: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
@@ -518,10 +541,18 @@ def chat(params: Optional[Dict[str, Any]] = None,
     工具实现由调用方通过 `tool_impls`（名字 → `callable(args) -> 可 JSON 化结果`）注入，
     本层不决定模型能碰什么，只管收发与边界。
     """
-    p = params or {}
+    p = dict(params or {})
     prompt = str(p.get("prompt") or p.get("text") or "")
     if not prompt.strip():
         return _fail("prompt 为空", "none")
+    # 启动预算钩子：按当前预算模式决定这一档降档（economy/critical）或跳过（critical 的非必需档）
+    route = _budget_route(p)
+    if route.get("action") == "skip":
+        res = _fail(route.get("reason") or "预算模式暂停该档位调用", "budget")
+        res.update(_budget_fields(route))
+        return res
+    if route.get("action") == "downgrade":
+        p["profile"] = route["profile"]
     try:
         lim = _limits()
         max_prompt, max_out = int(lim.max_prompt_chars), int(lim.max_output_chars)
@@ -535,9 +566,11 @@ def chat(params: Optional[Dict[str, Any]] = None,
 
     tools = p.get("tools") or []
     if isinstance(tools, (list, tuple)) and tools:
-        return _chat_with_tools(p, prompt, system, list(tools),
-                                p.get("tool_impls") or {}, p.get("tool_caller"),
-                                max_out, prompt_cut)
+        out = _chat_with_tools(p, prompt, system, list(tools),
+                               p.get("tool_impls") or {}, p.get("tool_caller"),
+                               max_out, prompt_cut)
+        out.update(_budget_fields(route))
+        return out
 
     fn, backend, note = resolve(p, caller)
     if fn is None:
@@ -580,6 +613,9 @@ def chat(params: Optional[Dict[str, Any]] = None,
             "response_chars": len(kept),
             "prompt_head": full[:300],
             "response_head": kept[:300],
+            "budget_mode": str(route.get("mode") or ""),
+            "budget_action": str(route.get("action") or "none"),
+            "profile_requested": str(route.get("requested") or ""),
         })
     except Exception:  # noqa: BLE001 - 记账异常不能打断模型调用
         pass
@@ -598,6 +634,7 @@ def chat(params: Optional[Dict[str, Any]] = None,
         "output_truncated": out_cut,
         "degraded": False,
         "reason": "",
+        **_budget_fields(route),
     }
 
 

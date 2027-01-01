@@ -286,6 +286,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                        help="查看模型配置：端点、Key 从哪来、本地覆盖文件有没有")
     p.add_argument("--json", action="store_true")
 
+    # ---- 启动预算 ----
+    p = sub.add_parser("budget-status",
+                       help="启动预算：今天用了多少、还剩多少、会不会进入省钱档")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--refresh", action="store_true", help="忽略缓存重新汇总")
+    p.add_argument("--balance", action="store_true", help="联网查供应商账户余额（可选）")
+
     # ---- 管理模式 / 面板模式 ----
     p = sub.add_parser("panel",
                        help="管理/园区视图：起页面（公司部门/角色/技能/知识库/模型 + 认领/派活）")
@@ -471,6 +478,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                       f"key={prof['token_source']}{extra}")
             if not info["ready_profiles"]:
                 print(info["hint"])
+        return 0
+
+    if a.cmd == "budget-status":
+        from .observability import budget
+
+        state = budget.status(refresh=a.refresh, balance=a.balance)
+        if a.json:
+            print(json.dumps(state, ensure_ascii=False, indent=2, default=str))
+        else:
+            print(budget.describe(state))
         return 0
 
     if a.cmd == "modes":

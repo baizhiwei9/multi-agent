@@ -129,7 +129,8 @@ def record(event: Any, *, root: Optional[Path] = None,
         "usage": usage,
     }
     # 调用发生在哪个任务/角色/轮次：由 usage_context 注入，面板据此按轮次算账。
-    for key in ("task_id", "agent_id", "capability", "action", "round", "app"):
+    for key in ("task_id", "agent_id", "capability", "action", "round", "app",
+                "budget_mode", "profile_requested"):
         value = str(event.get(key) or "").strip()
         if value:
             rec[key] = value

@@ -79,6 +79,27 @@
       "env": {}
     }
   },
+  "budget": {
+    "_doc": "启动预算：每天用了多少、还剩多少、要不要进入省钱档。day_token_limit / day_cost_limit 填 0 = 不设上限（只报告不拦调用）；设了上限后按剩余比例切档：> economy_ratio 正常；≤ economy_ratio 按 economy_map 把贵档降到便宜档；≤ critical_ratio 按 critical_map 降档且 critical_skip 里的非必需档位直接不调（返回 degraded，调用方走规则降级）。可用 python -m multi_agent.cli budget-status [--balance] 启动时查看；MULTI_AGENT_BUDGET_TOKEN_LIMIT / MULTI_AGENT_BUDGET_COST_LIMIT 环境变量可覆盖上限，MULTI_AGENT_BUDGET_MODE=normal|economy|critical 可强制模式，MULTI_AGENT_BUDGET_DISABLE=1 关闭路由；调用 params.budget_exempt=true 可豁免单次调用。",
+    "enabled": true,
+    "day_token_limit": 0,
+    "day_cost_limit": 0,
+    "economy_ratio": 0.3,
+    "critical_ratio": 0.1,
+    "economy_map": {
+      "debate": "detective_deep",
+      "planner": "detective_deep"
+    },
+    "critical_map": {
+      "debate": "detective_fast",
+      "planner": "detective_fast",
+      "detective_deep": "detective_fast"
+    },
+    "critical_skip": ["logger", "judge", "test_plan"],
+    "reference_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "state_ttl_s": 60,
+    "balance_timeout_s": 3.0
+  },
   "pricing": {
     "_doc": "估算花费用的单价表：每百万 token 的人民币价（闲时口径）。免费档填 0；缺项按 0 算并在报告里标「未定价」。",
     "currency": "CNY",

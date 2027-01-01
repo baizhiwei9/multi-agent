@@ -148,3 +148,34 @@ python -m multi_agent.observability.project_usage --sessions /data/dsh/sessions 
   usage 的 token 数与模型，不读消息正文；解析脚本 `observability/dsh_usage.mjs` 需要 node。
 - 父类只统计 DSH 会话；框架 `llm/chat` 的跨进程账本仍是 `usage_store`（见第 6 节），
   应用层如需相加可分别取数。
+
+## 8. 启动预算与省钱档（budget）
+
+`observability/budget.py` 在**启动时**回答「今天用了多少、还剩多少、要不要省钱」，并在每次
+`llm/chat` 前自动挂钩（读进程内缓存快照，不联网）：
+
+```bash
+python -m multi_agent.cli budget-status            # 当前模式、今日用量、剩余、降档计划
+python -m multi_agent.cli budget-status --balance  # 另联网查供应商账户余额（可选）
+python -m multi_agent.observability.budget --json  # 等价入口（scripts 里直接用）
+```
+
+模式由 `config/llm.json` 的 `budget` 块决定（`day_token_limit` / `day_cost_limit` 填 0 = 不设上限，
+只报告不拦调用）：
+
+| 模式 | 触发 | 行为 |
+| --- | --- | --- |
+| `normal` | 剩余比例 > `economy_ratio`（默认 0.3） | 不改档 |
+| `economy` | 剩余比例 ≤ `economy_ratio` | `economy_map`：`debate`/`planner` → `detective_deep` |
+| `critical` | 剩余比例 ≤ `critical_ratio`（默认 0.1）或已用超上限 | `critical_map` 再降（`debate`/`planner`/`detective_deep` → `detective_fast` 免费档），`critical_skip`（`logger`/`judge`/`test_plan`）直接不调 → 返回 `degraded=True`，调用方按既有规则降级 |
+
+- 口径：用量来自第 6 节的每日账本（真实 usage）；上限可用环境变量
+  `MULTI_AGENT_BUDGET_TOKEN_LIMIT` / `MULTI_AGENT_BUDGET_COST_LIMIT` 覆盖；
+  `MULTI_AGENT_BUDGET_MODE=normal|economy|critical` 可强制模式（调试/测试），
+  `MULTI_AGENT_BUDGET_DISABLE=1` 关闭路由。
+- 单次调用可传 `params.budget_exempt=true` 豁免（最高优先级调用用）。
+- 供应商余额（SiliconFlow `/v1/user/info`、DeepSeek `/user/balance`）只在
+  `budget-status --balance` / `probe_balance()` 时联网查，失败返回 None 不编数；
+  换算的「约还能用多少 token」按 `reference_model` 的输入单价粗估，只是量级参考。
+- `llm/chat` 的返回与账本记录带 `profile_requested` / `budget_mode` / `budget_action`，
+  能看出这次调用有没有被降档。
