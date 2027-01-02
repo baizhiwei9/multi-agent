@@ -10,6 +10,8 @@ import os
 import sqlite3
 from typing import Any, Dict, Optional
 
+from .. import akdb
+
 __all__ = ["LLMCostLedger", "DEFAULT_PRICES", "register_price", "today_utc"]
 
 DEFAULT_PRICES = {
@@ -48,13 +50,10 @@ class LLMCostLedger:
         self.db_path = db_path
         parent = os.path.dirname(os.path.abspath(db_path))
         os.makedirs(parent, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout=30000")
-        try:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass
+        # 连接由 AK-DBman 给：默认 sqlite:///<原库路径>（可用 MULTI_AGENT_COST_DSN 覆盖）；
+        # busy_timeout / WAL 都在引擎层，这里只管建表与写入。
+        self._engine = akdb.engine_for(db_path, akdb.ENV_COST)
+        self._conn = self._engine.connect()
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS data_app_llm_cost (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

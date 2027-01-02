@@ -8,6 +8,8 @@ import sqlite3
 import uuid
 from typing import Any, Dict, List, Optional
 
+from .. import akdb
+
 __all__ = ["RunStore"]
 
 _FIELDS = ("status", "started_at", "finished_at", "result_json", "error")
@@ -20,13 +22,9 @@ def _now() -> str:
 class RunStore:
     def __init__(self, db_path: str):
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
-        self._conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout=30000")
-        try:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass
+        # 连接由 AK-DBman 给：默认 sqlite:///<原库路径>（可用 MULTI_AGENT_RUNS_DSN 覆盖）
+        self._engine = akdb.engine_for(db_path, akdb.ENV_RUNS)
+        self._conn = self._engine.connect()
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS data_app_runs (
                 run_id TEXT PRIMARY KEY,

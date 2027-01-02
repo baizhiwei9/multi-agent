@@ -49,6 +49,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .. import akdb
+
 HUB_DB_ENV = ("DB_PATH", "DB_Path", "DATAHUB_DB_PATH")
 DEFAULT_DB = Path.home() / ".local" / "share" / "datahub" / "datahub.db"
 
@@ -119,7 +121,8 @@ def _hub_rows(data_type: str, key: str) -> List[Tuple[str, str, Dict[str, Any]]]
     if not db.exists():
         return []
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        # 只读打开外部库：AK-DBman 走 mode=ro + PRAGMA query_only，不给写的机会
+        con = akdb.connect(str(db), akdb.ENV_MARKET, read_only=True)
     except sqlite3.Error:
         return []
     try:
@@ -421,7 +424,7 @@ def _market_db():
     except Exception:                                          # noqa: BLE001
         _DB = os.path.join(os.path.expanduser("~"), ".local", "share",
                            "datahub", "datahub.db")
-    return sqlite3.connect(f"file:{_DB}?mode=ro", uri=True)
+    return akdb.connect(str(_DB), akdb.ENV_MARKET, read_only=True)
 
 
 def _table_exists(name: str) -> bool:
@@ -708,7 +711,7 @@ def _policy_rows_since(start: Optional[str]) -> Tuple[List[Tuple[str, str, Dict[
         _DB = os.path.join(os.path.expanduser("~"), ".local", "share",
                            "datahub", "datahub.db")
     try:
-        con = sqlite3.connect(f"file:{_DB}?mode=ro", uri=True)
+        con = akdb.connect(str(_DB), akdb.ENV_MARKET, read_only=True)
         try:
             raw = con.execute(
                 "select pub_date, industries, title, agency, url from policy_events"
