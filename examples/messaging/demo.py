@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import sys
 import tempfile
 import time
@@ -24,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
+from multi_agent import akdb                                   # noqa: E402
 from multi_agent.client import AgentRuntime, HubClient            # noqa: E402
 from multi_agent.coordinator import CoordinatorAgent              # noqa: E402
 from multi_agent.server import HubServer                          # noqa: E402
@@ -119,11 +119,14 @@ def scenario_broadcast() -> Dict[str, Any]:
 
 # ───────────────────────────────────────────── 3. 请求体落库 + 幂等
 def _task_row(db_path: str, task_id: str) -> Dict[str, Any]:
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
+    # 只读打开示例自己的任务库（连接由 AK-DBman 给）
+    conn = akdb.connect(db_path, read_only=True)
+    try:
         row = conn.execute(
             "SELECT id, capability, action, params, idempotency_key, state, attempts "
             "FROM tasks WHERE id=?", (task_id,)).fetchone()
+    finally:
+        conn.close()
     return dict(row) if row else {}
 
 

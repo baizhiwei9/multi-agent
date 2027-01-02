@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ak_dbman import create_engine
+
 HERE = Path(__file__).resolve().parent
+#: 库地址覆盖变量（不设就用本目录下的 SQLite 文件）
+DSN_ENV = "PANEL_TABLE_DSN"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS table_speech (
@@ -42,12 +45,14 @@ def db_path() -> str:
     return os.environ.get("PANEL_TABLE_DB") or str(HERE / "panel_roundtable.db")
 
 
-def _conn() -> sqlite3.Connection:
+def _conn() -> Any:
     path = db_path()
     if path != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
+    # 连接由 AK-DBman（默认引擎 SQLite）给；换库只改环境变量 PANEL_TABLE_DSN
+    dsn = os.environ.get(DSN_ENV) or ("sqlite:///:memory:" if path == ":memory:"
+                                     else "sqlite:///" + os.path.abspath(path))
+    conn = create_engine(dsn).connect()
     conn.executescript(_SCHEMA)
     return conn
 
@@ -67,7 +72,7 @@ def _check_role(role: str, params: Dict[str, Any]) -> None:
             "每个 Agent 只能用自己的角色发言")
 
 
-def _row(r: sqlite3.Row) -> Dict[str, Any]:
+def _row(r: Any) -> Dict[str, Any]:
     return {"seq": int(r["id"]), "role": r["role"], "round": int(r["round"]),
             "stance": r["stance"] or "", "text": r["text"], "at": r["ts"]}
 
