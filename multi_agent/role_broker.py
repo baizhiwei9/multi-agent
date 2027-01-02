@@ -19,10 +19,11 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from . import akdb
 
 #: 一个角色有多个动作时，优先用能「说人话」的那个
 _ACTION_PREFERENCE = ("argue", "brief", "speak", "review", "verdict")
@@ -86,11 +87,11 @@ class RoleBroker:
         self.allow = tuple(str(r) for r in (allow or []) if str(r).strip())
 
     # ---------- 存储 ----------
-    def _conn(self) -> sqlite3.Connection:
+    def _conn(self) -> Any:
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.row_factory = sqlite3.Row
+        # 连接由 AK-DBman 给（默认 sqlite:///<原库路径>，可用 MULTI_AGENT_PANEL_CLAIM_DSN 覆盖）
+        conn = akdb.connect(self.db_path, akdb.ENV_PANEL_CLAIM)
         conn.executescript(_SCHEMA)
         return conn
 

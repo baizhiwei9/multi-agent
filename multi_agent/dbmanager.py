@@ -15,25 +15,33 @@
 动作（capability = "db"）
 ------------------------
 write / read / list / delete / append / tail / register_schema / collections / stats
+
+存储接入（AK-DBman / AKDB）
+--------------------------
+连接、PRAGMA 调参、读写锁与事务都交给 AK-DBman（包名 ``ak_dbman``，默认引擎 SQLite）：
+
+- 连接由 ``create_engine(dsn).connect()`` 给，不再自己 ``sqlite3.connect``；
+- 默认 DSN ``sqlite:///<原库路径>``（``:memory:`` 仍是内存库），可用环境变量
+  ``MULTI_AGENT_DB_DSN`` 覆盖；
+- 写事务 = 进程内读写锁 + 跨进程文件锁（``ak_dbman.table_lock``）+ ``BEGIN IMMEDIATE``
+  （``engine.begin(conn, write=True)``），提交/回滚同样由引擎层给。
 """
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
-import uuid
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-try:  # POSIX 文件锁；Windows 下退化为进程内锁
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore
-
+from . import akdb
 from .client import HubClient, HubError
+
+#: 跨进程写锁的「表域」：AK-DBman 用它派生锁文件 ``<库文件>.db.lock``
+_LOCK_SCOPE = "db"
+#: 等文件锁的秒数（沿用原 FileLock 的 10s）
+_LOCK_TIMEOUT = 10.0
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS docs (
@@ -58,50 +66,9 @@ CREATE TABLE IF NOT EXISTS schemas (
 """
 
 
-class FileLock:
-    """跨进程写锁（fcntl.flock）；同一进程内再由 RLock 串行化。
-
-    SQLite 自己的锁只保证单连接/单事务；多个 DBManager 进程同时写同一文件时，
-    仍需要一把文件锁把"写事务"串起来，避免 busy/locked。
-    """
-
-    def __init__(self, path: Path, timeout: float = 10.0):
-        self.path = Path(path)
-        self.timeout = timeout
-        self._fh = None
-
-    def acquire(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = open(self.path, "a+")
-        if fcntl is None:
-            return
-        deadline = time.time() + self.timeout
-        while True:
-            try:
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except BlockingIOError:
-                if time.time() >= deadline:
-                    self._fh.close()
-                    self._fh = None
-                    raise TimeoutError(f"获取数据库文件锁超时：{self.path}")
-                time.sleep(0.05)
-
-    def release(self) -> None:
-        if not self._fh:
-            return
-        if fcntl is not None:
-            try:
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        self._fh.close()
-        self._fh = None
-
-
 
 class RWLock:
-    """读写锁（写优先，避免写饥饿）。
+    """读写锁（写优先）——互斥/排队/超时交给 AK-DBman，本类只补统计。
 
     为什么 DBManager 需要它
     ----------------------
@@ -111,179 +78,179 @@ class RWLock:
         读 → 阻塞 → 读          ← 纯读之间也排队，白白串行
         写 → 阻塞 → 读/写
 
-    读写锁允许**多读并行**，只在有写的时候独占：
+    读写锁允许**多读并行**，只在有写的时候独占；写优先：有写者等待时，新来的
+    读者要让路，否则高频读会把写饿死。
 
-        多读  │▮▮▮▮▮▮▮│  并行
-        写    │       ▮ │  独占
+    为什么还留着这一层
+    ------------------
+    真正的互斥直接用 ``ak_dbman.lock.RWLock``（同为写优先、多读并行、超时抛
+    ``ak_dbman.LockTimeout``（继承 ``TimeoutError``），语义等价）。本类只围着它
+    加计数器：``db/lock_stats`` 要报「读过几次/写过几次/峰值并发读者」，这是排障
+    口径，AK-DBman 的锁不带。
 
-    写优先：有写者等待时，新来的读者要让路，否则高频读会把写饿死。
-
-    注意（很重要）：这里的 `read()` 只保证"读者之间不互斥"，
-    真正让读能并行的前提是**每个线程用自己的 sqlite 连接**（见 DBManager._conn）。
-    单连接上并发读是未定义行为，光有锁救不了。
+    注意（很重要）：这里的 `read()` 只保证"读者之间不互斥"，真正让读能并行的
+    前提是**每个线程用自己的连接**（见 DBManager._current）。
     """
 
+    #: 判定「等过锁」的阈值（秒）：只是统计口径，不影响加锁行为
+    _WAIT_EPS = 0.001
+
     def __init__(self) -> None:
-        self._cond = threading.Condition(threading.RLock())
+        self._inner = akdb.ak_dbman().RWLock()
+        self._stats_lock = threading.Lock()
         self._readers = 0
-        self._writer = False
-        self._waiting_writers = 0
         self.stats = {"read_acquired": 0, "write_acquired": 0,
                       "read_waits": 0, "write_waits": 0,
                       "max_concurrent_readers": 0}
 
+    # 兼容手工占锁的排查写法（`rw._writer = True` 后再验证会不会等）
+    @property
+    def _writer(self) -> bool:
+        return bool(getattr(self._inner, "_writer", False))
+
+    @_writer.setter
+    def _writer(self, value: bool) -> None:
+        self._inner._writer = bool(value)
+
     @contextmanager
     def read(self, timeout: Optional[float] = None):
-        deadline = None if timeout is None else time.time() + timeout
-        with self._cond:
-            waited = False
-            while self._writer or self._waiting_writers > 0:
-                if deadline is not None and time.time() >= deadline:
-                    raise TimeoutError("获取读锁超时")
-                waited = True
-                remain = None if deadline is None else max(0.01, deadline - time.time())
-                if not self._cond.wait(remain):
-                    if deadline is not None and time.time() >= deadline:
-                        raise TimeoutError("获取读锁超时")
-            self._readers += 1
-            self.stats["read_acquired"] += 1
-            if waited:
-                self.stats["read_waits"] += 1
-            self.stats["max_concurrent_readers"] = max(
-                self.stats["max_concurrent_readers"], self._readers)
-        try:
-            yield
-        finally:
-            with self._cond:
-                self._readers -= 1
-                if self._readers == 0:
-                    self._cond.notify_all()
+        started = time.monotonic()
+        with self._inner.read(timeout):
+            waited = time.monotonic() - started >= self._WAIT_EPS
+            with self._stats_lock:
+                self._readers += 1
+                self.stats["read_acquired"] += 1
+                if waited:
+                    self.stats["read_waits"] += 1
+                self.stats["max_concurrent_readers"] = max(
+                    self.stats["max_concurrent_readers"], self._readers)
+            try:
+                yield self
+            finally:
+                with self._stats_lock:
+                    self._readers -= 1
 
     @contextmanager
     def write(self, timeout: Optional[float] = None):
-        deadline = None if timeout is None else time.time() + timeout
-        with self._cond:
-            self._waiting_writers += 1
-            waited = False
+        started = time.monotonic()
+        with self._inner.write(timeout):
+            with self._stats_lock:
+                self.stats["write_acquired"] += 1
+                if time.monotonic() - started >= self._WAIT_EPS:
+                    self.stats["write_waits"] += 1
             try:
-                while self._writer or self._readers > 0:
-                    if deadline is not None and time.time() >= deadline:
-                        raise TimeoutError("获取写锁超时")
-                    waited = True
-                    remain = None if deadline is None else max(0.01, deadline - time.time())
-                    if not self._cond.wait(remain):
-                        if deadline is not None and time.time() >= deadline:
-                            raise TimeoutError("获取写锁超时")
+                yield self
             finally:
-                self._waiting_writers -= 1
-            self._writer = True
-            self.stats["write_acquired"] += 1
-            if waited:
-                self.stats["write_waits"] += 1
-        try:
-            yield
-        finally:
-            with self._cond:
-                self._writer = False
-                self._cond.notify_all()
+                pass
 
     def snapshot(self) -> Dict[str, Any]:
-        with self._cond:
-            return {**self.stats, "readers_now": self._readers,
-                    "writer_now": self._writer,
-                    "waiting_writers": self._waiting_writers}
+        with self._stats_lock:
+            out = {**self.stats, "readers_now": self._readers,
+                   "writer_now": self._writer,
+                   "waiting_writers": int(getattr(self._inner, "_waiting", 0))}
+        return out
 
 
 class DBManager:
     ACTIONS = ("write", "read", "list", "delete", "append", "tail",
                "register_schema", "collections", "stats", "lock_stats")
 
-    def __init__(self, path: str = "data.db"):
+    def __init__(self, path: str = "data.db", *, dsn: Optional[str] = None):
         self.path = path
-        # ★ `:memory:` 的每条连接是**各自独立的内存库**，
-        #   线程本地连接化之后会互相看不见表 → 用共享缓存 URI，
-        #   让所有连接连到同一个内存库（真文件库不受影响）。
-        #   同时这也是 :memory: 能"多读并行"的唯一办法。
-        # 名字必须唯一且不复用：早先用 id(self)，对象回收后 id 会被复用，
-        # 新库可能撞上还没释放的旧内存库（残留连接让它活着），读到别人的行。
-        self._is_memory = path in (":memory:", "", None)
-        self._connect_target = (
-            f"file:memdb-{uuid.uuid4().hex}?mode=memory&cache=shared"
-            if self._is_memory else path)
-        # ★ 读写锁：多读并行，写独占（写优先防饿死）
+        # ★ 库地址：默认 sqlite:///<原库路径>，可用 MULTI_AGENT_DB_DSN 覆盖
+        self.dsn = akdb.dsn_for(path, akdb.ENV_DB, override=dsn)
+        self._engine = akdb.engine_for(path, akdb.ENV_DB, override=dsn)
+        self._dsn = akdb.ak_dbman().parse_dsn(self.dsn)
+        # ★ `:memory:` 的每条连接是**各自独立的内存库**，线程本地连接化之后会
+        #   互相看不见表 → 内存库只用**一条共享连接**（读写都拿写锁）。
+        self._is_memory = self._dsn.is_memory
+        # ★ 读写锁：多读并行，写独占（写优先防饿死）；互斥由 AK-DBman 提供
         self._rw = RWLock()
-        # 兼容旧代码：_lock 现在只是"跨线程串行化建连"用，不再当读写锁用
+        # 兼容旧代码：_lock 现在只是"跨线程串行化建连/建表"用，不再当读写锁用
         self._lock = threading.RLock()
-        self._lock_path = Path(str(path) + ".lock") if path != ":memory:" else None
-        self._file_lock = FileLock(self._lock_path) if self._lock_path else None
-        # ★ 每线程一条连接：sqlite 单连接上并发读是未定义行为，
+        # ★ 每线程一条连接：单连接上并发读是未定义行为，
         #   只有"每线程独立连接 + WAL"才能真正多读并行。
         self._local = threading.local()
-        self._all_conns: List[sqlite3.Connection] = []
+        self._all_conns: List[Any] = []
         self._conns_lock = threading.RLock()
+        self._mem_conn: Any = None
 
-        main = self._connect()
+        if self._is_memory:
+            # 内存库只有一条连接：所有线程共用，靠写锁串行化
+            self._mem_conn = self._conns_connect()
+        main = self._mem_conn or self._connect()
         with self._lock:
-            if not self._is_memory:
-                main.execute("PRAGMA journal_mode=WAL")
-                main.execute("PRAGMA synchronous=NORMAL")
-            main.execute("PRAGMA busy_timeout=5000")
             main.executescript(_DDL)
-            main.commit()
         # 对外仍暴露 _conn（清理逻辑等会用到），指向主线程连接
         self._conn = main
 
-    def _connect(self) -> sqlite3.Connection:
-        """取本线程的连接；没有就建一条（WAL 下多连接并发读没问题）。"""
-        conn = getattr(self._local, "conn", None)
-        if conn is not None and not getattr(self._local, "closed", False):
-            return conn
-        conn = sqlite3.connect(self._connect_target, check_same_thread=False,
-                               timeout=10.0, uri=self._is_memory)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        if not self._is_memory:
-            conn.execute("PRAGMA journal_mode=WAL")
-        self._local.conn = conn
-        self._local.closed = False
+    def _conns_connect(self) -> Any:
+        """新建一条连接（AK-DBman 负责 PRAGMA / WAL / busy_timeout / Row 工厂）。"""
+        conn = self._engine.connect(autocommit=True)
         with self._conns_lock:
             self._all_conns.append(conn)
         return conn
 
+    def _connect(self) -> Any:
+        """取本线程的连接；没有就建一条（WAL 下多连接并发读没问题）。"""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and not getattr(self._local, "closed", False):
+            return conn
+        conn = self._conns_connect()
+        self._local.conn = conn
+        self._local.closed = False
+        return conn
+
     @property
-    def _current(self) -> sqlite3.Connection:
-        """当前线程应使用的连接。"""
+    def _current(self) -> Any:
+        """当前线程应使用的连接（内存库为全共享的那一条）。"""
+        if self._is_memory:
+            return self._mem_conn
         return getattr(self._local, "conn", None) or self._connect()
 
     @contextmanager
+    def _file_guard(self, write: bool = True):
+        """跨进程锁：文件库交给 AK-DBman 的 ``table_lock``（flock），内存库没有。
+
+        锁文件名由 AK-DBman 派生：``<库文件>.db.lock``（旧版是 ``<库文件>.lock``；
+        只影响锁文件，库文件路径不变）。
+        """
+        if self._is_memory:
+            yield
+            return
+        with akdb.ak_dbman().table_lock(self._dsn, _LOCK_SCOPE, write=write,
+                                         timeout=_LOCK_TIMEOUT):
+            yield
+
+    @contextmanager
     def _read(self):
-        """读：读写锁的读侧（多读并行）+ 本线程连接。"""
-        with self._rw.read():
+        """读：读写锁的读侧（多读并行）+ 本线程连接。
+
+        内存库只有一条连接，单连接上并发读是未定义行为 → 读也拿写锁串行。
+        """
+        guard = self._rw.write() if self._is_memory else self._rw.read()
+        with guard:
             yield self._current
 
     @contextmanager
     def _write_tx(self):
         """写事务：写锁（进程内独占）+ 文件锁（跨进程）+ BEGIN IMMEDIATE。
 
-        三层锁各管一段，缺一不可：
-          · RWLock.write()  —— 同进程内多线程（写独占、读者让路）
-          · FileLock        —— 多进程/多 DBManager 实例写同一文件
-          · BEGIN IMMEDIATE —— SQLite 自己的事务边界
+        三层锁各管一段，缺一不可（锁与事务均来自 AK-DBman）：
+          · RWLock.write()                 —— 同进程内多线程（写独占、读者让路）
+          · ak_dbman.table_lock（flock）   —— 多进程/多 DBManager 实例写同一文件
+          · engine.begin(conn, write=True) —— 给 SQLite 发 BEGIN IMMEDIATE
         """
         with self._rw.write():
             conn = self._current
-            if self._file_lock:
-                self._file_lock.acquire()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                yield conn
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
-            finally:
-                if self._file_lock:
-                    self._file_lock.release()
+            with self._file_guard(write=True):
+                try:
+                    self._engine.begin(conn, write=True)
+                    yield conn
+                    self._engine.commit(conn)
+                except BaseException:
+                    self._engine.rollback(conn)
+                    raise
 
     # ---------- 挂到 Agent ----------
     def attach(self, runtime) -> None:
@@ -419,20 +386,16 @@ class DBManager:
         """
         with self._rw.write():
             conn = self._current
-            if self._file_lock:
-                self._file_lock.acquire()
-            try:
+            with self._file_guard(write=True):
                 conn.execute("VACUUM")
-            finally:
-                if self._file_lock:
-                    self._file_lock.release()
 
     def lock_stats(self) -> Dict[str, Any]:
         """锁的实时统计（排查"是不是锁导致的慢"时用）。"""
         return {"rw": self._rw.snapshot(),
                 "connections": len(self._all_conns),
-                "file_lock": bool(self._file_lock),
-                "path": self.path}
+                "file_lock": not self._is_memory,
+                "path": self.path,
+                "dsn": str(self._dsn)}
 
     def close(self) -> None:
         with self._conns_lock:
@@ -499,7 +462,7 @@ class DBClient:
         return self._call("lock_stats", {})
 
 
-def _register_schema_locked(conn: sqlite3.Connection, collection: str,
+def _register_schema_locked(conn: Any, collection: str,
                             value: Any) -> None:
     """第一次写入时登记字段（同集合只登记一次）。必须传入当前线程连接。"""
     if not isinstance(value, dict):

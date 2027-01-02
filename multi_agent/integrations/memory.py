@@ -32,6 +32,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .. import akdb
+
 ACTIONS: tuple = ("record", "settle", "recall")
 
 DEFAULT_DB = "~/.multi_agent/memory.db"
@@ -73,10 +75,10 @@ def _db_path(params: Dict[str, Any]) -> Path:
     return path
 
 
-def _conn(params: Dict[str, Any]) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_db_path(params)), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+def _conn(params: Dict[str, Any]) -> Any:
+    # 连接由 AK-DBman 给：默认 sqlite:///<原库路径>（可用 MULTI_AGENT_MEMORY_DSN 覆盖）；
+    # PRAGMA / WAL / busy_timeout 在引擎层，这里只管建表。
+    conn = akdb.connect(str(_db_path(params)), akdb.ENV_MEMORY)
     conn.executescript(_SCHEMA)
     conn.commit()
     return conn

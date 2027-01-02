@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from .. import akdb
 
 UNFINISHED_STATUSES = ("queued", "running")
 TERMINAL_STATUSES = ("succeeded", "failed", "canceled")
@@ -89,14 +90,11 @@ class TaskQueue:
     def _connect(self, base_dir: str) -> None:
         if self.backend == "sqlite":
             self._db_path = self._resolve_sqlite_path(base_dir)
-            self._conn = sqlite3.connect(str(self._db_path), timeout=30,
-                                         check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA busy_timeout=30000")
-            try:
-                self._conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.Error:
-                pass
+            # 连接由 AK-DBman 给：默认 sqlite:///<原库路径>；
+            # 配置里的 dsn 优先，其次环境变量 MULTI_AGENT_TASKQUEUE_DSN。
+            self._engine = akdb.engine_for(self._db_path, akdb.ENV_TASKQUEUE,
+                                           override=str(self.cfg.get("dsn") or "") or None)
+            self._conn = self._engine.connect()
             return
         try:
             import pymysql  # type: ignore

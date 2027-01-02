@@ -13,6 +13,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from . import akdb
+
 TERMINAL_STATES = ("succeeded", "failed", "timeout", "canceled")
 
 
@@ -77,8 +79,10 @@ class TaskStore:
     def __init__(self, path: str = ":memory:"):
         self._path = path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        # 连接由 AK-DBman 给：默认 sqlite:///<原库路径>（可用 MULTI_AGENT_TASK_DSN 覆盖）；
+        # PRAGMA / WAL / busy_timeout / Row 工厂都在引擎层，这里只管执行与提交。
+        self._engine = akdb.engine_for(path, akdb.ENV_TASK)
+        self._conn = self._engine.connect()
         with self._lock:
             self._conn.executescript(_SCHEMA)
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
